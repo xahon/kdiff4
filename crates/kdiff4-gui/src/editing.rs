@@ -126,13 +126,86 @@ impl Indentation {
         if !self.spaces {
             return "\t".to_string();
         }
-        let width = usize::from(self.size.clamp(1, MAX_TAB_SIZE));
+        let width = self.width();
         let start = clamp(lines, cursor.range().0);
-        let column = lines.line(start.line).chars().take(start.column).fold(0, |column, character| {
-            column + if character == '\t' { width - column % width } else { 1 }
-        });
+        let column = visual_column(lines.line(start.line), start.column, width);
         " ".repeat(width - column % width)
     }
+
+    fn width(self) -> usize {
+        usize::from(self.size.clamp(1, MAX_TAB_SIZE))
+    }
+}
+
+
+/// The display column after the first `chars` characters of `line`, with tab stops every `width` columns.
+fn visual_column(line: &str, chars: usize, width: usize) -> usize {
+    line.chars().take(chars).fold(0, |column, character| column + if character == '\t' { width - column % width } else { 1 })
+}
+
+
+/// One line's part of an indentation edit: `removed` characters at `column` replaced by `inserted`.
+struct LineChange {
+    line: usize,
+    column: usize,
+    removed: usize,
+    inserted: String,
+}
+
+
+/// Tab and Shift+Tab on whole lines. Indenting adds a level to each line the selection touches except empty ones: a tab at the line start, or spaces after the leading whitespace up to the next tab stop. Outdenting removes a level from each selected line, or the caret's line without a selection: a leading tab, or the leading spaces back to the previous tab stop. Returns one edit over the changed lines and the selection moved with the text; `None` when no line changes.
+pub fn indent_lines(lines: Lines<'_>, cursor: Cursor, indentation: Indentation, outdent: bool) -> Option<(Edit, Cursor)> {
+    let cursor = clamp_cursor(lines, cursor);
+    let width = indentation.width();
+    let mut changes = Vec::new();
+    for line in selected_lines(cursor, lines.count())? {
+        let text = lines.line(line);
+        if outdent {
+            let spaces = text.chars().take_while(|character| *character == ' ').count();
+            let removed = if text.starts_with('\t') {
+                1
+            } else if spaces % width == 0 {
+                spaces.min(width)
+            } else {
+                spaces % width
+            };
+            if removed > 0 {
+                changes.push(LineChange { line, column: 0, removed, inserted: String::new() });
+            }
+        } else if !text.is_empty() {
+            let leading = text.chars().take_while(|character| matches!(character, ' ' | '\t')).count();
+            let (column, inserted) = if indentation.spaces {
+                (leading, " ".repeat(width - visual_column(text, leading, width) % width))
+            } else {
+                (0, "\t".to_string())
+            };
+            changes.push(LineChange { line, column, removed: 0, inserted });
+        }
+    }
+    let first = changes.first()?.line;
+    let last = changes.last()?.line;
+    let range = lines.ranges.get(first)?.start..lines.ranges.get(last)?.end;
+    let mut text = String::new();
+    let mut copied = range.start;
+    for change in &changes {
+        let start = lines.offset(Position { line: change.line, column: change.column });
+        text.push_str(lines.text.get(copied..start)?);
+        text.push_str(&change.inserted);
+        copied = lines.offset(Position { line: change.line, column: change.column + change.removed });
+    }
+    text.push_str(lines.text.get(copied..range.end)?);
+    let moved = |position: Position| {
+        let Some(change) = changes.iter().find(|change| change.line == position.line) else { return position };
+        let column = if outdent {
+            position.column.saturating_sub(change.removed)
+        } else if position.column > change.column || (position.column == change.column && change.column > 0) {
+            position.column + change.inserted.chars().count()
+        } else {
+            position.column
+        };
+        Position { line: position.line, column }
+    };
+    Some((Edit { range, text }, Cursor { anchor: moved(cursor.anchor), head: moved(cursor.head) }))
 }
 
 
@@ -635,6 +708,66 @@ mod tests {
         assert_eq!(spaces.tab_text(lines, cursor), "   ");
         assert_eq!(spaces.tab_text(lines, Cursor::at(at(0, 1))), "    ");
         assert_eq!(tabs.tab_text(lines, cursor), "\t");
+    }
+
+
+    fn indented(text: &str, cursor: Cursor, spaces: bool, outdent: bool) -> Option<(String, Cursor)> {
+        let ranges = editor_lines(text);
+        let (edit, cursor) = indent_lines(Lines { text, ranges: &ranges }, cursor, Indentation { spaces, size: 4 }, outdent)?;
+        let mut result = text.to_string();
+        result.replace_range(edit.range, &edit.text);
+        Some((result, cursor))
+    }
+
+
+    #[test]
+    fn indenting_adds_a_tab_to_each_selected_line_but_empty_ones() {
+        assert_eq!(
+            indented("a\n\n  b\nc\n", selection(at(0, 1), at(2, 3)), false, false),
+            Some(("\ta\n\n\t  b\nc\n".to_string(), selection(at(0, 2), at(2, 4))))
+        );
+    }
+
+
+    #[test]
+    fn indenting_with_spaces_goes_to_the_next_tab_stop_after_the_leading_whitespace() {
+        assert_eq!(
+            indented("x\n  y\n\tz\n", selection(at(0, 0), at(3, 0)), true, false),
+            Some(("    x\n    y\n\t    z\n".to_string(), selection(at(0, 0), at(3, 0))))
+        );
+    }
+
+
+    #[test]
+    fn a_selection_ending_at_a_line_start_does_not_indent_that_line() {
+        assert_eq!(indented("a\nb\nc", selection(at(2, 0), at(0, 0)), false, false), Some(("\ta\n\tb\nc".to_string(), selection(at(2, 0), at(0, 0)))));
+    }
+
+
+    #[test]
+    fn outdenting_removes_a_tab_or_spaces_back_to_the_previous_stop() {
+        assert_eq!(
+            indented("\ta\n      b\n   c\n        d\ne\n \tf", selection(at(0, 2), at(5, 3)), true, true),
+            Some(("a\n    b\nc\n    d\ne\n\tf".to_string(), selection(at(0, 1), at(5, 2))))
+        );
+    }
+
+
+    #[test]
+    fn outdenting_without_a_selection_acts_on_the_caret_line_and_keeps_the_caret_on_its_text() {
+        assert_eq!(indented("a\n    bc\n", Cursor::at(at(1, 5)), false, true), Some(("a\nbc\n".to_string(), Cursor::at(at(1, 1)))));
+        assert_eq!(indented("a\n    bc\n", Cursor::at(at(1, 2)), false, true), Some(("a\nbc\n".to_string(), Cursor::at(at(1, 0)))));
+        assert_eq!(indented("a\nb\n", Cursor::at(at(1, 1)), false, true), None, "nothing to outdent");
+        assert_eq!(indented("\n\n", selection(at(0, 0), at(1, 0)), false, false), None, "only empty lines");
+    }
+
+
+    #[test]
+    fn indentation_edits_cover_only_the_changed_lines_and_keep_crlf() {
+        let text = "a\r\nb\r\nc";
+        let ranges = editor_lines(text);
+        let (edit, _) = indent_lines(Lines { text, ranges: &ranges }, selection(at(0, 1), at(1, 1)), Indentation { spaces: false, size: 4 }, false).unwrap();
+        assert_eq!(edit, Edit { range: 0..5, text: "\ta\r\n\tb\r".to_string() });
     }
 
 

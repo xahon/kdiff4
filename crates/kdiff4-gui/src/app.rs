@@ -14,7 +14,7 @@ use crate::command_palette::{self, PaletteEntry, PaletteEvent, PaletteState};
 use crate::config::{self, GuiConfig, TabIndentation, TabsConfig, ViewConfig};
 use crate::dialog_window::{self, DialogSpec, DialogWindows};
 use crate::document_tabs;
-use crate::editing::{self, Cursor, EditKey, Indentation, Lines, Motion, Position};
+use crate::editing::{self, Cursor, Edit, EditKey, Indentation, Lines, Motion, Position};
 use crate::eol::{self, EolAnswer};
 use crate::find::{self, FindEvent};
 use crate::folding::{self, Folds};
@@ -1760,7 +1760,7 @@ Shortcut: {}", link.display()),
 
 
     fn keep_tab_in_output(&self, ctx: &egui::Context) {
-        if self.output_accepts_tab(ctx) && ctx.input(|input| input.events.iter().any(is_plain_tab)) {
+        if self.output_accepts_tab(ctx) && ctx.input(|input| input.events.iter().any(|event| tab_key(event).is_some())) {
             // egui reads Tab for focus traversal before it gives the event to widgets.
             ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         }
@@ -1780,7 +1780,7 @@ Shortcut: {}", link.display()),
         let events = ctx.input_mut(|input| {
             let events = input.events.clone();
             if accepts_tab {
-                input.events.retain(|event| !is_plain_tab(event));
+                input.events.retain(|event| tab_key(event).is_none());
             }
             events
         });
@@ -1792,14 +1792,7 @@ Shortcut: {}", link.display()),
                     modifiers,
                     ..
                 } if modifiers.command => self.select_all(),
-                event if accepts_tab && is_plain_tab(&event) => {
-                    if let Some((_, cursor)) = self.tab.panes.caret
-                        && let Some(output) = self.tab.mirror.as_ref().and_then(Mirror::output)
-                    {
-                        let text = self.output_indentation(output.lines()).tab_text(output.lines(), cursor);
-                        self.edit_output(EditKey::Insert(text));
-                    }
-                }
+                event if accepts_tab && tab_key(&event).is_some() => self.tab_in_output(tab_key(&event) == Some(true)),
                 egui::Event::Key {
                     key, pressed: true, modifiers, ..
                 } => {
@@ -1930,12 +1923,49 @@ Shortcut: {}", link.display()),
             Some(edited) => edited,
             None => return,
         };
-        let command = match mirror.apply_local_edit(&edit, target) {
+        self.send_output_edit(&edit, target, Cursor::at(caret));
+    }
+
+
+    /// Tab or Shift+Tab in D: Tab replaces the selection with an indentation unless the selection spans lines, which indents them, and Shift+Tab outdents the selected lines or the caret's line.
+    fn tab_in_output(&mut self, shift: bool) {
+        let cursor = match self.tab.panes.caret {
+            Some((Document::D, cursor)) => cursor,
+            _ => return,
+        };
+        let output = match self.tab.mirror.as_ref().and_then(Mirror::output) {
+            Some(output) => output,
+            None => return,
+        };
+        let indentation = self.output_indentation(output.lines());
+        let (start, end) = cursor.range();
+        if !shift && start.line == end.line {
+            let text = indentation.tab_text(output.lines(), cursor);
+            self.edit_output(EditKey::Insert(text));
+            return;
+        }
+        if self.tab.panes.void_row.is_some() && !cursor.has_selection() {
+            return;
+        }
+        self.tab.panes.find.stale = true;
+        if let Some((edit, cursor)) = editing::indent_lines(output.lines(), cursor, indentation, shift) {
+            self.send_output_edit(&edit, None, cursor);
+        }
+    }
+
+
+    /// Applies an edit to D locally at once, puts the caret at `cursor` and sends the edit to the engine. `target` is the empty region of a void row the edit types into.
+    fn send_output_edit(&mut self, edit: &Edit, target: Option<usize>, cursor: Cursor) {
+        let mirror = match self.tab.mirror.as_mut() {
+            Some(mirror) => mirror,
+            None => return,
+        };
+        let command = match mirror.apply_local_edit(edit, target) {
             Some(command) => command,
             None => return,
         };
         self.tab.detected_indentation.set(None);
-        self.tab.panes.set_caret(Document::D, Cursor::at(caret), None);
+        self.tab.panes.set_caret(Document::D, cursor, None);
         self.tab.panes.reveal_caret = true;
         if let Some(id) = self.send(Command::EditOutput(command), Pending::Edit)
             && let Some(mirror) = self.tab.mirror.as_mut()
@@ -3407,8 +3437,13 @@ fn changes_line_structure(lines: Lines<'_>, cursor: Cursor, on_void: bool, key: 
     }
 }
 
-fn is_plain_tab(event: &egui::Event) -> bool {
-    matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.is_none())
+/// Whether `event` is Tab or Shift+Tab, with whether Shift is held; `None` for other events and modifiers.
+fn tab_key(event: &egui::Event) -> Option<bool> {
+    match event {
+        egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.is_none() => Some(false),
+        egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if *modifiers == Modifiers::SHIFT => Some(true),
+        _ => None,
+    }
 }
 
 
@@ -5093,10 +5128,45 @@ mod tests {
     }
 
 
+    fn press_tab_in_output(app: &mut KdiffApp, ctx: &egui::Context, modifiers: Modifiers) {
+        let events = vec![egui::Event::Key { key: Key::Tab, physical_key: Some(Key::Tab), pressed: true, repeat: false, modifiers }];
+        ctx.run_pass(egui::RawInput { events, ..Default::default() }, |ctx| {
+            app.keep_tab_in_output(ctx);
+            app.handle_pane_keys(ctx);
+            assert!(!ctx.input(|input| input.key_pressed(Key::Tab)));
+        })
+            .drop_without_applying_deltas();
+    }
+
+
     #[test]
-    fn tab_only_edits_with_the_output_caret_and_no_modifiers() {
+    fn tab_indents_and_shift_tab_outdents_the_selected_output_lines() {
         let (mut app, host, ctx) = app_with_session();
-        for (document, modifiers) in [(Document::A, Modifiers::NONE), (Document::D, Modifiers::SHIFT), (Document::D, Modifiers::CTRL)] {
+        app.config.view.tab_indentation = config::TabIndentation::Tabs;
+        app.apply_view(&ctx, &app.config.view.clone());
+        let output_text = |app: &KdiffApp| app.tab.mirror.as_ref().unwrap().output().unwrap().text.clone();
+        let original = output_text(&app);
+        let indented: String = original
+            .lines()
+            .map(|line| format!("	{line}
+"))
+            .collect();
+        let selection = Cursor { anchor: Position { line: 0, column: 0 }, head: Position { line: 1, column: 1 } };
+        app.tab.panes.set_caret(Document::D, selection, None);
+        press_tab_in_output(&mut app, &ctx, Modifiers::NONE);
+        assert_eq!(output_text(&app), indented);
+        assert_eq!(app.tab.panes.caret, Some((Document::D, Cursor { anchor: Position { line: 0, column: 0 }, head: Position { line: 1, column: 2 } })));
+        press_tab_in_output(&mut app, &ctx, Modifiers::SHIFT);
+        assert_eq!(output_text(&app), original);
+        assert_eq!(app.tab.panes.caret, Some((Document::D, selection)));
+        assert!(matches!(&sent(app, host)[..], [Command::EditOutput(_), Command::EditOutput(_)]));
+    }
+
+
+    #[test]
+    fn tab_only_edits_with_the_output_caret_and_no_modifiers_but_shift() {
+        let (mut app, host, ctx) = app_with_session();
+        for (document, modifiers) in [(Document::A, Modifiers::NONE), (Document::A, Modifiers::SHIFT), (Document::D, Modifiers::CTRL), (Document::D, Modifiers::ALT)] {
             app.tab.panes.set_caret(document, Cursor::default(), None);
             let events = vec![egui::Event::Key { key: Key::Tab, physical_key: Some(Key::Tab), pressed: true, repeat: false, modifiers }];
             ctx.run_pass(egui::RawInput { events, ..Default::default() }, |ctx| {
