@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
@@ -115,6 +117,7 @@ enum CloseConfirmation {
 struct DocumentTab {
     id: usize,
     completion: Option<Sender<bool>>,
+    canceled: Option<Arc<AtomicBool>>,
     required_output: Option<PathBuf>,
     saved_output: Option<PathBuf>,
     deferred_responses: Vec<Response>,
@@ -209,6 +212,7 @@ impl DocumentTab {
         Self {
             id,
             completion: None,
+            canceled: None,
             required_output: None,
             saved_output: None,
             deferred_responses: Vec::new(),
@@ -242,6 +246,10 @@ impl DocumentTab {
 
     fn is_blank(&self) -> bool {
         self.mirror.is_none() && self.pending.is_empty() && self.completion.is_none() && self.form == OpenForm::default()
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.canceled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn is_modified(&self) -> bool {
@@ -588,9 +596,12 @@ impl KdiffApp {
             let Some(request) = self.waiting_launches.pop_front() else {
                 break;
             };
-            let (on_close, on_dispatch, last_dir) = match request.completion {
-                OpenCompletion::TabClosed(result) => (Some(result), None, None),
-                OpenCompletion::Dispatched { result, last_dir } => (None, Some(result), last_dir),
+            if request.completion.is_canceled() {
+                continue;
+            }
+            let (on_close, canceled, on_dispatch, last_dir) = match request.completion {
+                OpenCompletion::TabClosed { result, canceled } => (Some(result), Some(canceled), None, None),
+                OpenCompletion::Dispatched { result, last_dir } => (None, None, Some(result), last_dir),
             };
             if request.document == OpenDocument::Restore {
                 let restored = self.restore_tabs(ctx);
@@ -607,6 +618,7 @@ impl KdiffApp {
             }
             self.set_last_dir(last_dir);
             self.tab.completion = on_close;
+            self.tab.canceled = canceled;
             let dispatched = match request.document {
                 OpenDocument::Open(files) => {
                     self.tab.required_output = files.output.clone();
@@ -633,12 +645,61 @@ impl KdiffApp {
     }
 
 
+    /// Closes any tabs whose waiting CLI launcher stopped abnormally, without prompting to save or adding them to the reopen stack.
+    fn close_canceled_tabs(&mut self, ctx: &egui::Context) {
+        if self.exiting {
+            return;
+        }
+        self.waiting_launches.retain(|request| !request.completion.is_canceled());
+        let canceled_background: Vec<usize> = self.background
+            .iter()
+            .filter(|tab| tab.is_canceled() && !tab.is_saving())
+            .map(|tab| tab.id)
+            .collect();
+        for id in canceled_background {
+            if let Some(index) = self.background.iter().position(|tab| tab.id == id) {
+                let mut closed = self.background.swap_remove(index);
+                closed.completion = None;
+                closed.canceled = None;
+                if self.close_confirmation == Some(CloseConfirmation::Tab(id)) {
+                    self.close_confirmation = None;
+                }
+                self.tab_drag = None;
+                self.tab_order.close(ctx, id);
+                ctx.request_repaint();
+            }
+        }
+        if self.tab.is_canceled() && !self.tab.is_saving() {
+            let id = self.tab.id;
+            if self.background.is_empty() {
+                self.close_confirmation = None;
+                self.exit(ctx, true);
+                return;
+            }
+            self.tab.completion = None;
+            self.tab.canceled = None;
+            let next = self.tab_order.open_ids().skip_while(|&tab| tab != id).nth(1)
+                .or_else(|| self.tab_order.open_ids().rev().nth(1))
+                .expect("Tabs: no replacement tab");
+            let index = self.background.iter().position(|tab| tab.id == next).expect("Tabs: replacement tab is missing");
+            let replacement = self.background.swap_remove(index);
+            let _closed = std::mem::replace(&mut self.tab, replacement);
+            if self.close_confirmation == Some(CloseConfirmation::Tab(id)) {
+                self.close_confirmation = None;
+            }
+            self.tab_drag = None;
+            self.tab_order.close(ctx, id);
+            self.tab_activated(ctx);
+        }
+    }
+
+
     /// The tabs to open again on the next start, in the order of the tab strip, and which of them is active: those that have files and no command line waiting for them. A path that is not Unicode can't be saved, so its tab is left out.
     fn remembered_tabs(&self) -> TabsConfig {
         let mut tabs = TabsConfig::default();
         for id in self.tab_order.open_ids() {
             let tab = if id == self.tab.id { Some(&self.tab) } else { self.background.iter().find(|tab| tab.id == id) };
-            let files = tab.filter(|tab| tab.completion.is_none()).and_then(DocumentTab::reopen_files);
+            let files = tab.filter(|tab| tab.completion.is_none() && !tab.is_canceled()).and_then(DocumentTab::reopen_files);
             let Some(files) = files else { continue };
             let saveable = [Some(&files.a), Some(&files.b), files.c.as_ref(), files.output.as_ref()]
                 .into_iter()
@@ -3066,6 +3127,7 @@ impl eframe::App for KdiffApp {
         let closing = ctx.input(|input| input.viewport().close_requested());
         if !closing && !self.exiting {
             self.receive_launches(ctx, false);
+            self.close_canceled_tabs(ctx);
         }
         self.update_window_state(ctx, frame);
         if closing {
@@ -3644,7 +3706,7 @@ mod tests {
             output: Some("second.txt".into()),
             ..OpenFiles::default()
         };
-        launches.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion: OpenCompletion::TabClosed(completion) }).unwrap();
+        launches.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
         app.receive_launches(&ctx, false);
 
         assert_eq!(app.tab_ids(), [0, 1]);
@@ -3813,7 +3875,7 @@ mod tests {
         let (result, _dispatched) = std::sync::mpsc::channel();
         launch.send(OpenRequest { document: OpenDocument::Open(files_named("a1", "b1")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
         let (completion, _closed) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("git-a", "git-b")), completion: OpenCompletion::TabClosed(completion) }).unwrap();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("git-a", "git-b")), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
         let (result, _dispatched) = std::sync::mpsc::channel();
         launch.send(OpenRequest { document: OpenDocument::Open(files_named("a3", "b3")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
         app.receive_launches(&ctx, false);
@@ -3894,7 +3956,7 @@ mod tests {
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
         let (completion, _result) = std::sync::mpsc::channel();
         let files = OpenFiles { a: "base.txt".into(), b: "left.txt".into(), ..OpenFiles::default() };
-        launch.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion: OpenCompletion::TabClosed(completion) }).unwrap();
+        launch.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
         app.receive_launches(&ctx, true);
         assert!(!app.activate_window);
         let harness = egui_kittest::Harness::builder().build_ui_state(|ui, app| {
@@ -3956,7 +4018,7 @@ mod tests {
         let path = PathBuf::from("base.txt");
         launch.send(OpenRequest {
             document: OpenDocument::Prefill(vec![(Document::A, path.clone())], Default::default()),
-            completion: OpenCompletion::TabClosed(completion),
+            completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() },
         }).unwrap();
         let mut frame = eframe::Frame::_new_kittest();
         for (minimized, expected) in [(true, egui::ViewportCommand::Minimized(false)), (false, egui::ViewportCommand::Focus)] {
@@ -3967,6 +4029,86 @@ mod tests {
         }
         assert_eq!(app.tab.form.path(Document::A), Some(path));
         assert!(!app.activate_window);
+    }
+
+
+    #[test]
+    fn canceling_a_cli_tab_closes_only_that_tab_without_confirmation() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (result, _dispatched) = std::sync::mpsc::channel();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
+        let (completion, _closed) = std::sync::mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        launch.send(OpenRequest {
+            document: OpenDocument::Open(files_named("cli-a", "cli-b")),
+            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
+        }).unwrap();
+        app.receive_launches(&ctx, false);
+        assert_eq!(app.tab_ids(), [0, 1]);
+        assert_eq!(app.tab.id, 1);
+        let mut snapshot = resolved_snapshot();
+        snapshot.output.as_mut().unwrap().modified = true;
+        app.handle_message(&ctx, HostMessage::Event(Event::Snapshot(snapshot)));
+        assert!(app.tab.may_discard_work());
+
+        canceled.store(true, Ordering::Release);
+        app.close_canceled_tabs(&ctx);
+        assert_eq!(app.tab_ids(), [0]);
+        assert_eq!(app.tab.id, 0);
+        assert!(!app.exiting);
+        assert!(app.close_confirmation.is_none());
+        assert!(app.closed_tabs.is_empty());
+    }
+
+
+    #[test]
+    fn canceling_the_only_cli_tab_exits_the_window_without_confirmation() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (completion, _closed) = std::sync::mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        launch.send(OpenRequest {
+            document: OpenDocument::Open(files_named("cli-a", "cli-b")),
+            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
+        }).unwrap();
+        app.receive_launches(&ctx, false);
+        assert_eq!(app.tab_ids(), [0]);
+        let mut snapshot = resolved_snapshot();
+        snapshot.output.as_mut().unwrap().modified = true;
+        app.handle_message(&ctx, HostMessage::Event(Event::Snapshot(snapshot)));
+        assert!(app.tab.may_discard_work());
+
+        canceled.store(true, Ordering::Release);
+        app.close_canceled_tabs(&ctx);
+        assert!(app.exiting);
+        assert!(app.close_confirmation.is_none());
+        assert_eq!(app.config.tabs, TabsConfig::default());
+    }
+
+
+    #[test]
+    fn canceling_a_queued_cli_launch_drops_it_before_opening() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (result, _dispatched) = std::sync::mpsc::channel();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
+        app.receive_launches(&ctx, false);
+        app.close_confirmation = Some(CloseConfirmation::Window);
+
+        let (completion, _closed) = std::sync::mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        launch.send(OpenRequest {
+            document: OpenDocument::Open(files_named("cli-a", "cli-b")),
+            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
+        }).unwrap();
+        app.receive_launches(&ctx, false);
+        assert_eq!(app.waiting_launches.len(), 1);
+        assert_eq!(app.tab_ids(), [0]);
+
+        canceled.store(true, Ordering::Release);
+        app.close_canceled_tabs(&ctx);
+        assert!(app.waiting_launches.is_empty());
+        app.close_confirmation = None;
+        app.receive_launches(&ctx, false);
+        assert_eq!(app.tab_ids(), [0]);
     }
 
 

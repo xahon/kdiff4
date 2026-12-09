@@ -3,6 +3,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,12 +13,15 @@ use kdiff4_gui::{OpenCompletion, OpenDocument, OpenRequest};
 use kdiff4_protocol::{Document, Labels, OpenFiles};
 use serde::{Deserialize, Serialize};
 
+use crate::interrupt;
+
 pub const SERVER_ENV: &str = "KDIFF4_WINDOW_DIRECTORY";
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST: &str = "request.json";
 const CLAIMED: &str = "claimed.json";
 const RESULT: &str = "result";
+const CALLER: &str = "caller";
 
 type Waker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
@@ -110,6 +114,7 @@ pub fn has_window() -> io::Result<bool> {
 
 fn submit(launch: OpenDocument, form: Option<FormSubmission>) -> anyhow::Result<bool> {
     let document = LaunchFiles::new(launch).context("cannot resolve launch paths")?;
+    let watch_caller = form.is_none();
     let request = Invocation { document, form };
     let json = serde_json::to_vec(&request).context("cannot encode launch request")?;
     let cache = dirs::cache_dir().context("no per-user cache directory for the running window")?;
@@ -118,16 +123,22 @@ fn submit(launch: OpenDocument, form: Option<FormSubmission>) -> anyhow::Result<
     for _ in 0..2 {
         let gate = lock_file(&root.join("election")).context("cannot open the window election lock")?;
         gate.lock().context("cannot acquire the window election lock")?;
-        let (window, pending) = match current_window(&root).context("cannot find the running window")? {
-            Some(window) => match PendingRequest::publish(&window, &json) {
-                Ok(pending) => (window, pending),
+        let (window, pending, guard) = match current_window(&root).context("cannot find the running window")? {
+            Some(window) => match PendingRequest::publish(&window, &json, watch_caller) {
+                Ok(pending) => (window, pending, None),
                 Err(error) if error.kind() == ErrorKind::NotFound && !live(&window)? => continue,
                 Err(error) => return Err(error).context("cannot send files to the window"),
             },
-            None => start_window(&root, &json).context("cannot start the Kdiff4 window")?,
+            None => {
+                let (window, pending, guard) = start_window(&root, &json, watch_caller).context("cannot start the Kdiff4 window")?;
+                (window, pending, Some(guard))
+            }
         };
         drop(gate);
         if let Some(success) = pending.wait(&window).context("cannot receive the tab result")? {
+            if let Some(guard) = guard {
+                let _ = guard.release();
+            }
             return Ok(success);
         }
     }
@@ -181,35 +192,64 @@ fn current_window(root: &Path) -> io::Result<Option<PathBuf>> {
 
 
 fn unique_name(prefix: &str) -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{prefix}-{time}-{}", process::id())
+    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{time}-{}-{sequence}", process::id())
 }
 
 
-fn start_window(root: &Path, json: &[u8]) -> anyhow::Result<(PathBuf, PendingRequest)> {
+fn caller_alive(request: &Path) -> io::Result<bool> {
+    let lock = match File::options().read(true).write(true).open(request.join(CALLER)) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+
+fn detach_child(command: &mut process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        command.process_group(0);
+    }
+}
+
+
+fn start_window(root: &Path, json: &[u8], watch_caller: bool) -> anyhow::Result<(PathBuf, PendingRequest, interrupt::ChildGuard)> {
     let name = unique_name("window");
     let window = root.join(&name);
     fs::create_dir(&window)?;
-    let started = (|| {
-        let pending = PendingRequest::publish(&window, json)?;
-        let mut child = process::Command::new(std::env::current_exe()?)
-            .env(SERVER_ENV, &window)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Err(error) = await_window(&window, &mut child).and_then(|()| Ok(fs::write(root.join("current"), name)?)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        Ok(pending)
+    let started: anyhow::Result<_> = (|| {
+        let pending = PendingRequest::publish(&window, json, watch_caller)?;
+        let mut command = process::Command::new(std::env::current_exe()?);
+        command.env(SERVER_ENV, &window).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        detach_child(&mut command);
+        let mut guard = interrupt::ChildGuard::new(command.spawn()?);
+        await_window(&window, guard.child_mut())?;
+        fs::write(root.join("current"), name)?;
+        Ok((pending, guard))
     })();
     if started.is_err() {
         let _ = fs::remove_file(window.join("live"));
         let _ = fs::remove_dir(&window);
     }
-    Ok((window, started?))
+    let (pending, guard) = started?;
+    Ok((window, pending, guard))
 }
 
 
@@ -226,21 +266,29 @@ fn await_window(window: &Path, child: &mut Child) -> anyhow::Result<()> {
 }
 
 
-struct PendingRequest(PathBuf);
+struct PendingRequest {
+    path: PathBuf,
+    caller: Option<File>,
+}
 
 
 impl PendingRequest {
-    fn publish(window: &Path, json: &[u8]) -> io::Result<Self> {
+    fn publish(window: &Path, json: &[u8], watch_caller: bool) -> io::Result<Self> {
         let path = window.join(unique_name("open"));
         fs::create_dir(&path)?;
-        let pending = Self(path);
-        fs::write(pending.0.join("writing"), json)?;
-        fs::rename(pending.0.join("writing"), pending.0.join(REQUEST))?;
+        let mut pending = Self { path, caller: None };
+        if watch_caller {
+            let caller = lock_file(&pending.path.join(CALLER))?;
+            caller.lock()?;
+            pending.caller = Some(caller);
+        }
+        fs::write(pending.path.join("writing"), json)?;
+        fs::rename(pending.path.join("writing"), pending.path.join(REQUEST))?;
         Ok(pending)
     }
 
     fn result(&self) -> io::Result<Option<bool>> {
-        match fs::read(self.0.join(RESULT)) {
+        match fs::read(self.path.join(RESULT)) {
             Ok(bytes) => match bytes.as_slice() {
                 b"1" => Ok(Some(true)),
                 b"0" => Ok(Some(false)),
@@ -259,11 +307,11 @@ impl PendingRequest {
             if !live(window)? {
                 return match self.result()? {
                     Some(success) => Ok(Some(success)),
-                    None if self.0.join(REQUEST).try_exists()? => Ok(None),
+                    None if self.path.join(REQUEST).try_exists()? => Ok(None),
                     None => Err(io::Error::other("the window stopped before the tab finished")),
                 };
             }
-            if !self.0.join(REQUEST).try_exists()? && !self.0.join(CLAIMED).try_exists()? {
+            if !self.path.join(REQUEST).try_exists()? && !self.path.join(CLAIMED).try_exists()? {
                 return self.result()?.map(Some).ok_or_else(|| io::Error::other("the tab result was lost"));
             }
             thread::sleep(POLL_INTERVAL);
@@ -272,16 +320,29 @@ impl PendingRequest {
 }
 
 
+fn remove_request_files(path: &Path) {
+    for name in ["writing", REQUEST, CLAIMED, RESULT, CALLER] {
+        let _ = fs::remove_file(path.join(name));
+    }
+    let _ = fs::remove_dir(path);
+}
+
+
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        for name in ["writing", REQUEST, CLAIMED, RESULT] {
-            let _ = fs::remove_file(self.0.join(name));
-        }
-        let _ = fs::remove_dir(&self.0);
-        if let Some(window) = self.0.parent() {
+        drop(self.caller.take());
+        remove_request_files(&self.path);
+        if let Some(window) = self.path.parent() {
             let _ = fs::remove_dir(window);
         }
     }
+}
+
+
+struct PendingLaunch {
+    path: PathBuf,
+    completion: mpsc::Receiver<bool>,
+    canceled: Option<Arc<AtomicBool>>,
 }
 
 
@@ -308,12 +369,12 @@ impl Server {
                 if let Err(error) = read_requests(&window, &incoming, &wake, &mut pending) {
                     log::error!("cannot read launch requests: {error}");
                 }
-                write_results(&mut pending);
+                write_results(&mut pending, &wake);
                 if stopped.recv_timeout(POLL_INTERVAL) != Err(mpsc::RecvTimeoutError::Timeout) {
                     break;
                 }
             }
-            write_results(&mut pending);
+            write_results(&mut pending, &wake);
             drop(lock);
             let _ = fs::remove_file(window.join("live"));
             let _ = fs::remove_dir(window);
@@ -337,7 +398,7 @@ fn read_requests(
     window: &Path,
     incoming: &mpsc::Sender<OpenRequest>,
     wake: &Waker,
-    pending: &mut Vec<(PathBuf, mpsc::Receiver<bool>)>,
+    pending: &mut Vec<PendingLaunch>,
 ) -> io::Result<()> {
     let mut requests = fs::read_dir(window)?.collect::<io::Result<Vec<_>>>()?;
     requests.sort_by_key(|entry| entry.file_name());
@@ -346,6 +407,10 @@ fn read_requests(
             continue;
         }
         let path = entry.path();
+        if !caller_alive(&path)? {
+            remove_request_files(&path);
+            continue;
+        }
         let claimed = path.join(CLAIMED);
         match fs::rename(path.join(REQUEST), &claimed) {
             Ok(()) => {}
@@ -353,13 +418,18 @@ fn read_requests(
             Err(error) => return Err(error),
         }
         let (completion, completed) = mpsc::channel();
+        let mut canceled = None;
         match read_invocation(&claimed) {
             Ok(Invocation { document, form }) => {
                 let document = document.document();
                 log::info!("launch: {document:?}");
                 let completion = match form {
                     Some(form) => OpenCompletion::Dispatched { result: completion, last_dir: form.last_dir.map(PathBuf::from) },
-                    None => OpenCompletion::TabClosed(completion),
+                    None => {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        canceled = Some(flag.clone());
+                        OpenCompletion::TabClosed { result: completion, canceled: flag }
+                    }
                 };
                 if incoming.send(OpenRequest { document, completion }).is_err() {
                     fs::rename(claimed, path.join(REQUEST))?;
@@ -371,7 +441,7 @@ fn read_requests(
             }
             Err(error) => log::error!("cannot open launch request: {error:#}"),
         }
-        pending.push((path, completed));
+        pending.push(PendingLaunch { path, completion: completed, canceled });
     }
     Ok(())
 }
@@ -382,19 +452,30 @@ fn read_invocation(path: &Path) -> anyhow::Result<Invocation> {
 }
 
 
-fn write_results(pending: &mut Vec<(PathBuf, mpsc::Receiver<bool>)>) {
-    pending.retain(|(path, completion)| {
-        let success = match completion.try_recv() {
-            Ok(success) => success,
-            Err(mpsc::TryRecvError::Disconnected) => false,
-            Err(mpsc::TryRecvError::Empty) => return true,
+fn write_results(pending: &mut Vec<PendingLaunch>, wake: &Waker) {
+    pending.retain(|launch| {
+        let success = match launch.completion.try_recv() {
+            Ok(success) => Some(success),
+            Err(mpsc::TryRecvError::Disconnected) => Some(false),
+            Err(mpsc::TryRecvError::Empty) => None,
         };
-        let writing = path.join("writing");
-        if let Err(error) = fs::write(&writing, if success { b"1" } else { b"0" }).and_then(|()| fs::rename(&writing, path.join(RESULT))) {
-            log::error!("cannot write the tab result: {error}");
-            let _ = fs::remove_file(path.join(CLAIMED));
+        if let Some(success) = success {
+            let writing = launch.path.join("writing");
+            if let Err(error) = fs::write(&writing, if success { b"1" } else { b"0" }).and_then(|()| fs::rename(&writing, launch.path.join(RESULT))) {
+                log::error!("cannot write the tab result: {error}");
+                let _ = fs::remove_file(launch.path.join(CLAIMED));
+            }
+            return false;
         }
-        false
+        if let Some(canceled) = &launch.canceled && matches!(caller_alive(&launch.path), Ok(false)) {
+            canceled.store(true, Ordering::Release);
+            if let Some(wake) = wake.get() {
+                wake();
+            }
+            remove_request_files(&launch.path);
+            return false;
+        }
+        true
     });
 }
 
@@ -469,12 +550,12 @@ mod tests {
         fs::write(root.0.join("current"), name).unwrap();
         assert_eq!(current_window(&root.0).unwrap(), Some(window.clone()));
 
-        let first = PendingRequest::publish(&window, &serde_json::to_vec(&merge_request("first.txt")).unwrap()).unwrap();
-        let second = PendingRequest::publish(&window, &serde_json::to_vec(&merge_request("second.txt")).unwrap()).unwrap();
+        let first = PendingRequest::publish(&window, &serde_json::to_vec(&merge_request("first.txt")).unwrap(), true).unwrap();
+        let second = PendingRequest::publish(&window, &serde_json::to_vec(&merge_request("second.txt")).unwrap(), true).unwrap();
         for _ in 0..2 {
             let OpenRequest { document, completion } = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
             let OpenDocument::Open(files) = document else { panic!("expected merge request") };
-            let OpenCompletion::TabClosed(result) = completion else { panic!("expected a tab result") };
+            let OpenCompletion::TabClosed { result, .. } = completion else { panic!("expected a tab result") };
             result.send(files.output.unwrap().ends_with("second.txt")).unwrap();
         }
         drop(server);
@@ -488,11 +569,11 @@ mod tests {
     fn startup_request_is_ready_before_the_gui_draws() {
         let window = TestDirectory::new();
         let launch = merge_request("first.txt");
-        let _pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap()).unwrap();
+        let _pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap(), true).unwrap();
         let (_server, incoming, _) = Server::start(window.0.clone()).unwrap();
         let request = incoming.try_recv().unwrap();
         assert_eq!(request.document, launch.document.document());
-        assert!(matches!(request.completion, OpenCompletion::TabClosed(_)));
+        assert!(matches!(request.completion, OpenCompletion::TabClosed { .. }));
     }
 
     #[test]
@@ -502,7 +583,7 @@ mod tests {
         let mut launch = merge_request("output.txt");
         let last_dir = window.0.join("files");
         launch.form = Some(FormSubmission { last_dir: Some(last_dir.clone().into_os_string()) });
-        let pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap()).unwrap();
+        let pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap(), false).unwrap();
         let request = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(request.document, launch.document.document());
         let OpenCompletion::Dispatched { result, last_dir: recent } = request.completion else { panic!("expected a dispatch result") };
@@ -515,7 +596,44 @@ mod tests {
     #[test]
     fn a_request_left_unclaimed_by_a_closed_window_can_be_retried() {
         let window = TestDirectory::new();
-        let pending = PendingRequest::publish(&window.0, b"unused").unwrap();
+        let pending = PendingRequest::publish(&window.0, b"unused", true).unwrap();
         assert_eq!(pending.wait(&window.0).unwrap(), None);
+    }
+
+    #[test]
+    fn losing_a_waiting_caller_cancels_its_tab_and_wakes_the_window() {
+        let window = TestDirectory::new();
+        let (server, incoming, waker) = Server::start(window.0.clone()).unwrap();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = woke.clone();
+        let _ = waker.set(Box::new(move || woke_flag.store(true, Ordering::Release)));
+        let mut pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("canceled.txt")).unwrap(), true).unwrap();
+        let request_dir = pending.path.clone();
+        let OpenRequest { completion, .. } = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        let OpenCompletion::TabClosed { result: _result, canceled } = completion else { panic!("expected a tab result") };
+        assert!(!canceled.load(Ordering::Acquire));
+        woke.store(false, Ordering::Release);
+
+        // Simulate the launcher terminating abruptly: the OS releases the `caller` lock without touching the request files.
+        drop(pending.caller.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !canceled.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "server did not cancel the tab after the caller lock dropped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(woke.load(Ordering::Acquire));
+        assert!(!request_dir.exists());
+        drop(server);
+    }
+
+    #[test]
+    fn an_abandoned_unclaimed_request_is_discarded_without_opening_a_tab() {
+        let window = TestDirectory::new();
+        let mut pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("abandoned.txt")).unwrap(), true).unwrap();
+        let request_dir = pending.path.clone();
+        drop(pending.caller.take());
+        let (_server, incoming, _) = Server::start(window.0.clone()).unwrap();
+        assert!(incoming.try_recv().is_err());
+        assert!(!request_dir.exists());
     }
 }

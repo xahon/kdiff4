@@ -1,4 +1,4 @@
-/// On Windows the binary is a GUI-subsystem app, so it never opens a console window. When launched from a terminal, this attaches to that terminal's console so stdout and stderr appear there. Handles that already point somewhere, such as a pipe or a file, are kept. A no-op elsewhere.
+/// On Windows the binary is a GUI-subsystem app, so it never opens a console window. When launched from a terminal, this attaches to that terminal's console so Ctrl+C reaches the process and stdout/stderr appear there. Handles that already point somewhere, such as a pipe or a file, are kept. A no-op elsewhere.
 pub fn attach_to_parent() {
     platform::attach_to_parent();
 }
@@ -42,16 +42,24 @@ mod platform {
 
 
     pub fn attach_to_parent() {
-        let missing: Vec<u32> = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-            .into_iter()
-            .filter(|id| !is_usable(std_handle(id.clone())))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        // SAFETY: AttachConsole takes a process id by value and touches no caller memory. It fails harmlessly when the parent has no console, e.g. when started from Explorer.
+        let before = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| (id, std_handle(id)));
+        // SAFETY: AttachConsole takes a process id by value and touches no caller memory. It fails harmlessly when the parent has no console, e.g. when started from Explorer, or when this process is already attached.
         let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
         if !attached {
+            return;
+        }
+        let mut missing = Vec::new();
+        for (id, handle) in before {
+            if is_usable(handle) {
+                if std_handle(id) != handle {
+                    // SAFETY: `handle` was this process's inherited standard handle before AttachConsole ran.
+                    unsafe { SetStdHandle(id, handle) };
+                }
+            } else {
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
             return;
         }
         let name: Vec<u16> = "CONOUT$".encode_utf16().chain(std::iter::once(0)).collect();

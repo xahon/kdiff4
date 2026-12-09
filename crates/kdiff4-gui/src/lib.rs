@@ -41,6 +41,8 @@ mod window_frame;
 mod window_placement;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use kdiff4_protocol::{Client, Document, Labels, OpenFiles};
@@ -71,8 +73,18 @@ pub struct OpenRequest {
 
 
 pub enum OpenCompletion {
-    TabClosed(Sender<bool>),
+    TabClosed { result: Sender<bool>, canceled: Arc<AtomicBool> },
     Dispatched { result: Sender<bool>, last_dir: Option<PathBuf> },
+}
+
+
+impl OpenCompletion {
+    pub fn is_canceled(&self) -> bool {
+        match self {
+            Self::TabClosed { canceled, .. } => canceled.load(Ordering::Acquire),
+            Self::Dispatched { .. } => false,
+        }
+    }
 }
 
 

@@ -99,9 +99,10 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | gui | `window_frame.rs` | the native window's corner rounding (Windows only) |
 | gui | `paths.rs` | cleaning path text from the command line, the Open form and pane headers; eliding a long path from its start; the command that reveals a file in the file manager |
 | bin | `main.rs` | the command line, mapping it to a launch, wiring each tab's protocol client to a host, and relaunching after an update |
-| bin | `instance.rs` | discovers or starts the shared window and exchanges launch requests and tab results through the user's cache directory |
-| bin | `logging.rs` | the logger: rotating files next to the executable, stdout, the level override and the panic hook |
-| bin | `console.rs` | Windows only: attaching to the launching terminal's console so stdout and stderr reach it |
+| bin | `instance.rs` | discovers or starts the shared window and exchanges launch requests, caller liveness locks and tab results through the user's cache directory |
+| bin | `interrupt.rs` | installs the terminal Ctrl+C/termination handler and guards a launcher-started window process so abnormal CLI stops terminate it immediately |
+| bin | `logging.rs` | the logger: rotating files next to the executable (falling back to stdout only if file logging fails), the level override and the panic hook |
+| bin | `console.rs` | Windows only: attaching to the launching terminal's console so Ctrl+C reaches the launcher and stdout/stderr appear there |
 
 
 ## Crates
@@ -785,7 +786,8 @@ Usage: `kdiff4 [OPTIONS] FILE1 [FILE2] [FILE3]`
 - Wiring: the binary starts the host, connects a client over the in-process transport and sends the open command. With `--auto` it drives the session headless; if conflicts remain, the GUI takes over the same client and session, so nothing is loaded twice.
 - The CLI locates the shared window through a versioned directory in the user's cache. It starts the window in a separate process when necessary. A file lock serializes election and the window holds its own lock for its lifetime. Launchers resolve relative paths before sending requests and publish the startup request before spawning the window. The window processes that request before drawing, then reads subsequent requests and publishes results on a worker thread.
 - An argument-free invocation runs the standalone Open window until the user cancels or the main window dispatches its request. An invocation with A and B opens the files directly. With fewer inputs, any supplied paths prefill the form inside the main window. A CLI file invocation waits for its tab to close, including when the window was already running. If its tab is the last one, closing the main window completes the invocation. A comparison exits with `0` after a successful open. A merge exits with `0` after saving the result to the requested output path, or to a chosen path when the invocation omitted the output, provided the result has no unsaved changes when the tab closes. Closing without saving, an error, and invalid usage exit with `1`.
-- On Windows the binary is a GUI-subsystem executable, so no console window opens. The launcher attaches to its parent's console for `--help` and errors while preserving redirected stdout and stderr. Shells may return to the prompt at once, while `git mergetool` and `git difftool` wait for the launcher and receive its tab's exit code.
+- On Windows the binary is a GUI-subsystem executable, so no console window opens. The launcher attaches to its parent's console for Ctrl+C, `--help` and errors while preserving redirected stdout and stderr. Shells may return to the prompt at once, while `git mergetool`, `git difftool` and wrappers like `cargo run` wait for the launcher and receive its tab's exit code.
+- Pressing Ctrl+C (or sending `SIGINT`/`SIGTERM` on Unix) in a waiting terminal stops the process immediately as an abnormal stop: a standalone Open window exits at once; a CLI launcher that started the comparison window kills that window process (also enforced by a Windows Job Object if the launcher is hard-killed) and exits at once; a CLI launcher attached to an already-running shared window exits at once and releases its per-request caller lock, causing the window to close only that CLI's tab without confirmation (or exit if it is the only tab).
 - Any option not in the table is rejected with a usage error. Differences from kdiff3's command line are listed in `DEVIATIONS.md`.
 
 ## Error handling and logging
@@ -793,7 +795,7 @@ Usage: `kdiff4 [OPTIONS] FILE1 [FILE2] [FILE3]`
 - `kdiff4-core`, `kdiff4-protocol` and `kdiff4-gui` expose `thiserror` enums; the binary wraps them with `anyhow` and `.context(...)`.
 - No bare `unwrap()` outside tests. Startup failures use `.expect("<Subsystem>: message")`.
 - Logging everything. Library crates only call the `log` macros; the binary installs the logger, after the command line is parsed, so `--help` and usage errors stay on the console.
-- Window log records go to rotating files in a `logs` folder next to the executable, with local timestamps. The current file is `kdiff4_rCURRENT.log`; at 5 MB it is renamed to `kdiff4_r00000.log`, `kdiff4_r00001.log` and so on (higher is newer), and the 5 newest rotated files are kept. A new run appends to the current file. The window process uses detached standard streams so it can keep running after a launcher and its redirected pipes close.
+- Log records go to rotating files in a `logs` folder next to the executable, with local timestamps, without duplicating them to stdout (falling back to stdout only when the log folder cannot be used). The current file is `kdiff4_rCURRENT.log`; at 5 MB it is renamed to `kdiff4_r00000.log`, `kdiff4_r00001.log` and so on (higher is newer), and the 5 newest rotated files are kept. A new run appends to the current file. The window process uses detached standard streams so it can keep running after a launcher and its redirected pipes close.
 - Level: kdiff4's crates log at info and above, dependencies at warn and above. The `KDIFF4_LOG` environment variable (off, error, warn, info, debug, trace) changes kdiff4's level for one run; an unknown value is reported and info is used.
 - Logged at info: start (with the log folder), the launch arguments, opened files, reloads, output path changes, saves, and exit. Requests and D edits are logged at debug, failed requests at warn, and panics at error.
 

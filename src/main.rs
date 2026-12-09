@@ -2,6 +2,7 @@
 
 mod console;
 mod instance;
+mod interrupt;
 mod logging;
 
 use std::path::PathBuf;
@@ -161,6 +162,7 @@ fn main() -> ExitCode {
         return exit_code(run_window(PathBuf::from(directory)));
     }
     console::attach_to_parent();
+    interrupt::install();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {

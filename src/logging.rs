@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use flexi_logger::{Cleanup, Criterion, Duplicate, FileSpec, FlexiLoggerError, Logger, LoggerHandle, Naming};
+use flexi_logger::{Cleanup, Criterion, FileSpec, FlexiLoggerError, Logger, LoggerHandle, Naming};
 
 /// Environment variable that sets the level of kdiff4's own messages for one run.
 pub const LEVEL_VARIABLE: &str = "KDIFF4_LOG";
@@ -29,15 +29,13 @@ pub fn log_directory() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("logs")))
 }
 
-/// Logs to rotating files in `directory` and duplicates every record to stdout.
+/// Logs to rotating files in `directory`.
 pub fn start_with_files(directory: &Path, spec: &str) -> Result<LoggerHandle, FlexiLoggerError> {
     Logger::try_with_str(spec)?
         .log_to_file(FileSpec::default().directory(directory).basename(BASENAME).suppress_timestamp())
         .rotate(Criterion::Size(ROTATE_SIZE), Naming::Numbers, Cleanup::KeepLogFiles(KEPT_FILES))
         .append()
-        .duplicate_to_stdout(Duplicate::All)
         .format_for_files(flexi_logger::opt_format)
-        .format_for_stdout(flexi_logger::opt_format)
         .start()
 }
 
