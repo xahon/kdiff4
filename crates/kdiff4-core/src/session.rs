@@ -250,7 +250,7 @@ impl Session {
         Ok(())
     }
 
-    /// Moves the current region from `from` (the current region when `None`, the document's start or end when there is none either) to the next or previous region `to` looks for. Differences include hand-edited regions, so a line split out of a stable region by an edit can be reached, and, with `include_alignments`, the first region of every applied alignment. `Ok(None)` when there is none; the current region stays.
+    /// Moves the current region from `from` (the current region when `None`, the document's start or end when there is none either) to the next or previous region `to` looks for. Differences include hand-edited and unresolved regions, so a line split out of a stable region by an edit or toggled unresolved can be reached, and, with `include_alignments`, the first region of every applied alignment. Conflicts include both unresolved regions and regions whose status is a conflict, even after D resolves them. `Ok(None)` when there is none; the current region stays.
     pub fn navigate(&mut self, base: &Revision, from: Option<usize>, to: Navigation, include_alignments: bool) -> Result<Option<usize>, CoreError> {
         self.check_base(base)?;
         let regions = self.merge.regions();
@@ -268,8 +268,12 @@ impl Session {
             Vec::new()
         };
         let wanted = |index: &usize| match to {
-            Navigation::PreviousDifference | Navigation::NextDifference => merge::is_difference(&regions[*index].status) || states.get(*index).is_some_and(|state| state.merge.edited) || stops.contains(index),
-            Navigation::PreviousConflict | Navigation::NextConflict => regions[*index].status.is_conflict(),
+            Navigation::PreviousDifference | Navigation::NextDifference => {
+                merge::is_difference(&regions[*index].status) || states.get(*index).is_some_and(|state| state.merge.edited || state.merge.is_unresolved()) || stops.contains(index)
+            }
+            Navigation::PreviousConflict | Navigation::NextConflict => {
+                regions[*index].status.is_conflict() || states.get(*index).is_some_and(|state| state.merge.is_unresolved())
+            }
         };
         let found = match to {
             Navigation::NextDifference | Navigation::NextConflict => (from.map_or(0, |index| index + 1)..count).find(wanted),
@@ -1947,9 +1951,35 @@ cc
     #[test]
     fn navigation_counts_resolved_conflicts() {
         let dir = temp_dir("navigate-resolved");
-        let mut session = merge_of(&dir, &["s", "a"], &["s", "b"], &["s", "c"]);
+        let mut session = merge_of(&dir, &["s", "a1", "m", "a2", "t"], &["s", "b1", "m", "b2", "t"], &["s", "c1", "m", "c2", "t"]);
+        // Resolve the first conflict by choice and the second by typing over its conflict marker.
         session.set_choice(&session.revision(), 1, Choice::Hunks(vec![Document::B])).unwrap();
-        assert_eq!(session.navigate(&session.revision(), Some(0), Navigation::NextConflict, false).unwrap(), Some(1));
+        let offset = output_text(&session).find("m\n").unwrap() + 2;
+        session.edit_output(&OutputEdit { region: Some(3), ..edit(&session, offset..offset, "mine\n") }, &BuiltinEngine).unwrap();
+        let base = session.revision();
+        assert_eq!(session.unresolved_count(), 0);
+        assert_eq!(session.navigate(&base, Some(0), Navigation::NextConflict, false).unwrap(), Some(1));
+        assert_eq!(session.navigate(&base, Some(1), Navigation::NextConflict, false).unwrap(), Some(3));
+        assert_eq!(session.navigate(&base, Some(3), Navigation::NextConflict, false).unwrap(), None);
+        assert_eq!(session.navigate(&base, Some(4), Navigation::PreviousConflict, false).unwrap(), Some(3));
+        assert_eq!(session.navigate(&base, Some(3), Navigation::PreviousConflict, false).unwrap(), Some(1));
+        assert_eq!(session.navigate(&base, Some(1), Navigation::PreviousConflict, false).unwrap(), None);
+    }
+
+
+    #[test]
+    fn navigation_finds_manually_unresolved_regions() {
+        let dir = temp_dir("navigate-manual-unresolved");
+        let mut session = merge_of(&dir, &["same", "base", "tail"], &["same", "left", "tail"], &["same", "base", "tail"]);
+        assert_eq!(session.navigate(&session.revision(), Some(0), Navigation::NextConflict, false).unwrap(), None);
+        session.set_choice(&session.revision(), 1, Choice::Unresolved).unwrap();
+        let base = session.revision();
+        assert_eq!(session.navigate(&base, Some(0), Navigation::NextConflict, false).unwrap(), Some(1));
+        assert_eq!(session.navigate(&base, Some(2), Navigation::PreviousConflict, false).unwrap(), Some(1));
+        session.set_choice(&base, 0, Choice::Unresolved).unwrap();
+        let base = session.revision();
+        assert_eq!(session.navigate(&base, Some(1), Navigation::PreviousConflict, false).unwrap(), Some(0));
+        assert_eq!(session.navigate(&base, Some(1), Navigation::PreviousDifference, false).unwrap(), Some(0));
     }
 
     #[test]

@@ -270,7 +270,7 @@ pub struct HeuristicProposal {
     pub blocked: usize,
 }
 
-/// Where a navigate command moves the current region. A difference is a region whose hunks are not all equal; a conflict is one that needs a decision before auto-resolve can merge it, whether or not D has resolved it since.
+/// Where a navigate command moves the current region. A difference is a region whose hunks are not all equal (or that D hand-edits or leaves unresolved); a conflict is one that needs a decision before auto-resolve can merge it, whether or not D has resolved it since, or any other region left unresolved in D.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Navigation {
     PreviousDifference,

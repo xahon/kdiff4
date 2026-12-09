@@ -1010,9 +1010,24 @@ Shortcut: {}", link.display()),
                         {
                             self.tab.panes.set_caret(Document::D, Cursor::at(editing::position_of(lines, offset)), None);
                             self.tab.panes.reveal_caret = true;
-                        }
-                        if let Some(region) = chosen_region {
+                        } else if let Some(region) = chosen_region {
                             self.focus_output_region(region);
+                        } else if edits_output
+                            && let Some((Document::D, cursor)) = self.tab.panes.caret
+                            && let Some(mirror) = self.tab.mirror.as_ref()
+                        {
+                            if let Some(lines) = lines_of(mirror, Document::D) {
+                                let clamped = Cursor {
+                                    anchor: editing::clamp(lines, cursor.anchor),
+                                    head: editing::clamp(lines, cursor.head),
+                                };
+                                self.tab.panes.caret = Some((Document::D, clamped));
+                            }
+                            if let Some(row) = self.tab.panes.void_row
+                                && rows_of(mirror, Document::D).and_then(|rows| rows.row(row)).is_none_or(|pane_row| pane_row.line.is_some())
+                            {
+                                self.tab.panes.void_row = None;
+                            }
                         }
                         if let Some(number) = asked {
                             self.tab.inset_prompt = self.tab.mirror.as_ref().and_then(|mirror| mirror.alignments().insets.iter().find(|choice| choice.number == number).cloned());
@@ -4631,6 +4646,45 @@ mod tests {
         let commands = sent(harness.into_state(), host);
         assert!(commands.iter().any(|command| matches!(command, Command::Navigate { to: Navigation::NextConflict, .. })));
         assert!(commands.iter().any(|command| matches!(command, Command::SetChoice { region: 0, choice: kdiff4_protocol::Choice::Hunks(documents), .. } if *documents == [Document::B, Document::A])));
+    }
+
+
+    #[test]
+    fn resolving_all_conflicts_clears_a_stale_void_row_and_keeps_conflict_navigation_enabled() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let (mut app, host, ctx) = app_on_a_conflict_marker();
+        let region = app.tab.mirror.as_ref().unwrap().comparison().regions[0].clone();
+        let delta = kdiff4_protocol::Delta {
+            revision: kdiff4_protocol::Revision(2),
+            cause: None,
+            change: kdiff4_protocol::Change::OutputEdited {
+                range: 0..0,
+                text: "b\n".to_string(),
+                modified: true,
+                merge: kdiff4_protocol::MergeUpdate {
+                    at: 0,
+                    removed: 1,
+                    regions: vec![region],
+                    merge: vec![kdiff4_protocol::RegionMerge {
+                        choice: kdiff4_protocol::Choice::Hunks(vec![Document::B]),
+                        edited: false,
+                        output_lines: 1,
+                    }],
+                },
+            },
+        };
+        app.handle_message(&ctx, HostMessage::Event(kdiff4_protocol::Event::Delta(delta)));
+        assert_eq!(app.tab.mirror.as_ref().unwrap().unresolved_count(), 0);
+        assert_eq!(app.tab.panes.void_row, None);
+        assert_eq!(app.caret_region(), Some(0));
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 200.0)).with_context_setup(egui_extras::install_image_loaders).build_ui_state(|ui, app: &mut KdiffApp| app.show_toolbar(ui), app);
+        harness.run_steps(3);
+        assert!(!harness.get_by_label("Prev Conflict").accesskit_node().is_disabled());
+        assert!(!harness.get_by_label("Next Conflict").accesskit_node().is_disabled());
+        harness.get_by_label("Prev Conflict").click();
+        harness.run_steps(2);
+        let commands = sent(harness.into_state(), host);
+        assert!(commands.iter().any(|command| matches!(command, Command::Navigate { from: Some(0), to: Navigation::PreviousConflict, .. })));
     }
 
     #[test]
