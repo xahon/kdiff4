@@ -1,3 +1,4 @@
+use egui::style::ScrollStyle;
 use egui::{Color32, CornerRadius, FontId, Frame, Id, Margin, Stroke, Style, TextStyle, Theme, ThemePreference, Ui};
 use kdiff4_protocol::Document;
 
@@ -9,6 +10,8 @@ const FILL_SHARE: u16 = 20;
 /// The same for the stronger fill of active gutter blocks and char-diff backgrounds.
 const ACTIVE_SHARE: u16 = 50;
 pub const UI_ACCENT_BRIGHTNESS: u8 = 10;
+pub const SCROLL_BAR_WIDTH: f32 = 6.0;
+pub const SCROLL_BAR_FLOATING_WIDTH: f32 = 2.0;
 
 
 pub const fn ui_accent(background: Color32) -> Color32 {
@@ -279,6 +282,11 @@ pub fn configure_style(style: &mut Style, palette: &Palette, view: &ViewConfig) 
     }
     visuals.text_options.font_hinting = view.font_hinting;
     visuals.text_options.subpixel_binning = view.subpixel_positioning;
+    style.spacing.scroll = ScrollStyle {
+        bar_width: SCROLL_BAR_WIDTH,
+        floating_width: SCROLL_BAR_FLOATING_WIDTH,
+        ..ScrollStyle::floating()
+    };
     style.text_styles.insert(TextStyle::Monospace, FontId::monospace(view.font_size));
 }
 
@@ -505,6 +513,18 @@ mod tests {
             ..ThemeColors::default()
         };
         assert_eq!(customized(Theme::Light, &colors).pane_text, Color32::from_rgb(4, 5, 6));
+    }
+
+    #[test]
+    fn configure_style_uses_thin_floating_scrollbars() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut style = Style::default();
+            configure_style(&mut style, palette(theme), &ViewConfig::default());
+            assert!(style.spacing.scroll.floating);
+            assert_eq!(style.spacing.scroll.floating_allocated_width, 0.0);
+            assert_eq!(style.spacing.scroll.bar_width, SCROLL_BAR_WIDTH);
+            assert_eq!(style.spacing.scroll.floating_width, SCROLL_BAR_FLOATING_WIDTH);
+        }
     }
 
     #[test]

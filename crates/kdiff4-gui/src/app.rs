@@ -2986,6 +2986,8 @@ Shortcut: {}", link.display()),
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 0 });
         let strip = egui::Panel::top("document_tabs").show_separator_line(false).frame(frame).show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
+                ui.spacing_mut().scroll.bar_width = document_tabs::SCROLL_BAR_WIDTH;
+                ui.spacing_mut().scroll.floating_width = document_tabs::SCROLL_BAR_FLOATING_WIDTH;
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let rects = self.tab_order.allocate(ui);
@@ -4133,6 +4135,52 @@ mod tests {
         assert_eq!(harness.state().tab.id, 1);
         assert_eq!(harness.state().tab_ids(), [1]);
         assert!(harness.query_by_label("Close second.txt").is_none());
+    }
+
+
+    #[test]
+    fn the_tab_strip_scrollbar_stays_below_tab_text_and_does_not_steal_tab_clicks() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, _host, ctx) = app_with_session();
+        for name in ["second.txt", "third.txt", "fourth.txt", "fifth.txt"] {
+            assert!(app.activate_new_tab(&ctx));
+            app.tab.form.set_path(Document::A, Path::new(name));
+        }
+        app.activate_tab(&ctx, 0);
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(340.0, 190.0))
+            .with_step_dt(0.05)
+            .with_context_setup(|ctx| {
+                egui_extras::install_image_loaders(ctx);
+                theme::apply_style(ctx, &ViewConfig::default());
+            })
+            .build_ui_state(|ui, app| app.show_tabs(ui), app);
+        harness.run_steps(2);
+        let bar = harness.get_by_role(egui::Role::ScrollBar).rect();
+        assert_eq!(bar.height(), document_tabs::SCROLL_BAR_WIDTH);
+        harness.hover_at(bar.center());
+        harness.run_steps(8);
+
+        let bar = harness.get_by_role(egui::Role::ScrollBar).rect();
+        let second = harness.get_by_role_and_label(egui::Role::Tab, "second.txt").rect();
+        let close = harness.get_by_label("Close second.txt").rect();
+        let title = harness.output().shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == "second.txt" => Some(text.visual_bounding_rect()),
+            _ => None,
+        }).unwrap();
+        assert!(bar.top() >= title.bottom(), "scrollbar top {} overlapped tab title bottom {}", bar.top(), title.bottom());
+        assert!(bar.top() >= close.bottom(), "scrollbar top {} overlapped close button bottom {}", bar.top(), close.bottom());
+
+        // Click in the lower part of the tab, above the thin scrollbar, where egui's 10 px default bar used to capture clicks.
+        let lower_tab = egui::pos2(second.center().x, second.bottom() - 6.0);
+        assert!(lower_tab.y < bar.top());
+        harness.hover_at(lower_tab);
+        harness.step();
+        harness.event(egui::Event::PointerButton { pos: lower_tab, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        harness.step();
+        harness.event(egui::Event::PointerButton { pos: lower_tab, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab.id, 1);
     }
 
 

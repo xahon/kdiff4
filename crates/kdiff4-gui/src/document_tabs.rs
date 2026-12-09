@@ -10,6 +10,9 @@ const PANEL_WIDTH: f32 = 151.0;
 const CLOSE_SIZE: Vec2 = egui::vec2(22.0, 16.0);
 const CLOSE_INSET: f32 = 6.0;
 const TITLE_PADDING: Vec2 = egui::vec2(12.0, 6.0);
+/// Keeps the tab strip's floating scrollbar strictly under the title text and close button even on hover.
+pub const SCROLL_BAR_WIDTH: f32 = 4.0;
+pub const SCROLL_BAR_FLOATING_WIDTH: f32 = 1.5;
 const CORNER_RADIUS_REDUCTION: u8 = 2;
 const MARQUEE_SPEED: f64 = 45.0;
 const MARQUEE_END_PAUSE: f64 = 2.0;
@@ -494,5 +497,12 @@ mod tests {
             harness.run_steps(3);
             assert_eq!(tint(&harness.output().shapes), idle);
         }
+    }
+
+
+    #[test]
+    fn tab_scrollbar_fits_inside_bottom_title_padding() {
+        assert!(SCROLL_BAR_FLOATING_WIDTH <= SCROLL_BAR_WIDTH);
+        assert!(SCROLL_BAR_WIDTH < TITLE_PADDING.y);
     }
 }
