@@ -202,7 +202,7 @@ fn unique_name(prefix: &str) -> String {
 fn caller_alive(request: &Path) -> io::Result<bool> {
     let lock = match File::options().read(true).write(true).open(request.join(CALLER)) {
         Ok(lock) => lock,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
     match lock.try_lock() {
@@ -407,10 +407,6 @@ fn read_requests(
             continue;
         }
         let path = entry.path();
-        if !caller_alive(&path)? {
-            remove_request_files(&path);
-            continue;
-        }
         let claimed = path.join(CLAIMED);
         match fs::rename(path.join(REQUEST), &claimed) {
             Ok(()) => {}
@@ -421,6 +417,10 @@ fn read_requests(
         let mut canceled = None;
         match read_invocation(&claimed) {
             Ok(Invocation { document, form }) => {
+                if form.is_none() && !caller_alive(&path)? {
+                    remove_request_files(&path);
+                    continue;
+                }
                 let document = document.document();
                 log::info!("launch: {document:?}");
                 let completion = match form {
@@ -613,6 +613,10 @@ mod tests {
         let OpenCompletion::TabClosed { result: _result, canceled } = completion else { panic!("expected a tab result") };
         assert!(!canceled.load(Ordering::Acquire));
         woke.store(false, Ordering::Release);
+
+        // Wait past a server poll cycle so read_requests runs against the already-claimed directory before the caller dies.
+        thread::sleep(POLL_INTERVAL * 2);
+        assert!(!canceled.load(Ordering::Acquire));
 
         // Simulate the launcher terminating abruptly: the OS releases the `caller` lock without touching the request files.
         drop(pending.caller.take());
