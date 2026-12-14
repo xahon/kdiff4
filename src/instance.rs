@@ -503,11 +503,11 @@ fn write_results(pending: &mut Vec<PendingLaunch>, wake: &Waker) {
             return false;
         }
         if let Some(canceled) = &launch.canceled && matches!(caller_alive(&launch.path), Ok(false)) {
+            remove_request_files(&launch.path);
             canceled.store(true, Ordering::Release);
             if let Some(wake) = wake.get() {
                 wake();
             }
-            remove_request_files(&launch.path);
             return false;
         }
         true
@@ -669,6 +669,11 @@ mod tests {
         let OpenRequest { completion, .. } = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
         let OpenCompletion::TabClosed { result: _result, canceled } = completion else { panic!("expected a tab result") };
         assert!(!canceled.load(Ordering::Acquire));
+        let initial_wake_deadline = Instant::now() + Duration::from_secs(5);
+        while !woke.load(Ordering::Acquire) {
+            assert!(Instant::now() < initial_wake_deadline, "server did not wake the window for the incoming request");
+            thread::sleep(Duration::from_millis(10));
+        }
         woke.store(false, Ordering::Release);
 
         // Wait past a server poll cycle so read_requests runs against the already-claimed directory before the caller dies.
@@ -678,11 +683,10 @@ mod tests {
         // Simulate the launcher terminating abruptly: the OS releases the `caller` lock without touching the request files.
         drop(pending.caller.take());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !canceled.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "server did not cancel the tab after the caller lock dropped");
+        while !canceled.load(Ordering::Acquire) || !woke.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "server did not cancel the tab and wake the window after the caller lock dropped");
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(woke.load(Ordering::Acquire));
         assert!(!request_dir.exists());
         drop(server);
     }
