@@ -1,8 +1,12 @@
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::epaint::text::cursor::CCursor;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align2, Color32, CursorIcon, FontId, Galley, Key, LayerId, Modifiers, Order, Painter, PointerButton, Pos2, Rangef, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, FontId, Galley, Id, Key, LayerId, Modifiers, Order, Painter, PointerButton, Pos2, Rangef, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2};
 
 use kdiff4_protocol::{AlignmentMark, Document, LineCharRuns, LineSyntaxSpans, RegionMerge, SyntaxSpan};
 
@@ -49,6 +53,195 @@ pub const FOLD_ELLIPSIS: &str = "...";
 /// Space between a folded header's text and its Fold Ellipsis, and around the dots inside the ellipsis' frame, in characters.
 const FOLD_ELLIPSIS_GAP: f32 = 0.5;
 const FOLD_ELLIPSIS_PADDING: f32 = 0.25;
+/// Maximum number of shaped row galleys kept per pane cache before evicting the least recently used half.
+const MAX_GALLEY_CACHE_ENTRIES: usize = 512;
+
+
+/// Bumps the font generation counter stored in egui context data so cached row galleys rebuild after monospace font family changes.
+pub fn invalidate_font_cache(ctx: &egui::Context) {
+    let id = font_generation_id();
+    ctx.data_mut(|data| {
+        let next = data.get_temp::<u64>(id).unwrap_or(0).wrapping_add(1);
+        data.insert_temp(id, next);
+    });
+}
+
+
+fn font_generation_id() -> Id {
+    Id::unique("kdiff4_font_generation")
+}
+
+
+fn font_generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|data| data.get_temp::<u64>(font_generation_id()).unwrap_or(0))
+}
+
+
+struct CachedGalley {
+    galley: Arc<Galley>,
+    last_used: u64,
+}
+
+
+#[derive(Default)]
+struct RowGalleyCache {
+    tick: u64,
+    entries: HashMap<u64, CachedGalley>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+
+impl RowGalleyCache {
+    fn get_or_insert(
+        &mut self,
+        ui: &Ui,
+        font_gen: u64,
+        pixels_per_point_bits: u32,
+        text: &str,
+        segments: &[(Range<usize>, CharStyle)],
+        syntax: &[SyntaxSpan],
+        font_id: &FontId,
+        palette: &Palette,
+    ) -> Arc<Galley> {
+        let key = row_galley_key(font_gen, pixels_per_point_bits, text, segments, syntax, font_id, palette);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick.clone();
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.galley.job.text == text
+        {
+            entry.last_used = tick;
+            return entry.galley.clone();
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let galley = layout_styled(ui, text, segments, syntax, font_id, palette);
+        self.entries.insert(key, CachedGalley { galley: galley.clone(), last_used: tick });
+        if self.entries.len() > MAX_GALLEY_CACHE_ENTRIES {
+            let mut ticks: Vec<u64> = self.entries.values().map(|entry| entry.last_used.clone()).collect();
+            ticks.sort_unstable();
+            let cutoff = ticks[ticks.len() / 2].clone();
+            self.entries.retain(|_, entry| entry.last_used >= cutoff);
+        }
+        galley
+    }
+}
+
+
+fn row_galley_key(
+    font_gen: u64,
+    pixels_per_point_bits: u32,
+    text: &str,
+    segments: &[(Range<usize>, CharStyle)],
+    syntax: &[SyntaxSpan],
+    font_id: &FontId,
+    palette: &Palette,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    font_gen.hash(&mut hasher);
+    pixels_per_point_bits.hash(&mut hasher);
+    font_id.size.to_bits().hash(&mut hasher);
+    font_id.family.hash(&mut hasher);
+    palette.pane_text.hash(&mut hasher);
+    palette.red().hash(&mut hasher);
+    text.hash(&mut hasher);
+    segments.len().hash(&mut hasher);
+    for (columns, style) in segments {
+        columns.start.hash(&mut hasher);
+        columns.end.hash(&mut hasher);
+        style.hash(&mut hasher);
+    }
+    syntax.len().hash(&mut hasher);
+    if !syntax.is_empty() {
+        palette.syntax.comment.hash(&mut hasher);
+        palette.syntax.keyword.hash(&mut hasher);
+        palette.syntax.ty.hash(&mut hasher);
+        palette.syntax.function.hash(&mut hasher);
+        palette.syntax.string.hash(&mut hasher);
+        palette.syntax.number.hash(&mut hasher);
+        palette.syntax.constant.hash(&mut hasher);
+        palette.syntax.attribute.hash(&mut hasher);
+        palette.syntax.property.hash(&mut hasher);
+        for span in syntax {
+            span.range.start.hash(&mut hasher);
+            span.range.end.hash(&mut hasher);
+            span.kind.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+
+fn pane_galley_cache(ui: &Ui, id_salt: &str) -> Arc<Mutex<RowGalleyCache>> {
+    let cache_id = ui.make_persistent_id((id_salt, "galley_cache"));
+    ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(cache_id, || Arc::new(Mutex::new(RowGalleyCache::default())))
+            .clone()
+    })
+}
+
+
+#[derive(Default)]
+struct AlignmentGeometry {
+    places: Vec<Place>,
+    arrows: Vec<alignment_gutter::Arrow>,
+    lanes: Vec<usize>,
+    depths: Vec<usize>,
+}
+
+
+struct AlignmentGeometryEntry {
+    rows_id: Option<u64>,
+    rows_len: usize,
+    line_count: usize,
+    has_arrows: bool,
+    marks: Vec<AlignmentMark>,
+    geometry: Arc<AlignmentGeometry>,
+}
+
+
+fn cached_alignment_geometry(ui: &Ui, id_salt: &str, marks: &[AlignmentMark], rows: Rows<'_>, line_count: usize, has_arrows: bool) -> Arc<AlignmentGeometry> {
+    if marks.is_empty() {
+        return Arc::new(AlignmentGeometry::default());
+    }
+    let cache_id = ui.make_persistent_id((id_salt, "alignment_geometry"));
+    let slot: Arc<Mutex<Option<AlignmentGeometryEntry>>> = ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(cache_id, || Arc::new(Mutex::new(None)))
+            .clone()
+    });
+    let rows_id = rows.cache_id();
+    let rows_len = rows.len();
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = guard.as_ref()
+        && entry.rows_id == rows_id
+        && entry.rows_len == rows_len
+        && entry.line_count == line_count
+        && entry.has_arrows == has_arrows
+        && entry.marks.as_slice() == marks
+    {
+        return entry.geometry.clone();
+    }
+    let places: Vec<Place> = marks.iter().map(|mark| alignment_gutter::place(mark, rows, line_count)).collect();
+    let arrows: Vec<alignment_gutter::Arrow> = if has_arrows {
+        marks.iter().filter_map(|mark| alignment_gutter::arrow(mark, marks, &places)).collect()
+    } else {
+        Vec::new()
+    };
+    let lanes = alignment_gutter::assign_lanes(&arrows);
+    let depths = alignment_gutter::depths(marks);
+    let geometry = Arc::new(AlignmentGeometry { places, arrows, lanes, depths });
+    *guard = Some(AlignmentGeometryEntry {
+        rows_id,
+        rows_len,
+        line_count,
+        has_arrows,
+        marks: marks.to_vec(),
+        geometry: geometry.clone(),
+    });
+    geometry
+}
 
 /// What a pane shows left of its text, after the line numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,21 +542,21 @@ pub fn show(
         void_row: caret.void_row.filter(|row| rows.row(*row).is_some_and(|pane_row| pane_row.line.is_none())),
     });
     let char_width = ui.painter().layout_no_wrap("0".to_string(), font_id.clone(), palette.pane_text).size().x;
-    let places: Vec<Place> = marks.marks.iter().map(|mark| alignment_gutter::place(mark, rows, lines.count())).collect();
-    let arrows: Vec<alignment_gutter::Arrow> = if style.alignment_color.is_some() {
-        marks.marks.iter().filter_map(|mark| alignment_gutter::arrow(mark, marks.marks, &places)).collect()
-    } else {
-        Vec::new()
-    };
-    let lanes = alignment_gutter::assign_lanes(&arrows);
-    let depths = alignment_gutter::depths(marks.marks);
+    let alignment_geometry = cached_alignment_geometry(ui, id_salt, marks.marks, rows, lines.count(), style.alignment_color.is_some());
+    let places = &alignment_geometry.places;
+    let arrows = &alignment_geometry.arrows;
+    let lanes = &alignment_geometry.lanes;
+    let depths = &alignment_geometry.depths;
     let base_margin = margin_widths(style, lines.count(), char_width, row_height, lanes.iter().max().map_or(0, |lane| lane + 1));
     let bar_width = base_margin.alignment;
     let margin = Margin {
-        alignment: alignment_gutter::column_width(bar_width, &depths),
+        alignment: alignment_gutter::column_width(bar_width, depths),
         fold: if folds.is_some() { (row_height * FOLD_COLUMN_SHARE).round() } else { 0.0 },
         ..base_margin
     };
+    let galley_cache = pane_galley_cache(ui, id_salt);
+    let font_gen = font_generation(ui.ctx());
+    let pixels_per_point_bits = ui.ctx().pixels_per_point().to_bits();
     let ellipsis_width = (FOLD_ELLIPSIS.chars().count() as f32 + 2.0 * FOLD_ELLIPSIS_PADDING) * char_width;
     let margin_hovered = ui
         .input(|input| input.pointer.hover_pos())
@@ -402,6 +595,7 @@ pub fn show(
             let text_painter = ui.painter().with_clip_rect(text_clip);
             let mut boxes = Vec::new();
             let mut previous_region = None;
+            let mut galleys = galley_cache.lock().unwrap_or_else(PoisonError::into_inner);
             for row in visible {
                 let pane_row = rows.row(row).unwrap_or_default();
                 let segments = pane_row
@@ -414,7 +608,9 @@ pub fn show(
                     .filter(|_| style.syntax_highlighting)
                     .and_then(|line| syntax.map(|spans| spans.line(line)))
                     .unwrap_or(&[]);
-                let galley = pane_row.line.map(|line| layout_styled(ui, lines.line(line), &segments, line_syntax, &font_id, palette));
+                let galley = pane_row
+                    .line
+                    .map(|line| galleys.get_or_insert(ui, font_gen, pixels_per_point_bits, lines.line(line), &segments, line_syntax, &font_id, palette));
                 let terminator = pane_row.line.map(|line| shown_terminator(lines, line, &style.whitespace)).unwrap_or_default();
                 let text_width = galley.as_ref().map_or(0.0, |galley| galley.size().x) + terminator.len() as f32 * char_width;
                 let closing = pane_row.line.filter(|_| pane_row.folded).and_then(|line| shown_closing(folds, lines, line));
@@ -445,12 +641,12 @@ pub fn show(
                     paint_fold_button(ui.painter(), viewport.left() + margin.fold_left(), margin.fold, rect, pane_row.folded, palette);
                 }
                 if let Some(color) = style.alignment_color {
-                    alignment_gutter::paint_arrows(ui.painter(), &arrows, &lanes, row, rows.len(), rect, viewport.left(), margin.arrows, style.inset_arrow_gap, color);
+                    alignment_gutter::paint_arrows(ui.painter(), arrows, lanes, row, rows.len(), rect, viewport.left(), margin.arrows, style.inset_arrow_gap, color);
                     alignment_gutter::paint_row(
                         ui.painter(),
                         marks.marks,
-                        &places,
-                        &depths,
+                        places,
+                        depths,
                         row,
                         rows.len(),
                         rect,
@@ -573,14 +769,14 @@ pub fn show(
         if style.alignment_color.is_none() || x < margin.alignment_left() || x >= margin.gutter_left() {
             return Vec::new();
         }
-        alignment_gutter::hits(&places, &depths, row_height, bar_width, x - margin.alignment_left(), pointer.y - output.inner_rect.min.y + scroll.y)
+        alignment_gutter::hits(places, depths, row_height, bar_width, x - margin.alignment_left(), pointer.y - output.inner_rect.min.y + scroll.y)
     };
     let grab_at = |pointer: Pos2| -> Option<(usize, alignment_gutter::Grip)> {
         let x = pointer.x - output.inner_rect.min.x;
         if style.alignment_color.is_none() || x < margin.alignment_left() || x >= margin.gutter_left() {
             return None;
         }
-        alignment_gutter::grab(&places, &depths, row_height, bar_width, x - margin.alignment_left(), pointer.y - output.inner_rect.min.y + scroll.y)
+        alignment_gutter::grab(places, depths, row_height, bar_width, x - margin.alignment_left(), pointer.y - output.inner_rect.min.y + scroll.y)
     };
     let hovered_marks = hover_position.filter(|_| response.hovered()).map(alignment_hits).unwrap_or_default();
     if !hovered_marks.is_empty() {
@@ -2706,5 +2902,105 @@ mod tests {
         assert_eq!(shown_terminator(lines, 0, &no_line_feeds), [Whitespace::CarriageReturn]);
         let off = WhitespaceConfig { render: false, ..all };
         assert_eq!(shown_terminator(lines, 0, &off), []);
+    }
+
+
+    #[test]
+    fn row_galley_cache_reuses_arc_and_invalidates_on_text_style_font_and_palette_changes() {
+        use kdiff4_protocol::SyntaxKind;
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = TextStyle::Monospace.resolve(ui.style());
+            let ppp = ui.ctx().pixels_per_point().to_bits();
+            let mut cache = RowGalleyCache::default();
+            let syntax = [SyntaxSpan { range: 0..2, kind: SyntaxKind::Keyword }];
+            let segs = [(3..6, CharStyle::Red)];
+
+            let g1 = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn foo()", &segs, &syntax, &font_id, &LIGHT);
+            assert_eq!(cache.misses, 1);
+            let g2 = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn foo()", &segs, &syntax, &font_id, &LIGHT);
+            assert_eq!(cache.misses, 1, "identical inputs must hit the cached Galley");
+            assert!(Arc::ptr_eq(&g1, &g2));
+
+            let g_text = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn bar()", &segs, &syntax, &font_id, &LIGHT);
+            assert_eq!(cache.misses, 2, "changed text must miss");
+            assert!(!Arc::ptr_eq(&g1, &g_text));
+
+            let g_segs = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn foo()", &[], &syntax, &font_id, &LIGHT);
+            assert_eq!(cache.misses, 3, "changed char-diff segments must miss");
+            assert!(!Arc::ptr_eq(&g1, &g_segs));
+
+            let g_syntax = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn foo()", &segs, &[], &font_id, &LIGHT);
+            assert_eq!(cache.misses, 4, "changed syntax spans must miss");
+            assert!(!Arc::ptr_eq(&g1, &g_syntax));
+
+            let g_palette = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn foo()", &segs, &syntax, &font_id, &DARK);
+            assert_eq!(cache.misses, 5, "changed palette must miss");
+            assert!(!Arc::ptr_eq(&g1, &g_palette));
+
+            invalidate_font_cache(ui.ctx());
+            let _ = cache.get_or_insert(ui, font_generation(ui.ctx()), ppp, "fn foo()", &segs, &syntax, &font_id, &LIGHT);
+            assert_eq!(cache.misses, 6, "font cache invalidation must miss");
+        });
+        output.textures_delta.clear();
+    }
+
+
+    #[test]
+    fn row_galley_cache_evicts_oldest_entries_beyond_limit() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = TextStyle::Monospace.resolve(ui.style());
+            let ppp = ui.ctx().pixels_per_point().to_bits();
+            let mut cache = RowGalleyCache::default();
+            let total = MAX_GALLEY_CACHE_ENTRIES + 50;
+            let mut newest = None;
+            for i in 0..total {
+                let text = format!("line-{i}");
+                newest = Some(cache.get_or_insert(ui, 0, ppp, &text, &[], &[], &font_id, &LIGHT));
+            }
+            assert!(cache.entries.len() <= MAX_GALLEY_CACHE_ENTRIES, "cache stayed bounded at {}", cache.entries.len());
+            let last_text = format!("line-{}", total - 1);
+            let misses_before = cache.misses;
+            let hit = cache.get_or_insert(ui, 0, ppp, &last_text, &[], &[], &font_id, &LIGHT);
+            assert_eq!(cache.misses, misses_before);
+            assert!(Arc::ptr_eq(&newest.unwrap(), &hit), "newest entry remained cached after eviction");
+        });
+        output.textures_delta.clear();
+    }
+
+
+    #[test]
+    fn alignment_geometry_cache_reuses_geometry_and_invalidates_on_marks_and_row_map_changes() {
+        use crate::rows::RowMap;
+        use kdiff4_protocol::{Document, MarkStatus};
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rows_a = RowMap::from_rows((0..10).map(|line| PaneRow { line: Some(line), ..PaneRow::default() }).collect());
+            let marks = vec![AlignmentMark {
+                document: Document::A,
+                number: 1,
+                lines: 1..4,
+                status: MarkStatus::Applied,
+                replaced_by: None,
+                heuristic: false,
+            }];
+
+            let first = cached_alignment_geometry(ui, "pane_a", &marks, Rows::Mapped(&rows_a), 10, true);
+            let second = cached_alignment_geometry(ui, "pane_a", &marks, Rows::Mapped(&rows_a), 10, true);
+            assert!(Arc::ptr_eq(&first, &second), "unchanged marks and RowMap must hit the cache");
+
+            let folded = rows_a.folded(&[1..4]);
+            let after_fold = cached_alignment_geometry(ui, "pane_a", &marks, Rows::Mapped(&folded), 10, true);
+            assert!(!Arc::ptr_eq(&first, &after_fold), "folded RowMap must invalidate cached geometry");
+
+            let mut moved_marks = marks.clone();
+            moved_marks[0].lines = 2..5;
+            let after_move = cached_alignment_geometry(ui, "pane_a", &moved_marks, Rows::Mapped(&rows_a), 10, true);
+            assert!(!Arc::ptr_eq(&first, &after_move), "changed marks must invalidate cached geometry");
+        });
+        output.textures_delta.clear();
     }
 }

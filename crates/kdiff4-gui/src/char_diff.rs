@@ -5,7 +5,7 @@ use kdiff4_protocol::LineCharRuns;
 use kdiff4_protocol::engine::{CharRun, HunkChange, MergeStatus, Region, RegionStatus};
 
 /// How a run of characters or a gutter block is marked: red when it differs from every other document of the row, otherwise in the color of the one other document it differs from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CharStyle {
     Red,
     Document(Document),

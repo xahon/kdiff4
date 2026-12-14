@@ -1197,6 +1197,7 @@ impl KdiffApp {
         if family_changed {
             let data = view.font_family.as_deref().and_then(|name| self.find_font(name));
             ctx.set_fonts(fonts::font_definitions(data));
+            text_view::invalidate_font_cache(ctx);
         }
         theme::apply_style(ctx, view);
         self.applied_view = Some(view.clone());

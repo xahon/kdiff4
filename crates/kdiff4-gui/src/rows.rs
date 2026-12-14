@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kdiff4_protocol::engine::{Comparison, HunkChange, MergeStatus, Region, RegionStatus};
 use kdiff4_protocol::{Choice, Document, LineCharRuns, RegionMerge};
@@ -34,9 +35,19 @@ pub struct PaneRow {
     pub folded: bool,
 }
 
+static NEXT_ROW_MAP_ID: AtomicU64 = AtomicU64::new(1);
+
+
+fn next_row_map_id() -> u64 {
+    NEXT_ROW_MAP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+
 /// The rows of one pane, built from the comparison and, for D, the merge.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct RowMap {
+    /// Unique identifier per built row map, used by `text_view` to invalidate cached gutter geometry in O(1).
+    id: u64,
     rows: Vec<PaneRow>,
     row_of_line: Vec<usize>,
     /// Per region: the row it starts at, or would start at if it has no rows.
@@ -44,6 +55,16 @@ pub struct RowMap {
     /// With folds: for each row, the row it is in the rows without folds, and how many rows those are.
     unfolded: Option<(Vec<usize>, usize)>,
 }
+
+
+impl PartialEq for RowMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows && self.row_of_line == other.row_of_line && self.region_starts == other.region_starts && self.unfolded == other.unfolded
+    }
+}
+
+
+impl Eq for RowMap {}
 
 impl RowMap {
     /// `heights`, when given, pads every region with void rows to that many rows, so panes line up with D. `merge` tells which regions D holds a hand edit of; they stand out like differences. With `whitespace_runs`, the char diffs computed with whitespace ignored, gutter blocks also treat hunks as equal where those runs mark nothing between them. Falls back to one plain row per line when the comparison doesn't hold every line of the document exactly once. Lines may come in any order: an inset hunk is shown away from its place in the document.
@@ -92,6 +113,7 @@ impl RowMap {
             return RowMap::fallback(line_count, "lines missing");
         }
         RowMap {
+            id: next_row_map_id(),
             rows,
             row_of_line,
             region_starts,
@@ -149,6 +171,7 @@ impl RowMap {
             });
         }
         RowMap {
+            id: next_row_map_id(),
             rows,
             row_of_line,
             region_starts,
@@ -169,6 +192,7 @@ impl RowMap {
             row_of_line
         };
         RowMap {
+            id: next_row_map_id(),
             rows,
             row_of_line,
             region_starts: Vec::new(),
@@ -210,6 +234,7 @@ impl RowMap {
         let row_of_line = self.row_of_line.iter().map(|row| display_of.get(*row).cloned().unwrap_or(0)).collect();
         let region_starts = self.region_starts.iter().map(|start| kept_before(start.clone())).collect();
         RowMap {
+            id: next_row_map_id(),
             rows,
             row_of_line,
             region_starts,
@@ -227,6 +252,7 @@ impl RowMap {
             })
             .collect();
         RowMap {
+            id: next_row_map_id(),
             rows,
             row_of_line: (0..line_count).collect(),
             region_starts: Vec::new(),
@@ -309,6 +335,14 @@ pub enum Rows<'a> {
 }
 
 impl Rows<'_> {
+    /// Unique identifier for a `RowMap` so view caches invalidate in O(1) when rows or folds change; `None` for `PerLine`.
+    pub fn cache_id(&self) -> Option<u64> {
+        match self {
+            Rows::PerLine(_) => None,
+            Rows::Mapped(map) => Some(map.id.clone()),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Rows::PerLine(count) => *count,
