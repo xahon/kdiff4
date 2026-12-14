@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::Parser;
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use kdiff4_gui::{OpenDocument, clean_path};
 use kdiff4_protocol::{Client, Document, Labels, OpenFiles};
 
@@ -19,13 +20,13 @@ use kdiff4_protocol::{Client, Document, Labels, OpenFiles};
 #[command(name = "kdiff4", version, about)]
 struct Cli {
     /// Input files or directories: A B C (3-way), or A B (2-way). With --base, these are B and C.
-    #[arg(value_name = "FILE")]
+    #[arg(value_name = "FILE", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     files: Vec<PathBuf>,
     /// The base file, A; the positional files then become B and C.
-    #[arg(short = 'b', long = "base", value_name = "FILE")]
+    #[arg(short = 'b', long = "base", value_name = "FILE", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     base: Option<PathBuf>,
     /// The merge output, D. Without it a 3-way merge keeps D in memory until it is saved.
-    #[arg(short = 'o', long = "output", visible_alias = "out", value_name = "FILE")]
+    #[arg(short = 'o', long = "output", visible_alias = "out", value_name = "FILE", value_parser = OsStringValueParser::new().map(PathBuf::from))]
     output: Option<PathBuf>,
     /// Display label of A.
     #[arg(long = "L1", value_name = "LABEL")]
@@ -330,7 +331,24 @@ mod tests {
 
         let file_str = left.join("first.txt");
         assert!(launch(&[file_str.to_str().unwrap(), right_str]).unwrap_err().contains("file with a directory"));
+
+        // `git difftool -d` with commands like `kdiff4 "$LOCAL" "$REMOTE" "$MERGED"` passes an empty `$MERGED`.
+        let planned_with_empty = launch(&[left_str, right_str, ""]).unwrap();
+        let Launch::Request(OpenDocument::OpenMany(pairs_with_empty)) = planned_with_empty else {
+            panic!("expected batch launch with trailing empty arg, got {planned_with_empty:?}")
+        };
+        assert_eq!(pairs_with_empty, pairs);
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn empty_path_arguments_are_ignored_like_blank_paths() {
+        assert_eq!(launch(&["a", "b", ""]), Ok(open("a", "b", None, None, Labels::default())));
+        assert_eq!(launch(&["-b", "", "a", "b", "-o", ""]), Ok(open("a", "b", None, None, Labels::default())));
+        assert_eq!(launch(&["", "a", "b", "-o", "out"]), Ok(open("a", "b", None, Some("out"), Labels::default())));
+        assert_eq!(launch(&[""]), Ok(Launch::OpenDialog));
     }
 
 }
