@@ -335,6 +335,33 @@ impl Mirror {
         self.is_merge().then_some(self.conflicts)
     }
 
+    /// Whether region `index` is a conflict: any differing region in 2-way mode, a conflict region in 3-way mode, or any region left unresolved in D.
+    pub fn is_conflict_region(&self, index: usize) -> bool {
+        self.comparison.regions.get(index).is_some_and(|region| region.status.is_conflict())
+            || self.merge.get(index).is_some_and(RegionMerge::is_unresolved)
+    }
+
+    /// The next (when `forward`) or previous conflict region from `from` (or the current region when `None`), matching `Session::navigate`.
+    pub fn conflict_from(&self, from: Option<usize>, forward: bool) -> Option<usize> {
+        let count = self.comparison.regions.len();
+        let from = from.or(self.current_region.clone()).filter(|index| *index < count);
+        if forward {
+            (from.map_or(0, |index| index + 1)..count).find(|&index| self.is_conflict_region(index))
+        } else {
+            (0..from.unwrap_or(count)).rev().find(|&index| self.is_conflict_region(index))
+        }
+    }
+
+    /// The first (when `forward`) or last conflict region of this session, if any.
+    pub fn edge_conflict(&self, forward: bool) -> Option<usize> {
+        let count = self.comparison.regions.len();
+        if forward {
+            (0..count).find(|&index| self.is_conflict_region(index))
+        } else {
+            (0..count).rev().find(|&index| self.is_conflict_region(index))
+        }
+    }
+
     /// Where the current region is among the regions that differ; `None` for a merge, which counts its conflicts instead.
     pub fn difference_counts(&self) -> Option<DifferenceCounts> {
         if self.is_merge() {
@@ -1484,5 +1511,69 @@ mod tests {
                 .is_none()
         );
         assert_eq!(mirror.output().unwrap().text, "é");
+    }
+
+
+    #[test]
+    fn conflict_navigation_helpers_find_two_way_diffs_merge_conflicts_and_unresolved_regions() {
+        let region = |status: RegionStatus| Region {
+            hunks: vec![0..1, 0..1],
+            status,
+            rows: vec![kdiff4_protocol::engine::Row { lines: vec![Some(0), Some(0)] }],
+        };
+        let snapshot = Snapshot {
+            revision: Revision(1),
+            documents: vec![source(Document::A, "a"), source(Document::B, "b")],
+            output: None,
+            comparison: Comparison {
+                regions: vec![
+                    region(RegionStatus::Diff(HunkChange::Unchanged)),
+                    region(RegionStatus::Diff(HunkChange::Modified)),
+                    region(RegionStatus::Diff(HunkChange::Unchanged)),
+                    region(RegionStatus::Diff(HunkChange::Added)),
+                ],
+            },
+            engine: kdiff4_protocol::engine::EngineCapabilities::default(),
+            merge: Vec::new(),
+            options: ComparisonOptions::default(),
+            current_region: Some(1),
+            char_diffs: Vec::new(),
+            alignments: Alignments::default(),
+        };
+        let diff = Mirror::from_snapshot(snapshot, false);
+        assert_eq!(diff.edge_conflict(true), Some(1));
+        assert_eq!(diff.edge_conflict(false), Some(3));
+        assert_eq!(diff.conflict_from(Some(1), true), Some(3));
+        assert_eq!(diff.conflict_from(Some(3), true), None);
+        assert_eq!(diff.conflict_from(Some(3), false), Some(1));
+        assert_eq!(diff.conflict_from(Some(1), false), None);
+
+        let merge_snapshot = Snapshot {
+            revision: Revision(1),
+            documents: vec![source(Document::A, "a"), source(Document::B, "b"), source(Document::C, "c")],
+            output: Some(OutputDocument { path: None, text: "a\nb\nc\n".to_string(), modified: false, eol: EolChoice::default() }),
+            comparison: Comparison {
+                regions: vec![
+                    region(RegionStatus::Merge(MergeStatus::Unchanged)),
+                    region(RegionStatus::Merge(MergeStatus::ChangedInB)),
+                    region(RegionStatus::Merge(MergeStatus::Conflict)),
+                ],
+            },
+            engine: kdiff4_protocol::engine::EngineCapabilities::default(),
+            merge: vec![
+                RegionMerge { choice: Choice::Hunks(vec![Document::A]), edited: false, output_lines: 1 },
+                RegionMerge { choice: Choice::Unresolved, edited: false, output_lines: 0 },
+                RegionMerge { choice: Choice::Hunks(vec![Document::B]), edited: false, output_lines: 1 },
+            ],
+            options: ComparisonOptions::default(),
+            current_region: Some(1),
+            char_diffs: Vec::new(),
+            alignments: Alignments::default(),
+        };
+        let merge = Mirror::from_snapshot(merge_snapshot, false);
+        assert_eq!(merge.edge_conflict(true), Some(1), "manually unresolved region counts as a conflict");
+        assert_eq!(merge.edge_conflict(false), Some(2), "resolved conflict still counts as a conflict");
+        assert_eq!(merge.conflict_from(Some(1), true), Some(2));
+        assert_eq!(merge.conflict_from(Some(2), false), Some(1));
     }
 }

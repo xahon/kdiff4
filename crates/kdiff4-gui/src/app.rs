@@ -14,6 +14,7 @@ use crate::{OpenCompletion, OpenDocument, OpenRequest};
 use crate::bottom_controls::{bottom_switch, conflict_label, difference_label, SwitchPopup};
 use crate::command_palette::{self, PaletteEntry, PaletteEvent, PaletteState};
 use crate::config::{self, GuiConfig, TabIndentation, TabsConfig, ViewConfig};
+use crate::conflict_popup::{self, ConflictPopup};
 use crate::dialog_window::{self, DialogSpec, DialogWindows};
 use crate::document_tabs;
 use crate::editing::{self, Cursor, Edit, EditKey, Indentation, Lines, Motion, Position};
@@ -37,7 +38,7 @@ use crate::shortcuts_dialog::{self, ShortcutsDialog};
 use crate::start_menu::{ShortcutError, ShortcutInstall};
 use crate::text_view::{self, Caret};
 use crate::theme;
-use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
+use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, NEXT_CONFLICT_ALL_TABS_SHORTCUT, PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
 use crate::heuristics_dialog::{self, HeuristicsAction, HeuristicsDialog};
 use crate::inset_dialog::{self, InsetAnswer};
 use crate::updater::{UpdateWindow, Updater};
@@ -238,6 +239,10 @@ pub struct KdiffApp {
     /// What the status bars and Open forms of all tabs said since the app started.
     messages: Messages,
     messages_open: bool,
+    /// Wrap-around armed for F7 (`Some(true)`) or Shift+F7 (`Some(false)`) after hitting the boundary across all tabs.
+    conflict_wrap_armed: Option<bool>,
+    /// Animated contrast popup near the caret shown for F7/Shift+F7 boundary notices.
+    conflict_popup: Option<ConflictPopup>,
 }
 
 impl DocumentTab {
@@ -398,6 +403,8 @@ impl KdiffApp {
             shortcuts_dialog: None,
             messages: Messages::default(),
             messages_open: false,
+            conflict_wrap_armed: None,
+            conflict_popup: None,
         };
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
         app.apply_view(ctx, &view);
@@ -463,6 +470,7 @@ impl KdiffApp {
     }
 
     fn tab_activated(&mut self, ctx: &egui::Context) {
+        self.dismiss_conflict_wrap();
         self.reveal_tab = true;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -470,6 +478,26 @@ impl KdiffApp {
             }
         });
         ctx.request_repaint();
+    }
+
+
+    fn dismiss_conflict_wrap(&mut self) {
+        self.conflict_wrap_armed = None;
+        self.conflict_popup = None;
+    }
+
+
+    fn tab_by_id(&self, id: usize) -> Option<&DocumentTab> {
+        if id == self.tab.id {
+            Some(&self.tab)
+        } else {
+            self.background.iter().find(|tab| tab.id == id)
+        }
+    }
+
+
+    fn has_any_session(&self) -> bool {
+        self.tab.mirror.is_some() || self.background.iter().any(|tab| tab.mirror.is_some())
     }
 
     fn activate_tab(&mut self, ctx: &egui::Context, id: usize) {
@@ -495,6 +523,7 @@ impl KdiffApp {
     }
 
     fn move_active_tab(&mut self, ctx: &egui::Context, right: bool) {
+        self.dismiss_conflict_wrap();
         let mut ids: Vec<_> = self.tab_order.open_ids().collect();
         let from = ids.iter().position(|&id| id == self.tab.id).expect("Tabs: active tab is missing");
         let to = if right { (from + 1).min(ids.len() - 1) } else { from.saturating_sub(1) };
@@ -537,6 +566,7 @@ impl KdiffApp {
         let files = closed.reopen_files();
         self.closed_tabs.push(ClosedTab { id, form: closed.form, files });
         self.tab_drag = None;
+        self.dismiss_conflict_wrap();
         self.tab_order.close(ctx, id);
     }
 
@@ -1550,6 +1580,7 @@ Shortcut: {}", link.display()),
 
     /// Shows the find bar with the keyboard, searching for the selected text if it is on one line.
     fn open_find(&mut self) {
+        self.dismiss_conflict_wrap();
         let selected = self.tab.panes.caret.and_then(|(document, cursor)| {
             let (start, end) = cursor.range();
             let lines = lines_of(self.tab.mirror.as_ref()?, document)?;
@@ -1598,6 +1629,7 @@ Shortcut: {}", link.display()),
     }
 
     fn handle_go_to_line_event(&mut self, ctx: &egui::Context, event: GoToLineEvent) {
+        self.dismiss_conflict_wrap();
         self.tab.panes.go_to_line.open = false;
         let GoToLineEvent::Go(position) = event else { return };
         let Some(document) = self.find_target() else { return };
@@ -1633,6 +1665,7 @@ Shortcut: {}", link.display()),
 
     /// Selects a match, which makes its pane the searched one.
     fn select_match(&mut self, ctx: &egui::Context, document: Document, found: find::Match) {
+        self.dismiss_conflict_wrap();
         self.tab.panes.set_caret(document, found.cursor(), None);
         self.tab.panes.strip_focused = false;
         self.tab.panes.reveal_caret = true;
@@ -1747,6 +1780,7 @@ Shortcut: {}", link.display()),
     }
 
     fn handle_pane_action(&mut self, ctx: &egui::Context, action: PaneAction) {
+        self.dismiss_conflict_wrap();
         match action {
             PaneAction::FocusStrip => self.tab.panes.strip_focused = true,
             PaneAction::Press {
@@ -2004,6 +2038,7 @@ Shortcut: {}", link.display()),
 
     /// Moves the caret to the next line of the overview strip above (`direction` -1) or below (1), keeping its column.
     fn move_strip_line(&mut self, direction: isize) {
+        self.dismiss_conflict_wrap();
         let Some(mirror) = self.tab.mirror.as_ref() else { return };
         let Some((document, position, void_row)) = overview::neighbor_press(mirror, &self.tab.panes, direction) else {
             return;
@@ -2016,6 +2051,7 @@ Shortcut: {}", link.display()),
 
     /// Moves the caret; `extend` (Shift) grows or shrinks the selection instead of dropping it.
     fn move_caret(&mut self, motion: Motion, extend: bool) {
+        self.dismiss_conflict_wrap();
         let (document, cursor) = match self.tab.panes.caret {
             Some(caret) => caret,
             None => return,
@@ -2085,6 +2121,7 @@ Shortcut: {}", link.display()),
 
     /// Applies a key to D locally at once and sends the edit to the engine.
     fn edit_output(&mut self, key: EditKey) {
+        self.dismiss_conflict_wrap();
         self.tab.panes.find.stale = true;
         let cursor = match self.tab.panes.caret {
             Some((Document::D, cursor)) => cursor,
@@ -2143,6 +2180,7 @@ Shortcut: {}", link.display()),
 
     /// Applies an edit to D locally at once, puts the caret at `cursor` and sends the edit to the engine. `target` is the empty region of a void row the edit types into.
     fn send_output_edit(&mut self, edit: &Edit, target: Option<usize>, cursor: Cursor) {
+        self.dismiss_conflict_wrap();
         let mirror = match self.tab.mirror.as_mut() {
             Some(mirror) => mirror,
             None => return,
@@ -2176,6 +2214,7 @@ Shortcut: {}", link.display()),
 
     /// Asks the engine to move the current region from the caret's region.
     fn navigate(&mut self, to: Navigation) {
+        self.dismiss_conflict_wrap();
         let Some(base) = self.tab.mirror.as_ref().and_then(Mirror::navigation_base) else { return };
         let from = self.caret_region();
         let include_alignments = self.view().alignment_stops;
@@ -2188,6 +2227,90 @@ Shortcut: {}", link.display()),
             },
             Pending::Navigate(to),
         );
+    }
+
+
+    /// Navigates to the next (F7) or previous (Shift+F7) conflict across all open tabs, ignoring `stop_at_tab_ends`.
+    /// Hitting the last (or first) conflict across all tabs shows an animated contrast popup near the caret and arms wrap-around;
+    /// pressing the same shortcut again hides the popup immediately and wraps to the opposite end.
+    fn navigate_conflict_across_tabs(&mut self, ctx: &egui::Context, forward: bool) {
+        let to = if forward { Navigation::NextConflict } else { Navigation::PreviousConflict };
+        let ids: Vec<usize> = self.tab_order.open_ids().collect();
+
+        if self.conflict_wrap_armed == Some(forward) {
+            self.dismiss_conflict_wrap();
+            let target = if forward {
+                ids.iter().find_map(|&id| self.tab_by_id(id)?.mirror.as_ref()?.edge_conflict(true).map(|region| (id, region)))
+            } else {
+                ids.iter().rev().find_map(|&id| self.tab_by_id(id)?.mirror.as_ref()?.edge_conflict(false).map(|region| (id, region)))
+            };
+            if let Some((tab_id, region)) = target {
+                self.jump_to_tab_region(ctx, tab_id, region, to);
+            } else {
+                self.show_conflict_popup(ctx, conflict_popup::NO_CONFLICTS_TEXT);
+            }
+            return;
+        }
+
+        self.dismiss_conflict_wrap();
+
+        if let Some(mirror) = self.tab.mirror.as_ref()
+            && mirror.conflict_from(self.caret_region(), forward).is_some()
+        {
+            self.navigate(to);
+            return;
+        }
+
+        let current_slot = ids.iter().position(|&id| id == self.tab.id).unwrap_or(0);
+        let cross_tab = if forward {
+            ids[current_slot + 1..].iter().find_map(|&id| self.tab_by_id(id)?.mirror.as_ref()?.edge_conflict(true).map(|region| (id, region)))
+        } else {
+            ids[..current_slot].iter().rev().find_map(|&id| self.tab_by_id(id)?.mirror.as_ref()?.edge_conflict(false).map(|region| (id, region)))
+        };
+        if let Some((tab_id, region)) = cross_tab {
+            self.jump_to_tab_region(ctx, tab_id, region, to);
+            return;
+        }
+
+        let has_any = ids
+            .iter()
+            .any(|&id| self.tab_by_id(id).and_then(|tab| tab.mirror.as_ref()).and_then(|mirror| mirror.edge_conflict(true)).is_some());
+        if has_any {
+            self.conflict_wrap_armed = Some(forward);
+            let text = if forward { conflict_popup::NO_MORE_CONFLICTS_TEXT } else { conflict_popup::NO_PREVIOUS_CONFLICTS_TEXT };
+            self.show_conflict_popup(ctx, text);
+        } else {
+            self.show_conflict_popup(ctx, conflict_popup::NO_CONFLICTS_TEXT);
+        }
+    }
+
+
+    fn jump_to_tab_region(&mut self, ctx: &egui::Context, tab_id: usize, region: usize, to: Navigation) {
+        if tab_id != self.tab.id {
+            self.activate_tab(ctx, tab_id);
+        }
+        if let Some(base) = self.tab.mirror.as_ref().and_then(Mirror::navigation_base) {
+            self.send(Command::SetCurrentRegion { base, region: Some(region) }, Pending::Navigate(to));
+        }
+    }
+
+
+    fn show_conflict_popup(&mut self, ctx: &egui::Context, text: &str) {
+        let now = ctx.input(|input| input.time);
+        let anchor = self.tab.panes.caret_rect;
+        self.conflict_popup = Some(ConflictPopup::new(text, now, anchor));
+        ctx.request_repaint();
+    }
+
+
+    fn paint_conflict_popup(&mut self, ctx: &egui::Context) {
+        let Some(popup) = self.conflict_popup.as_ref() else { return };
+        let live_anchor = self.tab.panes.caret_rect;
+        let fallback = self.tab.panes.first_pane_rect;
+        let radius = self.view().corner_radius;
+        if !popup.paint(ctx, live_anchor, fallback, radius) {
+            self.conflict_popup = None;
+        }
     }
 
     /// Toggles `document` in the region of the row with the caret, in any pane.
@@ -2205,6 +2328,7 @@ Shortcut: {}", link.display()),
 
     /// Toggles `document` in `region`, whatever the caret is in: from a context menu or an Accept Button.
     fn choose_in(&mut self, region: usize, document: Document) {
+        self.dismiss_conflict_wrap();
         let Some(mirror) = self.tab.mirror.as_ref() else { return };
         let Some(base) = mirror.choice_base() else { return };
         let Some(choice) = mirror.toggled_choice(region, document) else { return };
@@ -2218,11 +2342,13 @@ Shortcut: {}", link.display()),
     }
 
     fn choose_for_unresolved(&mut self, document: Document) {
+        self.dismiss_conflict_wrap();
         let Some(base) = self.tab.mirror.as_ref().and_then(Mirror::choice_base) else { return };
         self.send(Command::ChooseForUnresolved { base, document }, Pending::Choose(None));
     }
 
     fn choose_everywhere(&mut self, document: Document) {
+        self.dismiss_conflict_wrap();
         let Some(base) = self.tab.mirror.as_ref().and_then(Mirror::choice_base) else { return };
         self.send(Command::ChooseEverywhere { base, document, confirmed: false }, Pending::ChooseEverywhere(base, document));
     }
@@ -2395,6 +2521,7 @@ Shortcut: {}", link.display()),
     /// Undo and redo act on D, wherever the caret is. While a text field has the keyboard, they are left to the field.
     fn undo_redo(&mut self, ctx: &egui::Context, command: Command) {
         if self.is_merge() && !ctx.text_edit_focused() {
+            self.dismiss_conflict_wrap();
             self.send(command, Pending::UndoRedo);
         }
     }
@@ -2453,6 +2580,22 @@ Shortcut: {}", link.display()),
                     }
                 }
             }
+        }
+        if !self.tab_switch_blocked() && self.tab_drag.is_none() && self.has_any_session() {
+            if ctx.input_mut(|input| input.consume_shortcut(&PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT)) {
+                self.navigate_conflict_across_tabs(ctx, false);
+            } else if ctx.input_mut(|input| input.consume_shortcut(&NEXT_CONFLICT_ALL_TABS_SHORTCUT)) {
+                self.navigate_conflict_across_tabs(ctx, true);
+            }
+        }
+        if self.conflict_popup.is_some()
+            && !self.tab.panes.find.open
+            && !self.tab.panes.go_to_line.open
+            && self.palette.is_none()
+            && !self.tab_switch_blocked()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.dismiss_conflict_wrap();
         }
         if self.tab.mirror.is_some() {
             if ctx.input_mut(|input| input.consume_shortcut(&FIND_PREVIOUS_SHORTCUT)) {
@@ -2650,6 +2793,9 @@ Shortcut: {}", link.display()),
         match command {
             UiCommand::Open | UiCommand::Exit | UiCommand::Settings | UiCommand::About | UiCommand::CheckForUpdates => {}
             UiCommand::Reload | UiCommand::Find | UiCommand::FindNext | UiCommand::FindPrevious | UiCommand::GoToLine | UiCommand::Navigate(_) => state.enabled = has_session,
+            UiCommand::PreviousConflictAcrossTabs | UiCommand::NextConflictAcrossTabs => {
+                state.enabled = self.has_any_session() && !self.tab_switch_blocked() && self.tab_drag.is_none();
+            }
             UiCommand::Replace => {
                 state.enabled = is_merge;
                 state.disabled_hint = Some("Replace works in the output of a merge");
@@ -2730,6 +2876,8 @@ Shortcut: {}", link.display()),
             UiCommand::ChooseEverywhere(document) => self.choose_everywhere(document),
             UiCommand::ChooseForUnresolved(document) => self.choose_for_unresolved(document),
             UiCommand::Navigate(to) => self.navigate(to),
+            UiCommand::PreviousConflictAcrossTabs => self.navigate_conflict_across_tabs(ctx, false),
+            UiCommand::NextConflictAcrossTabs => self.navigate_conflict_across_tabs(ctx, true),
             UiCommand::MarkLines => self.mark_selected_lines(),
             UiCommand::MarkFunction => self.mark_function_at_caret(),
             UiCommand::MarkAnchor => self.mark_anchor_at_caret(),
@@ -3352,6 +3500,7 @@ impl eframe::App for KdiffApp {
         self.refresh_title_bar(&ctx);
         self.update_window_title(&ctx);
         self.paint_success_blink(&ctx);
+        self.paint_conflict_popup(&ctx);
     }
 }
 
@@ -5179,9 +5328,10 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Merge").click();
         harness.run_steps(2);
-        for label in ["Choose A Here", "Choose B Everywhere", "Next Conflict", "Apply Alignments", "Void Space"] {
+        for label in ["Choose A Here", "Choose B Everywhere", "Next Conflict (All Tabs)", "Apply Alignments", "Void Space"] {
             harness.get_by_label_contains(label);
         }
+        assert_eq!(harness.query_all_by_label_contains("Next Conflict").count(), 2);
         assert!(harness.get_by_label_contains("Apply Alignments").accesskit_node().is_disabled(), "there are no marks to apply");
     }
 
@@ -6731,5 +6881,203 @@ mod tests {
         pending.lock().unwrap().1.push(egui::ViewportEvent::Close);
         assert!(!frame());
         assert_eq!(opened_urls().len(), 2);
+    }
+
+
+    fn two_way_diff_snapshot(changed_lines: &[usize]) -> kdiff4_protocol::Snapshot {
+        use kdiff4_protocol::engine::{Comparison, ComparisonOptions, EngineCapabilities, HunkChange, Region, RegionStatus, Row};
+        use kdiff4_protocol::{DocumentText, EolStyle, Revision, Snapshot};
+
+        let line_count = changed_lines.iter().copied().max().map_or(2, |max| max + 2);
+        let text: String = (0..line_count).map(|index| format!("{index}\n")).collect();
+        let lines: Vec<std::ops::Range<usize>> = (0..line_count).map(|index| index * 2..index * 2 + 1).collect();
+        let source = |document: Document| DocumentText {
+            document: document.clone(),
+            path: PathBuf::from(format!("{}.txt", document.letter())),
+            label: None,
+            eol: Some(EolStyle::Lf),
+            text: text.clone(),
+            lines: lines.clone(),
+            allow_missing: false,
+        };
+        let regions: Vec<Region> = (0..line_count)
+            .map(|index| Region {
+                hunks: vec![index..index + 1, index..index + 1],
+                status: if changed_lines.contains(&index) { RegionStatus::Diff(HunkChange::Modified) } else { RegionStatus::Diff(HunkChange::Unchanged) },
+                rows: vec![Row { lines: vec![Some(index), Some(index)] }],
+            })
+            .collect();
+        Snapshot {
+            revision: Revision(1),
+            documents: vec![source(Document::A), source(Document::B)],
+            output: None,
+            comparison: Comparison { regions },
+            engine: EngineCapabilities::default(),
+            merge: Vec::new(),
+            options: ComparisonOptions::default(),
+            current_region: changed_lines.first().copied(),
+            char_diffs: Vec::new(),
+            alignments: kdiff4_protocol::Alignments::default(),
+        }
+    }
+
+
+    /// Responds to every pending request on the active tab's host the way the real host does, advancing `app` through events.
+    fn drive_navigation_hosts(app: &mut KdiffApp, ctx: &egui::Context, hosts: &[kdiff4_protocol::HostEndpoint]) {
+        let tab_id = app.tab.id;
+        let pending_count = app.tab.pending.len();
+        for _ in 0..pending_count {
+            let Some(request) = hosts[tab_id].recv() else { break };
+            let region = match request.command {
+                Command::Navigate { from, to, .. } => {
+                    app.tab.mirror.as_ref().and_then(|mirror| mirror.conflict_from(from, to == Navigation::NextConflict))
+                }
+                Command::SetCurrentRegion { region, .. } => region,
+                _ => None,
+            };
+            if let Some(region) = region {
+                let revision = app.tab.mirror.as_ref().map_or(kdiff4_protocol::Revision(1), Mirror::revision);
+                hosts[tab_id].send(HostMessage::Event(Event::CurrentRegion(kdiff4_protocol::CurrentRegion {
+                    revision,
+                    region: Some(region),
+                    cause: Some(request.id.clone()),
+                }))).unwrap();
+            }
+            hosts[tab_id].send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).unwrap();
+        }
+        app.drain_messages(ctx, true);
+    }
+
+
+    #[test]
+    fn f7_and_shift_f7_navigate_conflicts_across_tabs_with_wrap_confirmation_ignoring_no_cycling() {
+        let (mut app, _launch, hosts, ctx) = app_taking_launches();
+        // Default no-cycling setting is ON and must not affect F7 / Shift+F7.
+        assert!(app.view().stop_at_tab_ends);
+
+        // Tab 0 has conflicts at regions 1 and 3; Tab 1 has none; Tab 2 has one conflict at region 2.
+        app.tab.mirror = Some(Mirror::from_snapshot(two_way_diff_snapshot(&[1, 3]), false));
+        app.jump_to(1);
+        assert!(app.activate_new_tab(&ctx));
+        app.tab.mirror = Some(Mirror::from_snapshot(two_way_diff_snapshot(&[]), false));
+        assert!(app.activate_new_tab(&ctx));
+        app.tab.mirror = Some(Mirror::from_snapshot(two_way_diff_snapshot(&[2]), false));
+        app.jump_to(2);
+        app.activate_tab(&ctx, 0);
+        assert_eq!((app.tab.id, app.tab.mirror.as_ref().unwrap().current_region()), (0, Some(1)));
+
+        // F7 within Tab 0: region 1 -> region 3.
+        press(&mut app, &ctx, Key::F7, Modifiers::NONE);
+        drive_navigation_hosts(&mut app, &ctx, &hosts.borrow());
+        assert_eq!((app.tab.id, app.tab.mirror.as_ref().unwrap().current_region()), (0, Some(3)));
+        assert!(app.conflict_popup.is_none());
+
+        // F7 from last conflict of Tab 0 skips Tab 1 (no conflicts) and jumps to Tab 2 region 2.
+        press(&mut app, &ctx, Key::F7, Modifiers::NONE);
+        drive_navigation_hosts(&mut app, &ctx, &hosts.borrow());
+        assert_eq!((app.tab.id, app.tab.mirror.as_ref().unwrap().current_region()), (2, Some(2)));
+        assert!(app.conflict_popup.is_none());
+
+        // F7 on the very last conflict of the very last file shows the popup and arms wrap-around.
+        press(&mut app, &ctx, Key::F7, Modifiers::NONE);
+        assert_eq!(app.tab.id, 2);
+        assert_eq!(app.conflict_wrap_armed, Some(true));
+        assert_eq!(app.conflict_popup.as_ref().map(|popup| popup.text.as_str()), Some(conflict_popup::NO_MORE_CONFLICTS_TEXT));
+
+        // Pressing F7 again hides the popup immediately and wraps to Tab 0 region 1.
+        press(&mut app, &ctx, Key::F7, Modifiers::NONE);
+        assert!(app.conflict_popup.is_none(), "pressing F7 again hides the popup immediately");
+        assert_eq!(app.conflict_wrap_armed, None);
+        drive_navigation_hosts(&mut app, &ctx, &hosts.borrow());
+        assert_eq!((app.tab.id, app.tab.mirror.as_ref().unwrap().current_region()), (0, Some(1)));
+
+        // Shift+F7 on the very first conflict of the very first file shows the backward popup and arms backward wrap.
+        press(&mut app, &ctx, Key::F7, Modifiers::SHIFT);
+        assert_eq!(app.tab.id, 0);
+        assert_eq!(app.conflict_wrap_armed, Some(false));
+        assert_eq!(app.conflict_popup.as_ref().map(|popup| popup.text.as_str()), Some(conflict_popup::NO_PREVIOUS_CONFLICTS_TEXT));
+
+        // Pressing Shift+F7 again hides the popup immediately and wraps to Tab 2 region 2.
+        press(&mut app, &ctx, Key::F7, Modifiers::SHIFT);
+        assert!(app.conflict_popup.is_none());
+        drive_navigation_hosts(&mut app, &ctx, &hosts.borrow());
+        assert_eq!((app.tab.id, app.tab.mirror.as_ref().unwrap().current_region()), (2, Some(2)));
+
+        // Shift+F7 from Tab 2 skips Tab 1 and jumps back to Tab 0's last conflict (region 3).
+        press(&mut app, &ctx, Key::F7, Modifiers::SHIFT);
+        drive_navigation_hosts(&mut app, &ctx, &hosts.borrow());
+        assert_eq!((app.tab.id, app.tab.mirror.as_ref().unwrap().current_region()), (0, Some(3)));
+    }
+
+
+    #[test]
+    fn f7_popup_appears_near_caret_hides_after_two_seconds_and_hides_immediately_on_repeat_press() {
+        let (mut app, _launch, hosts, _ctx) = app_taking_launches();
+        app.tab.mirror = Some(Mirror::from_snapshot(two_way_diff_snapshot(&[1]), false));
+        app.jump_to(1);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(960.0, 640.0))
+            .with_accessibility_check(false)
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(
+                |ui, app: &mut KdiffApp| {
+                    drive_navigation_hosts(app, ui.ctx(), &hosts.borrow());
+                    eframe::App::ui(app, ui, &mut frame);
+                },
+                app,
+            );
+        harness.input_mut().time = Some(1.0);
+        harness.step();
+        assert!(harness.state().tab.panes.caret_rect.is_some(), "layout records the caret rect for popup anchoring");
+
+        let popup_visible = |harness: &egui_kittest::Harness<'_, KdiffApp>| {
+            harness.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.job.text == conflict_popup::NO_MORE_CONFLICTS_TEXT)
+            })
+        };
+
+        // Press F7 at t=1.0 on the only conflict -> popup appears near the caret.
+        harness.input_mut().events.push(egui::Event::Key { key: Key::F7, physical_key: Some(Key::F7), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.input_mut().time = Some(1.0);
+        harness.step();
+        assert!(popup_visible(&harness));
+        assert!(harness.state().conflict_popup.as_ref().and_then(|popup| popup.anchor).is_some());
+
+        // Still visible at t=2.5 (1.5s elapsed), then gone at t=3.0 (2.0s elapsed).
+        harness.input_mut().time = Some(2.5);
+        harness.step();
+        assert!(popup_visible(&harness));
+
+        harness.input_mut().time = Some(3.0);
+        harness.step();
+        assert!(!popup_visible(&harness));
+        assert!(harness.state().conflict_popup.is_none());
+
+        // Trigger the popup again, then press F7 immediately while visible -> hides on the very same frame.
+        harness.state_mut().dismiss_conflict_wrap();
+        harness.input_mut().events.push(egui::Event::Key { key: Key::F7, physical_key: Some(Key::F7), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.input_mut().time = Some(4.0);
+        harness.step();
+        assert!(popup_visible(&harness));
+
+        harness.input_mut().events.push(egui::Event::Key { key: Key::F7, physical_key: Some(Key::F7), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        harness.input_mut().time = Some(4.2);
+        harness.step();
+        assert!(!popup_visible(&harness), "second F7 press hides the popup immediately");
+        assert!(harness.state().conflict_popup.is_none());
+    }
+
+
+    #[test]
+    fn f7_reports_no_conflicts_when_none_exist_and_clears_on_caret_move() {
+        let (mut app, _launch, _hosts, ctx) = app_taking_launches();
+        app.tab.mirror = Some(Mirror::from_snapshot(two_way_diff_snapshot(&[]), false));
+        press(&mut app, &ctx, Key::F7, Modifiers::NONE);
+        assert_eq!(app.conflict_wrap_armed, None);
+        assert_eq!(app.conflict_popup.as_ref().map(|popup| popup.text.as_str()), Some(conflict_popup::NO_CONFLICTS_TEXT));
+
+        app.move_caret(Motion::Down, false);
+        assert!(app.conflict_popup.is_none());
     }
 }

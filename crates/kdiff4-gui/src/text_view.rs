@@ -231,6 +231,10 @@ pub struct ViewResponse {
     /// The wheel scrolling over the view this frame; the caller scrolls the view, so panes that scroll together move as one.
     pub wheel: Wheel,
     pub horizontal: HorizontalScroll,
+    /// Screen rectangle of the text area right of the margin, for positioning cursor-anchored overlays.
+    pub text_rect: Option<Rect>,
+    /// Width of one monospace character cell in this view.
+    pub char_width: f32,
 }
 
 /// Where a view ended a frame sideways, and how far its longest line lets it go.
@@ -798,6 +802,8 @@ pub fn show(
         viewport,
         wheel,
         horizontal: HorizontalScroll { offset: scroll.x, max: (output.content_size.x - output.inner_rect.width()).max(0.0), wheel: wheel_x },
+        text_rect: Some(text_rect),
+        char_width,
     }
 }
 

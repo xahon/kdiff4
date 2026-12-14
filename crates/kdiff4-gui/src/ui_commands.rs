@@ -29,6 +29,8 @@ pub const FIND_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COM
 pub const REPLACE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
 pub const FIND_NEXT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
 pub const FIND_PREVIOUS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F3);
+pub const NEXT_CONFLICT_ALL_TABS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F7);
+pub const PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F7);
 pub const GO_TO_LINE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
 pub const MINIMAP_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::M);
 pub const IGNORE_WHITESPACE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::I);
@@ -153,6 +155,8 @@ pub enum UiCommand {
     ChooseEverywhere(Document),
     ChooseForUnresolved(Document),
     Navigate(Navigation),
+    PreviousConflictAcrossTabs,
+    NextConflictAcrossTabs,
     MarkLines,
     MarkFunction,
     MarkAnchor,
@@ -239,6 +243,8 @@ impl UiCommand {
             UiCommand::ChooseEverywhere(document) => CommandInfo::new(Group::Merge, format!("Choose {} Everywhere", document.letter()), &choose_shortcut(document, true)),
             UiCommand::ChooseForUnresolved(document) => CommandInfo::new(Group::Merge, format!("Choose {} for All Unresolved", document.letter()), &[]),
             UiCommand::Navigate(to) => navigation_info(to),
+            UiCommand::PreviousConflictAcrossTabs => CommandInfo::new(Group::Merge, "Previous Conflict (All Tabs)", &[PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT]).hint("Go to the previous conflict across all open tabs, wrapping to the last conflict after confirmation"),
+            UiCommand::NextConflictAcrossTabs => CommandInfo::new(Group::Merge, "Next Conflict (All Tabs)", &[NEXT_CONFLICT_ALL_TABS_SHORTCUT]).hint("Go to the next conflict across all open tabs, wrapping to the first conflict after confirmation"),
             UiCommand::MarkLines => CommandInfo::new(Group::Merge, "Mark Selected Lines for Alignment", &[MARK_LINES_SHORTCUT]),
             UiCommand::MarkFunction => CommandInfo::new(Group::Merge, "Mark Function for Alignment", &[MARK_FUNCTION_SHORTCUT]),
             UiCommand::MarkAnchor => CommandInfo::new(Group::Merge, "Mark Alignment Anchor Before Line", &[]),
@@ -327,6 +333,8 @@ pub fn menu_items(menu: Group, c_choosable: bool, has_start_menu: bool) -> Vec<O
             items.extend(documents.iter().map(|document| Some(UiCommand::ChooseForUnresolved(document.clone()))));
             items.push(None);
             items.extend(NAVIGATION_SHORTCUTS.iter().map(|(to, _, _, _)| Some(UiCommand::Navigate(to.clone()))));
+            items.push(Some(UiCommand::PreviousConflictAcrossTabs));
+            items.push(Some(UiCommand::NextConflictAcrossTabs));
             items.push(None);
             items.extend([
                 Some(UiCommand::MarkLines),

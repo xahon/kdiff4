@@ -100,6 +100,7 @@ kdiff3's "Add Manual Diff Alignment" is reworked (see Manual alignment in `ARCHI
 ### Navigation
 
 - Alt+Up and Alt+Down are additional shortcuts for Previous and Next Difference. Alt+PageUp and Alt+PageDown are additional shortcuts for Previous and Next Conflict. kdiff3 defaults to Ctrl for both pairs.
+- F7 and Shift+F7 navigate to the next and previous conflict across all open document tabs, unaffected by `view.stop_at_tab_ends`, showing an animated contrast popup near the caret for 2 seconds at the last/first conflict before wrapping on a second press (hiding the popup immediately). kdiff3 binds F7 to directory merge execution and has no cross-tab conflict navigation.
 - Opening files jumps to the first conflict, or to the first difference when there are no conflicts; identical or empty files stay at the top. This applies with or without an output path. kdiff3's `pdiff.cpp`, `mainInit`, goes to the first difference and, with an output path, then looks for an unresolved conflict.
 - A jump scrolls only when some pane doesn't show all rows of the region yet, and then leaves 12 lines above it by default, fewer in a pane too short to show the region below them. The caret moves to the region's start but stays hidden until it is moved again. kdiff3 always scrolls to the difference and shows its cursor there.
 - Clicking a gutter block makes its region current and scrolls every pane there like a jump, from the source panes and from D alike.

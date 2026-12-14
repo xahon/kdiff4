@@ -6,6 +6,7 @@ mod bottom_controls;
 mod char_diff;
 mod command_palette;
 mod config;
+mod conflict_popup;
 mod dialog_window;
 mod document_tabs;
 mod editing;

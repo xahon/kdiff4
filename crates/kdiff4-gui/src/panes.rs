@@ -124,6 +124,10 @@ pub struct PaneState {
     pub scroll_leader: Option<Document>,
     /// What each pane showed in the last frame, in `Document::ALL` order.
     pub viewports: [Option<Viewport>; 4],
+    /// Screen rectangle of the caret (visible or hidden after a jump) from the last frame, for floating hints.
+    pub caret_rect: Option<egui::Rect>,
+    /// Screen rectangle of pane A's text area from the last frame, used as fallback anchor when no caret exists.
+    pub first_pane_rect: Option<egui::Rect>,
     /// The find bar and its matches in the pane with the caret.
     pub find: FindState,
     pub go_to_line: GoToLineState,
@@ -148,6 +152,8 @@ impl Default for PaneState {
             independent_scroll: false,
             scroll_leader: None,
             viewports: [None; 4],
+            caret_rect: None,
+            first_pane_rect: None,
             find: FindState::default(),
             go_to_line: GoToLineState::default(),
         }
@@ -328,6 +334,8 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
     let output_style = ViewStyle { merge, ..style(MarginKind::Marks) };
     let source_style = ViewStyle { merge, ..source_style };
     let mut actions = Vec::new();
+    state.caret_rect = None;
+    state.first_pane_rect = None;
     state.set_independent_scroll(options.independent_scroll, mirror.is_aligned());
     if let Some(region) = state.jump
         && (region_in_view_everywhere(mirror, &state.viewports, region) || start_jump(mirror, state, region, options))
@@ -737,8 +745,24 @@ fn pane(
                         find,
                         folds,
                     );
-                    if state.caret_in(document.clone()).is_some() {
+                    if let Some(cursor) = state.caret_in(document.clone()) {
                         state.page_rows = response.page_rows;
+                        if let Some(text_rect) = response.text_rect {
+                            let row = text_view::caret_row(rows, Caret { cursor, void_row: state.void_row.clone() });
+                            let row_height = response.viewport.row_height.max(1.0);
+                            let y = (text_rect.top() + row as f32 * row_height - response.viewport.offset)
+                                .clamp(text_rect.top(), (text_rect.bottom() - row_height).max(text_rect.top()));
+                            let x = if state.void_row.is_some() {
+                                text_rect.left()
+                            } else {
+                                (text_rect.left() + cursor.head.column as f32 * response.char_width - response.horizontal.offset)
+                                    .clamp(text_rect.left(), text_rect.right())
+                            };
+                            state.caret_rect = Some(egui::Rect::from_min_size(pos2(x, y), vec2(2.0, row_height)));
+                        }
+                    }
+                    if document == Document::A {
+                        state.first_pane_rect = response.text_rect;
                     }
                     state.viewports[document_index(document.clone())] = Some(response.viewport);
                     match response.pointer {
