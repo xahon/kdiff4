@@ -90,7 +90,7 @@ kdiff3's "Add Manual Diff Alignment" is reworked (see Manual alignment in `ARCHI
 - `-u`, `--query`, `--html` and `--abort` are accepted and ignored, like kdiff3's default. kdiff3 lets users extend this list with the `IgnorableCmdLineOptions` setting; Kdiff4 has no such setting, and any other unknown option is a usage error.
 - KDE and Qt framework options (`--author`, `--license`, `--desktopfile`, `-style`, `-platform` and similar) are not supported.
 - `--cs` takes Kdiff4 keys (`section.key=value`, see Config in `ARCHITECTURE.md`), not kdiff3 setting names. Accepting kdiff3 names is planned for v1.1.
-- Until directory compare lands in v1.1, a directory argument is an error (exit code 1) instead of opening directory compare.
+- Two directory arguments without `-o` (such as `git difftool -d <COMMIT>`) open every differing, added or deleted file pair directly as document tabs in one window, focusing the first tab, instead of kdiff3's folder merge tree. Until full directory compare and merge lands in v1.1, 3-directory arguments, `-o` with directories, and mixing a file with a directory remain errors (exit code 1).
 
 ### Fonts
 

@@ -65,7 +65,7 @@ fn choose_everywhere_warns_then_saves_the_sources_final_line_break() {
     let c = write(&dir, "c.txt", "right\n");
     let output = dir.join("out.txt");
     let (mut client, host) = start();
-    let id = client.send(Command::Open(OpenFiles { a, b, c: Some(c), output: Some(output.clone()), labels: Labels::default() })).unwrap();
+    let id = client.send(Command::Open(OpenFiles { a, b, c: Some(c), output: Some(output.clone()), ..OpenFiles::default() })).unwrap();
     let base = expect_snapshot(&client).revision;
     expect_ok(&client, id);
 
@@ -121,6 +121,7 @@ fn open_sends_snapshot_then_ok_response() {
             c: Some(c),
             output: Some(output.clone()),
             labels,
+            ..OpenFiles::default()
         }))
         .unwrap();
     let snapshot = expect_snapshot(&client);
@@ -393,7 +394,7 @@ fn replacements_arrive_as_one_delta_that_one_undo_takes_back() {
         b: write(&dir, "b.txt", text),
         c: None,
         output: Some(dir.join("out.txt")),
-        labels: Labels::default(),
+        ..OpenFiles::default()
     };
     let (mut client, host) = start();
     let id = client.send(Command::Open(files)).unwrap();

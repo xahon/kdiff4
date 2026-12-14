@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
@@ -114,9 +114,44 @@ enum CloseConfirmation {
 }
 
 
+/// Reports the tab outcome back to a waiting CLI launcher, either for one tab or once every tab of a multi-file launch has closed.
+enum TabCompletion {
+    Single(Sender<bool>),
+    Batch(Arc<Mutex<BatchCompletion>>),
+}
+
+
+struct BatchCompletion {
+    remaining: usize,
+    all_ok: bool,
+    sender: Option<Sender<bool>>,
+}
+
+
+impl TabCompletion {
+    fn finish(self, success: bool) {
+        match self {
+            Self::Single(sender) => {
+                let _ = sender.send(success);
+            }
+            Self::Batch(batch) => {
+                let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.all_ok &= success;
+                guard.remaining = guard.remaining.saturating_sub(1);
+                if guard.remaining == 0
+                    && let Some(sender) = guard.sender.take()
+                {
+                    let _ = sender.send(guard.all_ok);
+                }
+            }
+        }
+    }
+}
+
+
 struct DocumentTab {
     id: usize,
-    completion: Option<Sender<bool>>,
+    completion: Option<TabCompletion>,
     canceled: Option<Arc<AtomicBool>>,
     required_output: Option<PathBuf>,
     saved_output: Option<PathBuf>,
@@ -270,7 +305,7 @@ impl DocumentTab {
             let saved = self.saved_output.as_ref().is_some_and(|path| self.required_output.as_ref().is_none_or(|required| required == path));
             let success = !self.engine_stopped && self.mirror.is_some()
                 && (!(self.required_output.is_some() || merge) || (saved && !self.may_discard_work()));
-            let _ = completion.send(success);
+            completion.finish(success);
         }
     }
 
@@ -281,12 +316,19 @@ impl DocumentTab {
         let a = mirror.document(Document::A)?;
         let b = mirror.document(Document::B)?;
         let c = mirror.document(Document::C);
+        let allow_missing = [Some(a), Some(b), c]
+            .into_iter()
+            .flatten()
+            .filter(|source| source.allow_missing)
+            .map(|source| source.document.clone())
+            .collect();
         Some(OpenFiles {
             a: a.path.clone(),
             b: b.path.clone(),
             c: c.map(|source| source.path.clone()),
             output: mirror.output().and_then(|output| output.path.clone()),
             labels: kdiff4_protocol::Labels { a: a.label.clone(), b: b.label.clone(), c: c.and_then(|source| source.label.clone()) },
+            allow_missing,
         })
     }
 
@@ -610,6 +652,57 @@ impl KdiffApp {
                 }
                 continue;
             }
+            if let OpenDocument::OpenMany(list) = request.document {
+                self.set_last_dir(last_dir);
+                if list.is_empty() {
+                    if let Some(completion) = on_close.or(on_dispatch) {
+                        let _ = completion.send(true);
+                    }
+                    continue;
+                }
+                let batch = on_close.map(|sender| Arc::new(Mutex::new(BatchCompletion { remaining: 0, all_ok: true, sender: Some(sender) })));
+                let mut first_id = None;
+                let mut opened = 0usize;
+                for files in list {
+                    if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
+                        if let Some(batch) = &batch {
+                            let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.all_ok = false;
+                        }
+                        break;
+                    }
+                    if let Some(batch) = &batch {
+                        let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.remaining += 1;
+                        self.tab.completion = Some(TabCompletion::Batch(batch.clone()));
+                    }
+                    self.tab.canceled = canceled.clone();
+                    self.tab.required_output = files.output.clone();
+                    self.tab.form.set_files(&files);
+                    self.open_files(files);
+                    first_id.get_or_insert(self.tab.id);
+                    opened += 1;
+                }
+                if opened == 0
+                    && let Some(batch) = batch
+                {
+                    let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(sender) = guard.sender.take() {
+                        let _ = sender.send(false);
+                    }
+                }
+                if let Some(first_id) = first_id {
+                    if self.tab.id != first_id {
+                        self.activate_tab(ctx, first_id);
+                    } else {
+                        self.reveal_tab = true;
+                    }
+                }
+                if let Some(completion) = on_dispatch {
+                    let _ = completion.send(opened > 0);
+                }
+                continue;
+            }
             if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
                 if let Some(completion) = on_close.or(on_dispatch) {
                     let _ = completion.send(false);
@@ -617,7 +710,7 @@ impl KdiffApp {
                 continue;
             }
             self.set_last_dir(last_dir);
-            self.tab.completion = on_close;
+            self.tab.completion = on_close.map(TabCompletion::Single);
             self.tab.canceled = canceled;
             let dispatched = match request.document {
                 OpenDocument::Open(files) => {
@@ -635,7 +728,7 @@ impl KdiffApp {
                     self.tab.form.set_labels(labels);
                     true
                 }
-                OpenDocument::Restore => false,
+                OpenDocument::OpenMany(_) | OpenDocument::Restore => false,
             };
             if let Some(completion) = on_dispatch {
                 let _ = completion.send(dispatched);
@@ -1795,6 +1888,16 @@ Shortcut: {}", link.display()),
             None => {
                 std::mem::swap(&mut files.a, &mut files.b);
                 std::mem::swap(&mut files.labels.a, &mut files.labels.b);
+            }
+        }
+        let has_c = files.c.is_some();
+        for document in &mut files.allow_missing {
+            match (has_c, document.clone()) {
+                (true, Document::B) => *document = Document::C,
+                (true, Document::C) => *document = Document::B,
+                (false, Document::A) => *document = Document::B,
+                (false, Document::B) => *document = Document::A,
+                _ => {}
             }
         }
         Some(files)
@@ -3572,6 +3675,7 @@ mod tests {
             eol: Some(EolStyle::Lf),
             text: text.to_string(),
             lines: vec![0..1, 2..3],
+            allow_missing: false,
         };
         let region = |index: usize, status: RegionStatus| Region {
             hunks: vec![index..index + 1, index..index + 1],
@@ -3700,7 +3804,7 @@ mod tests {
         let (launches, incoming) = std::sync::mpsc::channel();
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
         let (first_completion, first_result) = std::sync::mpsc::channel();
-        app.tab.completion = Some(first_completion);
+        app.tab.completion = Some(TabCompletion::Single(first_completion));
         let (completion, result) = std::sync::mpsc::channel();
         let files = OpenFiles {
             a: "second-base.txt".into(),
@@ -3737,7 +3841,7 @@ mod tests {
         let (mut app, _host, ctx) = app_with_session();
         let (completion, result) = std::sync::mpsc::channel();
         let output = PathBuf::from("merged.txt");
-        app.tab.completion = Some(completion);
+        app.tab.completion = Some(TabCompletion::Single(completion));
         app.tab.required_output = Some(output.clone());
         apply_change(&mut app, Change::OutputSaved(output));
         let save = RequestId(10);
@@ -3890,6 +3994,69 @@ mod tests {
         assert_eq!(app.remembered_tabs().active, 0);
         app.exit(&ctx, true);
         assert_eq!(app.config.tabs, TabsConfig { open: expected.open, active: 0 });
+    }
+
+
+    #[test]
+    fn a_batch_launch_opens_every_pair_focuses_the_first_tab_and_waits_for_all_to_close() {
+        let (mut app, launch, hosts, ctx) = app_taking_launches();
+        let pairs = vec![files_named("left/a.rs", "right/a.rs"), files_named("left/b.rs", "right/b.rs"), files_named("left/c.rs", "right/c.rs")];
+        let (completion, result) = std::sync::mpsc::channel();
+        launch.send(OpenRequest { document: OpenDocument::OpenMany(pairs.clone()), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
+        app.receive_startup_launches(&ctx);
+
+        assert_eq!(app.tab_ids(), [0, 1, 2]);
+        assert_eq!(app.tab.id, 0, "the very first tab of the batch must be focused");
+        assert_eq!(app.tab.form.files(), Some(pairs[0].clone()));
+        assert_eq!(app.remembered_tabs(), TabsConfig::default(), "CLI batch tabs are not remembered");
+
+        let commands: Vec<Command> = hosts.borrow().iter().map(|host| host.recv().unwrap().command).collect();
+        assert_eq!(commands, pairs.iter().cloned().map(Command::Open).collect::<Vec<_>>());
+
+        // Deliver a diff snapshot to every opened tab so each tab reports a successful comparison on close.
+        let mut diff_snapshot = resolved_snapshot();
+        diff_snapshot.output = None;
+        diff_snapshot.merge.clear();
+        app.tab.mirror = Some(Mirror::from_snapshot(diff_snapshot.clone(), false));
+        for tab in &mut app.background {
+            tab.mirror = Some(Mirror::from_snapshot(diff_snapshot.clone(), false));
+        }
+
+        app.close_tab(&ctx, 0, false);
+        assert_eq!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        app.close_tab(&ctx, 1, false);
+        assert_eq!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        app.exit(&ctx, false);
+        assert_eq!(result.try_recv(), Ok(true));
+    }
+
+
+    #[test]
+    fn a_batch_launch_into_an_existing_window_focuses_the_first_new_tab_and_cancels_as_a_group() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (existing_done, _) = std::sync::mpsc::channel();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result: existing_done, last_dir: None } }).unwrap();
+        app.receive_launches(&ctx, false);
+        assert_eq!(app.tab_ids(), [0]);
+
+        let canceled = Arc::new(AtomicBool::new(false));
+        let (completion, result) = std::sync::mpsc::channel();
+        let pairs = vec![files_named("left/1.rs", "right/1.rs"), files_named("left/2.rs", "right/2.rs")];
+        launch.send(OpenRequest {
+            document: OpenDocument::OpenMany(pairs.clone()),
+            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
+        }).unwrap();
+        app.receive_launches(&ctx, false);
+
+        assert_eq!(app.tab_ids(), [0, 1, 2]);
+        assert_eq!(app.tab.id, 1, "the first tab of the newly opened batch must be focused");
+        assert_eq!(app.tab.form.files(), Some(pairs[0].clone()));
+
+        canceled.store(true, Ordering::Release);
+        app.close_canceled_tabs(&ctx);
+        assert_eq!(app.tab_ids(), [0], "canceling closes only the batch tabs and keeps existing tabs");
+        assert_eq!(app.tab.id, 0);
+        assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
     }
 
     #[test]

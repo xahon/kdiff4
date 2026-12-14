@@ -529,6 +529,7 @@ mod tests {
             eol: Some(EolStyle::Lf),
             text,
             lines: ranges,
+            allow_missing: false,
         }
     }
 

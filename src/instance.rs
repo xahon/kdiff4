@@ -41,8 +41,52 @@ struct FormSubmission {
 
 /// Serde's OS strings preserve paths that contain invalid Unicode.
 #[derive(Debug, Serialize, Deserialize)]
+struct LaunchOpenFiles {
+    a: OsString,
+    b: OsString,
+    c: Option<OsString>,
+    output: Option<OsString>,
+    labels: Labels,
+    #[serde(default)]
+    allow_missing: Vec<Document>,
+}
+
+
+impl LaunchOpenFiles {
+    fn new(files: OpenFiles) -> io::Result<Self> {
+        Ok(Self {
+            a: absolute(files.a)?,
+            b: absolute(files.b)?,
+            c: files.c.map(absolute).transpose()?,
+            output: files.output.map(absolute).transpose()?,
+            labels: files.labels,
+            allow_missing: files.allow_missing,
+        })
+    }
+
+    fn into_open_files(self) -> OpenFiles {
+        OpenFiles {
+            a: self.a.into(),
+            b: self.b.into(),
+            c: self.c.map(PathBuf::from),
+            output: self.output.map(PathBuf::from),
+            labels: self.labels,
+            allow_missing: self.allow_missing,
+        }
+    }
+}
+
+
+fn absolute(path: PathBuf) -> io::Result<OsString> {
+    std::path::absolute(path).map(PathBuf::into_os_string)
+}
+
+
+/// Serde's OS strings preserve paths that contain invalid Unicode.
+#[derive(Debug, Serialize, Deserialize)]
 enum LaunchFiles {
-    Open { a: OsString, b: OsString, c: Option<OsString>, output: Option<OsString>, labels: Labels },
+    Open(LaunchOpenFiles),
+    OpenMany(Vec<LaunchOpenFiles>),
     Prefill(Vec<(Document, OsString)>, Labels),
     Restore,
 }
@@ -50,17 +94,15 @@ enum LaunchFiles {
 
 impl LaunchFiles {
     fn new(launch: OpenDocument) -> io::Result<Self> {
-        fn absolute(path: PathBuf) -> io::Result<OsString> {
-            std::path::absolute(path).map(PathBuf::into_os_string)
-        }
         match launch {
-            OpenDocument::Open(files) => Ok(Self::Open {
-                a: absolute(files.a)?,
-                b: absolute(files.b)?,
-                c: files.c.map(absolute).transpose()?,
-                output: files.output.map(absolute).transpose()?,
-                labels: files.labels,
-            }),
+            OpenDocument::Open(files) => Ok(Self::Open(LaunchOpenFiles::new(files)?)),
+            OpenDocument::OpenMany(list) => {
+                let items = list
+                    .into_iter()
+                    .map(LaunchOpenFiles::new)
+                    .collect::<io::Result<_>>()?;
+                Ok(Self::OpenMany(items))
+            }
             OpenDocument::Prefill(paths, labels) => {
                 let paths = paths.into_iter().map(|(document, path)| Ok((document, absolute(path)?))).collect::<io::Result<_>>()?;
                 Ok(Self::Prefill(paths, labels))
@@ -71,13 +113,8 @@ impl LaunchFiles {
 
     fn document(self) -> OpenDocument {
         match self {
-            Self::Open { a, b, c, output, labels } => OpenDocument::Open(OpenFiles {
-                a: a.into(),
-                b: b.into(),
-                c: c.map(PathBuf::from),
-                output: output.map(PathBuf::from),
-                labels,
-            }),
+            Self::Open(files) => OpenDocument::Open(files.into_open_files()),
+            Self::OpenMany(list) => OpenDocument::OpenMany(list.into_iter().map(LaunchOpenFiles::into_open_files).collect()),
             Self::Prefill(paths, labels) => OpenDocument::Prefill(paths.into_iter().map(|(document, path)| (document, path.into())).collect(), labels),
             Self::Restore => OpenDocument::Restore,
         }
@@ -507,6 +544,7 @@ mod tests {
             c: Some("test_data/merge/whitespace_rs/right.rs".into()),
             output: Some(output.into()),
             labels: Labels { a: Some("Base".into()), b: Some("Local".into()), c: Some("Remote".into()) },
+            allow_missing: Vec::new(),
         })).unwrap();
         Invocation { document, form: None }
     }
@@ -527,6 +565,28 @@ mod tests {
         let request = LaunchFiles::new(OpenDocument::Restore).unwrap();
         let decoded: LaunchFiles = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
         assert_eq!(decoded.document(), OpenDocument::Restore);
+    }
+
+
+    #[test]
+    fn batch_launches_resolve_paths_and_preserve_missing_side_flags() {
+        let batch = vec![
+            OpenFiles { a: "first/a.rs".into(), b: "first/b.rs".into(), ..OpenFiles::default() },
+            OpenFiles {
+                a: "second/a.rs".into(),
+                b: "second/b.rs".into(),
+                labels: Labels { a: Some("Missing".into()), b: None, c: None },
+                allow_missing: vec![Document::A],
+                ..OpenFiles::default()
+            },
+        ];
+        let request = LaunchFiles::new(OpenDocument::OpenMany(batch)).unwrap();
+        let decoded: LaunchFiles = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        let OpenDocument::OpenMany(files) = decoded.document() else { panic!("expected batch launch") };
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|item| item.a.is_absolute() && item.b.is_absolute()));
+        assert_eq!(files[1].allow_missing, [Document::A]);
+        assert_eq!(files[1].labels.a.as_deref(), Some("Missing"));
     }
 
     #[cfg(unix)]

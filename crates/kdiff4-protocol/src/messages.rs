@@ -287,6 +287,9 @@ pub struct OpenFiles {
     pub c: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub labels: Labels,
+    /// Source documents that may be absent on disk and open as empty text, for added or deleted files in a directory diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_missing: Vec<Document>,
 }
 
 impl OpenFiles {
@@ -581,6 +584,9 @@ pub struct DocumentText {
     pub text: String,
     /// Byte ranges into `text`, without line terminators.
     pub lines: Vec<Range<usize>>,
+    /// True when this source opened with `allow_missing`, so reopening or reloading treats a missing file as empty.
+    #[serde(default)]
+    pub allow_missing: bool,
 }
 
 impl DocumentText {
@@ -626,6 +632,7 @@ mod tests {
             eol: Some(EolStyle::Lf),
             text: text.to_string(),
             lines,
+            allow_missing: false,
         }
     }
 

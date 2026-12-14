@@ -473,8 +473,8 @@ mod tests {
         assert_eq!(load(&path).unwrap().tabs, TabsConfig::default());
         let labels = kdiff4_protocol::Labels { a: Some("Base".to_string()), b: None, c: Some("Theirs".to_string()) };
         config.tabs.open = vec![
-            OpenFiles { a: "C:\\work\\a.txt".into(), b: "b.txt".into(), c: None, output: None, labels: kdiff4_protocol::Labels::default() },
-            OpenFiles { a: "base.rs".into(), b: "left.rs".into(), c: Some("right.rs".into()), output: Some("out dir/out.rs".into()), labels },
+            OpenFiles { a: "C:\\work\\a.txt".into(), b: "b.txt".into(), c: None, output: None, labels: kdiff4_protocol::Labels::default(), allow_missing: Vec::new() },
+            OpenFiles { a: "base.rs".into(), b: "left.rs".into(), c: Some("right.rs".into()), output: Some("out dir/out.rs".into()), labels, allow_missing: Vec::new() },
         ];
         config.tabs.active = 1;
         config.view.restore_tabs = false;

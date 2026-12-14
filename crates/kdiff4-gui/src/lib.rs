@@ -57,10 +57,11 @@ pub enum GuiError {
     Eframe(String),
 }
 
-/// Files to open in a tab, paths to prefill when the invocation supplied fewer than two inputs, or the tabs of the last run to open again.
+/// Files to open in one or more tabs, paths to prefill when the invocation supplied fewer than two inputs, or the tabs of the last run to open again.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenDocument {
     Open(OpenFiles),
+    OpenMany(Vec<OpenFiles>),
     Prefill(Vec<(Document, PathBuf)>, Labels),
     Restore,
 }

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod console;
+mod dir_diff;
 mod instance;
 mod interrupt;
 mod logging;
@@ -13,11 +14,11 @@ use clap::Parser;
 use kdiff4_gui::{OpenDocument, clean_path};
 use kdiff4_protocol::{Client, Document, Labels, OpenFiles};
 
-/// Compares and merges two or three text files.
+/// Compares and merges two or three text files, or compares two directories tab by tab.
 #[derive(Debug, Parser)]
 #[command(name = "kdiff4", version, about)]
 struct Cli {
-    /// Input files: A B C (3-way), or A B (2-way). With --base, these are B and C.
+    /// Input files or directories: A B C (3-way), or A B (2-way). With --base, these are B and C.
     #[arg(value_name = "FILE")]
     files: Vec<PathBuf>,
     /// The base file, A; the positional files then become B and C.
@@ -45,10 +46,11 @@ struct Cli {
 enum Launch {
     OpenWindow,
     Request(OpenDocument),
+    NoDifferences(PathBuf, PathBuf),
 }
 
 
-/// Maps the arguments the way kdiff3 does: three inputs are A B C, two are A B, and `--base` comes first. Paths are cleaned of stray line breaks and quotes; one that is blank after that is dropped.
+/// Maps the arguments the way kdiff3 does: three inputs are A B C, two are A B, and `--base` comes first. Two directories without an output compare their differing files in tabs. Paths are cleaned of stray line breaks and quotes; one that is blank after that is dropped.
 fn plan_launch(cli: Cli) -> Result<Launch, String> {
     let inputs: Vec<PathBuf> = cli.base.into_iter().chain(cli.files).filter_map(|path| clean_path(&path)).collect();
     let output = cli.output.and_then(|path| clean_path(&path));
@@ -58,7 +60,19 @@ fn plan_launch(cli: Cli) -> Result<Launch, String> {
     let labels = assign_labels([cli.label_a, cli.label_b, cli.label_c], cli.fname);
     let mut inputs = inputs.into_iter();
     match (inputs.next(), inputs.next(), inputs.next()) {
-        (Some(a), Some(b), c) => Ok(Launch::Request(OpenDocument::Open(OpenFiles { a, b, c, output, labels }))),
+        (Some(a), Some(b), None) if output.is_none() => match (a.is_dir(), b.is_dir()) {
+            (true, true) => {
+                let pairs = dir_diff::collect_pairs(&a, &b, &labels)?;
+                if pairs.is_empty() {
+                    Ok(Launch::NoDifferences(a, b))
+                } else {
+                    Ok(Launch::Request(OpenDocument::OpenMany(pairs)))
+                }
+            }
+            (true, false) | (false, true) => Err("cannot compare a file with a directory".to_string()),
+            (false, false) => Ok(Launch::Request(OpenDocument::Open(OpenFiles { a, b, c: None, output: None, labels, allow_missing: Vec::new() }))),
+        },
+        (Some(a), Some(b), c) => Ok(Launch::Request(OpenDocument::Open(OpenFiles { a, b, c, output, labels, allow_missing: Vec::new() }))),
         (None, _, _) if output.is_none() && labels == Labels::default() => Ok(Launch::OpenWindow),
         (a, _, _) => {
             let paths = [(Document::A, a), (Document::D, output)]
@@ -180,6 +194,10 @@ fn main() -> ExitCode {
     match launch {
         Launch::OpenWindow => exit_code(run_open_window()),
         Launch::Request(document) => exit_code(instance::launch(document)),
+        Launch::NoDifferences(left, right) => {
+            println!("kdiff4: no differing files in {} and {}", left.display(), right.display());
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -199,6 +217,7 @@ mod tests {
             c: c.map(PathBuf::from),
             output: output.map(PathBuf::from),
             labels,
+            allow_missing: Vec::new(),
         }))
     }
 
@@ -297,6 +316,40 @@ mod tests {
     #[test]
     fn unknown_options_are_rejected() {
         assert!(launch(&["--frobnicate", "a", "b"]).is_err());
+    }
+
+
+    #[test]
+    fn two_directories_plan_a_batch_of_differing_file_pairs() {
+        let root = std::env::temp_dir().join(format!("kdiff4-cli-dir-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("same.txt"), "same\n").unwrap();
+        std::fs::write(right.join("same.txt"), "same\n").unwrap();
+
+        let left_str = left.to_str().unwrap();
+        let right_str = right.to_str().unwrap();
+        assert_eq!(launch(&[left_str, right_str]), Ok(Launch::NoDifferences(left.clone(), right.clone())));
+
+        std::fs::write(left.join("first.txt"), "a1\n").unwrap();
+        std::fs::write(right.join("first.txt"), "b1\n").unwrap();
+        std::fs::write(right.join("second.txt"), "b2\n").unwrap();
+
+        let planned = launch(&[left_str, right_str]).unwrap();
+        let Launch::Request(OpenDocument::OpenMany(pairs)) = planned else { panic!("expected batch launch, got {planned:?}") };
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].a, left.join("first.txt"));
+        assert_eq!(pairs[0].b, right.join("first.txt"));
+        assert_eq!(pairs[1].a, left.join("second.txt"));
+        assert_eq!(pairs[1].b, right.join("second.txt"));
+        assert_eq!(pairs[1].allow_missing, [Document::A]);
+
+        let file_str = left.join("first.txt");
+        assert!(launch(&[file_str.to_str().unwrap(), right_str]).unwrap_err().contains("file with a directory"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

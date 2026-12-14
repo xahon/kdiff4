@@ -583,6 +583,7 @@ mod tests {
             eol: Some(EolStyle::Lf),
             text: text.to_string(),
             lines,
+            allow_missing: false,
         }
     }
 

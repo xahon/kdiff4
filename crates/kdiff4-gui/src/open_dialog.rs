@@ -16,11 +16,12 @@ const MIN_FIELD_WIDTH: f32 = 80.0;
 const WINDOW_MIN_WIDTH: f32 = 460.0;
 const WINDOW_MARGIN: Margin = Margin::same(12);
 
-/// Paths typed or picked in the Open dialog, in `Document::ALL` order, plus labels from the command line, which the dialog keeps but doesn't show.
+/// Paths typed or picked in the Open dialog, in `Document::ALL` order, plus labels and missing-side flags from the command line, which the dialog keeps but doesn't show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenForm {
     paths: [String; 4],
     labels: Labels,
+    allow_missing: Vec<Document>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,7 @@ impl OpenForm {
             }
         }
         self.set_labels(files.labels.clone());
+        self.allow_missing = files.allow_missing.clone();
     }
 
     /// The files to open. A and B are required, which is what enables Run; C makes a 3-way merge, and D names the output now (a merge without D keeps it in memory until it is saved).
@@ -66,6 +68,7 @@ impl OpenForm {
             c: self.path(Document::C),
             output: self.path(Document::D),
             labels: self.labels.clone(),
+            allow_missing: self.allow_missing.clone(),
         })
     }
 
@@ -621,7 +624,8 @@ mod tests {
                 b: PathBuf::from("b.txt"),
                 c: None,
                 output: None,
-                labels: Labels::default()
+                labels: Labels::default(),
+                allow_missing: Vec::new(),
             }
         );
         assert!(!files.is_merge());
@@ -747,6 +751,7 @@ mod tests {
             c: Some(PathBuf::from("c")),
             output,
             labels: Labels::default(),
+            allow_missing: Vec::new(),
         };
         assert!(output_to_confirm(&files(Some(existing))).is_some());
         assert!(output_to_confirm(&files(Some(dir.join("new.txt")))).is_none());

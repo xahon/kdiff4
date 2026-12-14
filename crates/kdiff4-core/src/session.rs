@@ -27,6 +27,7 @@ struct Source {
     path: PathBuf,
     label: Option<String>,
     text: SourceText,
+    allow_missing: bool,
 }
 
 impl Source {
@@ -38,6 +39,7 @@ impl Source {
             eol: self.text.eol.clone(),
             text: self.text.text.clone(),
             lines: self.text.lines.clone(),
+            allow_missing: self.allow_missing.clone(),
         }
     }
 
@@ -88,13 +90,15 @@ impl Session {
         }
         let mut sources = Vec::with_capacity(paths.len());
         for (document, path) in paths {
-            let text = SourceText::load(path)?;
+            let allow_missing = files.allow_missing.contains(&document);
+            let text = if allow_missing { SourceText::load_optional(path)? } else { SourceText::load(path)? };
             let label = files.labels.get(document.clone()).map(str::to_string);
             sources.push(Source {
                 document,
                 path: path.to_path_buf(),
                 label,
                 text,
+                allow_missing,
             });
         }
         let options = ComparisonOptions::default();
@@ -187,6 +191,7 @@ impl Session {
             }
         };
         self.sources[index].path = path.to_path_buf();
+        self.sources[index].allow_missing = false;
         self.alignments.reset();
         self.rebuild(comparison, engine);
         let eol = auto_eol(&self.sources);
@@ -203,7 +208,8 @@ impl Session {
         }
         let mut texts = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
-            texts.push(SourceText::load(&source.path)?);
+            let text = if source.allow_missing { SourceText::load_optional(&source.path)? } else { SourceText::load(&source.path)? };
+            texts.push(text);
         }
         let old_texts: Vec<SourceText> = self
             .sources
@@ -1133,6 +1139,7 @@ mod tests {
             c,
             output,
             labels: Labels::default(),
+            allow_missing: Vec::new(),
         }
     }
 
@@ -1385,6 +1392,7 @@ mod tests {
                 c: None,
                 output: None,
                 labels,
+                allow_missing: Vec::new(),
             },
             &BuiltinEngine,
         )
@@ -1392,6 +1400,36 @@ mod tests {
         let snapshot = session.snapshot();
         assert_eq!(snapshot.documents[0].label.as_deref(), Some("Base"));
         assert_eq!(snapshot.documents[1].label.as_deref(), Some("Local"));
+    }
+
+
+    #[test]
+    fn open_and_reload_support_missing_source_sides_when_allowed() {
+        let dir = temp_dir("allow-missing");
+        let missing_a = dir.join("added.rs");
+        let present_b = write(&dir, "right.rs", "fn main() {}\n");
+        let files = OpenFiles {
+            a: missing_a.clone(),
+            b: present_b.clone(),
+            allow_missing: vec![Document::A],
+            ..OpenFiles::default()
+        };
+        let mut session = Session::open(&files, &BuiltinEngine).unwrap();
+        let snapshot = session.snapshot();
+        assert!(snapshot.documents[0].text.is_empty());
+        assert!(snapshot.documents[0].allow_missing);
+        assert_eq!(snapshot.documents[1].text, "fn main() {}\n");
+        assert!(!snapshot.documents[1].allow_missing);
+        assert_eq!(snapshot.comparison.regions.len(), 1);
+        assert_eq!(snapshot.comparison.regions[0].status, RegionStatus::Diff(HunkChange::Added));
+        assert_eq!(snapshot.current_region, Some(0));
+
+        session.reload(false, &BuiltinEngine).unwrap();
+        assert!(session.snapshot().documents[0].text.is_empty());
+
+        fs::write(&missing_a, "fn old() {}\n").unwrap();
+        session.reload(false, &BuiltinEngine).unwrap();
+        assert_eq!(session.snapshot().documents[0].text, "fn old() {}\n");
     }
 
     #[test]

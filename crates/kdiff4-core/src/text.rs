@@ -40,6 +40,14 @@ impl SourceText {
         let bytes = std::fs::read(path).map_err(|source| CoreError::Read { path: path.to_path_buf(), source })?;
         Ok(SourceText::decode(&bytes))
     }
+
+    /// Loads `path` like `load`, treating a nonexistent file as empty text while still rejecting directories and other I/O errors.
+    pub fn load_optional(path: &Path) -> Result<SourceText, CoreError> {
+        match Self::load(path) {
+            Err(CoreError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => Ok(Self::decode(&[])),
+            other => other,
+        }
+    }
 }
 
 /// Splits at LF, CRLF and CR. A terminator ends a line, so a trailing terminator adds no empty line.
@@ -246,6 +254,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1);
+    }
+
+
+    #[test]
+    fn load_optional_treats_missing_file_as_empty_but_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("kdiff4-core-text-optional-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.txt");
+        let empty = SourceText::load_optional(&missing).unwrap();
+        assert!(empty.text.is_empty() && empty.lines.is_empty());
+        assert!(matches!(SourceText::load_optional(&dir), Err(CoreError::Directory { .. })));
+        let present = dir.join("present.txt");
+        fs::write(&present, "hello\n").unwrap();
+        assert_eq!(SourceText::load_optional(&present).unwrap().text, "hello\n");
     }
 
     #[test]
