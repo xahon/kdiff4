@@ -64,6 +64,7 @@ Listed in `docs/DEVIATIONS.md`. When porting an area, check that list first and 
 - Port kdiff3's test data (`../kdiff3/test/testdata/`) and alignment tests (`../kdiff3/test/alignmenttest.cpp`, `../kdiff3/src/autotests/`) into `test_data/` and Rust tests. All test inputs live in `test_data/`, whatever crate uses them.
 - Use `insta` snapshots for alignment and merge output, `proptest` for invariants (every input line appears exactly once per side, in order; result of choosing a side reproduces that side).
 - Engine behavior is tested headless, both directly and through the same protocol path the GUI uses; the GUI layer stays thin and dumb.
+- On Windows, also try running `cargo test` in WSL when it is available (especially for cross-platform or Unix-specific changes) to catch Linux build or test issues before pushing.
 
 ## GUI rules
 
