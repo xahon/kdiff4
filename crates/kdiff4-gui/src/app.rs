@@ -4557,7 +4557,8 @@ mod tests {
         // Closing the Open dialog leaves the main window usable for Settings and re-opening files.
         let harness_ctx = harness.ctx.clone();
         harness.state_mut().open_settings(&harness_ctx);
-        harness.run();
+        // Settings shows a spinner while the background font scan is still running.
+        harness.run_steps(2);
         assert!(harness.state().settings.is_some());
         harness.state_mut().close_settings(&harness_ctx, SettingsAction::Cancel);
         harness.run();
