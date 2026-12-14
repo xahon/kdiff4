@@ -16,6 +16,7 @@ pub const HEURISTICS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifier
 pub const HEURISTICS_INSIDE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::J);
 pub const EXIT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 pub const CLOSE_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+pub const CLOSE_TAB_ALT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::F4);
 pub const REOPEN_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::T);
 pub const LEFT_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft);
 pub const RIGHT_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight);
@@ -224,7 +225,7 @@ impl UiCommand {
             UiCommand::RevealFile => CommandInfo::new(Group::File, crate::paths::REVEAL_LABEL, &[]).hint("Show the file of the pane with the caret in the file manager"),
             UiCommand::Save => CommandInfo::new(Group::File, "Save", &[SAVE_SHORTCUT]),
             UiCommand::SaveAs => CommandInfo::new(Group::File, "Save As...", &[SAVE_AS_SHORTCUT]),
-            UiCommand::CloseTab => CommandInfo::new(Group::File, "Close Tab", &[CLOSE_TAB_SHORTCUT]),
+            UiCommand::CloseTab => CommandInfo::new(Group::File, "Close Tab", &[CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT]),
             UiCommand::ReopenTab => CommandInfo::new(Group::File, "Reopen Closed Tab", &[REOPEN_TAB_SHORTCUT]),
             UiCommand::Exit => CommandInfo::new(Group::File, "Exit", &[EXIT_SHORTCUT]),
             UiCommand::Undo => CommandInfo::new(Group::Edit, "Undo", &[UNDO_SHORTCUT]),
@@ -480,6 +481,8 @@ mod tests {
         let ctx = test_context();
         let text = shortcut_text(&ctx, &UiCommand::Open.info().shortcuts);
         assert_eq!(text.split(" / ").count(), 2, "{text}");
+        let close = shortcut_text(&ctx, &UiCommand::CloseTab.info().shortcuts);
+        assert_eq!(close, "Ctrl+W / Ctrl+F4");
         assert!(shortcut_text(&ctx, &UiCommand::About.info().shortcuts).is_empty());
     }
 

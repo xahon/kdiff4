@@ -37,7 +37,7 @@ use crate::shortcuts_dialog::{self, ShortcutsDialog};
 use crate::start_menu::{ShortcutError, ShortcutInstall};
 use crate::text_view::{self, Caret};
 use crate::theme;
-use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
+use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
 use crate::heuristics_dialog::{self, HeuristicsAction, HeuristicsDialog};
 use crate::inset_dialog::{self, InsetAnswer};
 use crate::updater::{UpdateWindow, Updater};
@@ -3213,7 +3213,7 @@ Shortcut: {}", link.display()),
             self.reopen_tab(ctx);
         } else if consume(&OPEN_TAB_SHORTCUT) {
             self.open_form();
-        } else if consume(&CLOSE_TAB_SHORTCUT) {
+        } else if consume(&CLOSE_TAB_SHORTCUT) || consume(&CLOSE_TAB_ALT_SHORTCUT) {
             self.close_tab(ctx, self.tab.id, false);
         }
     }
@@ -3787,6 +3787,32 @@ mod tests {
         assert_eq!(app.tab_ids(), [0, 1, 2]);
         let files = OpenFiles { a: "A.txt".into(), b: "B.txt".into(), ..OpenFiles::default() };
         assert_eq!(sent(app, host), [Command::Open(files)]);
+    }
+
+
+    #[test]
+    fn ctrl_f4_duplicates_ctrl_w_tab_closing() {
+        let (mut app, _host, ctx) = app_with_session();
+        assert!(app.activate_new_tab(&ctx));
+        assert!(app.activate_new_tab(&ctx));
+        assert_eq!(app.tab_ids(), [0, 1, 2]);
+        assert_eq!(app.tab.id, 2);
+
+        press(&mut app, &ctx, Key::F4, Modifiers::CTRL.plus(Modifiers::SHIFT));
+        assert_eq!(app.tab_ids(), [0, 1, 2], "extra modifiers must not close the tab");
+
+        // Test both raw Ctrl and Windows/Linux Ctrl+Command modifier masks.
+        press(&mut app, &ctx, Key::F4, Modifiers::CTRL.plus(Modifiers::COMMAND));
+        assert_eq!(app.tab_ids(), [0, 1]);
+        assert_eq!(app.tab.id, 1);
+
+        press(&mut app, &ctx, Key::F4, Modifiers::CTRL);
+        assert_eq!(app.tab_ids(), [0]);
+        assert_eq!(app.tab.id, 0);
+
+        // The last tab stays open, matching Ctrl+W.
+        press(&mut app, &ctx, Key::F4, Modifiers::CTRL);
+        assert_eq!(app.tab_ids(), [0]);
     }
 
 
