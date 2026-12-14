@@ -479,11 +479,19 @@ impl KdiffApp {
         }
     }
 
-    fn cycle_tab(&mut self, ctx: &egui::Context, forward: bool) {
+    fn switch_tab(&mut self, ctx: &egui::Context, forward: bool) {
         let ids: Vec<_> = self.tab_order.open_ids().collect();
         let current = ids.iter().position(|&id| id == self.tab.id).expect("Tabs: active tab is missing");
-        let next = if forward { (current + 1) % ids.len() } else { (current + ids.len() - 1) % ids.len() };
-        self.activate_tab(ctx, ids[next]);
+        let next = if self.view().stop_at_tab_ends {
+            if forward { (current + 1).min(ids.len() - 1) } else { current.saturating_sub(1) }
+        } else if forward {
+            (current + 1) % ids.len()
+        } else {
+            (current + ids.len() - 1) % ids.len()
+        };
+        if next != current {
+            self.activate_tab(ctx, ids[next]);
+        }
     }
 
     fn move_active_tab(&mut self, ctx: &egui::Context, right: bool) {
@@ -2749,8 +2757,8 @@ Shortcut: {}", link.display()),
                 self.config.updates.check_automatically = !self.config.updates.check_automatically;
                 self.save_config(false);
             }
-            UiCommand::PreviousTab => self.cycle_tab(ctx, false),
-            UiCommand::NextTab => self.cycle_tab(ctx, true),
+            UiCommand::PreviousTab => self.switch_tab(ctx, false),
+            UiCommand::NextTab => self.switch_tab(ctx, true),
             UiCommand::MoveTabLeft => self.move_active_tab(ctx, false),
             UiCommand::MoveTabRight => self.move_active_tab(ctx, true),
         }
@@ -3205,9 +3213,9 @@ Shortcut: {}", link.display()),
         } else if consume(&MOVE_TAB_RIGHT_SHORTCUT) {
             self.move_active_tab(ctx, true);
         } else if consume(&PREVIOUS_TAB_SHORTCUT) || consume(&LEFT_TAB_SHORTCUT) {
-            self.cycle_tab(ctx, false);
+            self.switch_tab(ctx, false);
         } else if consume(&NEXT_TAB_SHORTCUT) || consume(&RIGHT_TAB_SHORTCUT) {
-            self.cycle_tab(ctx, true);
+            self.switch_tab(ctx, true);
         }
         if consume(&REOPEN_TAB_SHORTCUT) {
             self.reopen_tab(ctx);
@@ -3764,7 +3772,13 @@ mod tests {
         assert_eq!(app.tab.id, 1);
         press(&mut app, &ctx, Key::ArrowRight, Modifiers::ALT);
         assert_eq!(app.tab.id, 2);
+        // With the default no-cycling setting, Alt+Right stops at the last tab.
         press(&mut app, &ctx, Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(app.tab.id, 2);
+        press(&mut app, &ctx, Key::ArrowLeft, Modifiers::ALT);
+        press(&mut app, &ctx, Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(app.tab.id, 0);
+        press(&mut app, &ctx, Key::ArrowLeft, Modifiers::ALT);
         assert_eq!(app.tab.id, 0);
 
         press(&mut app, &ctx, Key::T, Modifiers::COMMAND.plus(Modifiers::SHIFT));
@@ -3787,6 +3801,45 @@ mod tests {
         assert_eq!(app.tab_ids(), [0, 1, 2]);
         let files = OpenFiles { a: "A.txt".into(), b: "B.txt".into(), ..OpenFiles::default() };
         assert_eq!(sent(app, host), [Command::Open(files)]);
+    }
+
+
+    #[test]
+    fn tab_switching_stops_at_ends_by_default_and_wraps_when_allowed() {
+        let (mut app, _host, ctx) = app_with_session();
+        assert!(app.activate_new_tab(&ctx));
+        assert!(app.activate_new_tab(&ctx));
+        assert_eq!(app.tab_ids(), [0, 1, 2]);
+        assert_eq!(app.tab.id, 2);
+        assert!(app.view().stop_at_tab_ends);
+
+        // Both Alt+Right and Ctrl+Tab stop at the last tab by default.
+        press(&mut app, &ctx, Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(app.tab.id, 2);
+        press(&mut app, &ctx, Key::Tab, Modifiers::CTRL);
+        assert_eq!(app.tab.id, 2);
+
+        app.activate_tab(&ctx, 0);
+        // Both Alt+Left and Ctrl+Shift+Tab stop at the first tab by default.
+        press(&mut app, &ctx, Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(app.tab.id, 0);
+        press(&mut app, &ctx, Key::Tab, Modifiers::CTRL.plus(Modifiers::SHIFT));
+        assert_eq!(app.tab.id, 0);
+
+        // Turning the option off restores wrapping for all tab-switching shortcuts.
+        let mut view = app.view().clone();
+        view.stop_at_tab_ends = false;
+        app.config.view = view.clone();
+        app.apply_view(&ctx, &view);
+
+        press(&mut app, &ctx, Key::ArrowLeft, Modifiers::ALT);
+        assert_eq!(app.tab.id, 2);
+        press(&mut app, &ctx, Key::ArrowRight, Modifiers::ALT);
+        assert_eq!(app.tab.id, 0);
+        press(&mut app, &ctx, Key::Tab, Modifiers::CTRL.plus(Modifiers::SHIFT));
+        assert_eq!(app.tab.id, 2);
+        press(&mut app, &ctx, Key::Tab, Modifiers::CTRL);
+        assert_eq!(app.tab.id, 0);
     }
 
 
@@ -3851,7 +3904,7 @@ mod tests {
         app.handle_message(&ctx, HostMessage::Event(Event::Snapshot(resolved_snapshot())));
         app.handle_response(&ctx, opened.id, Ok(()));
 
-        app.cycle_tab(&ctx, false);
+        app.switch_tab(&ctx, false);
         assert_eq!(app.tab.id, 0);
         assert_eq!(app.tab.panes.source_scroll.offset, 400.0);
         assert_eq!(app.tab.panes.find.query, "first");
@@ -4014,9 +4067,9 @@ mod tests {
         assert_eq!(app.tab_ids().len(), 3);
         let expected = TabsConfig { open: vec![files_named("a1", "b1"), files_named("a3", "b3")], active: 1 };
         assert_eq!(app.remembered_tabs(), expected);
-        app.cycle_tab(&ctx, false);
+        app.switch_tab(&ctx, false);
         assert_eq!(app.remembered_tabs().active, 0, "the active tab is the command line's, which is not remembered");
-        app.cycle_tab(&ctx, false);
+        app.switch_tab(&ctx, false);
         assert_eq!(app.remembered_tabs().active, 0);
         app.exit(&ctx, true);
         assert_eq!(app.config.tabs, TabsConfig { open: expected.open, active: 0 });
@@ -4113,7 +4166,7 @@ mod tests {
         assert_eq!(app.tab_ids(), [0, 1]);
         assert!(app.tab.mirror.is_none());
         assert_eq!(host.recv().unwrap().command, Command::Open(files));
-        app.cycle_tab(&ctx, true);
+        app.switch_tab(&ctx, false);
         assert!(app.tab.mirror.is_some());
         assert_eq!(sent(app, first_host), []);
     }
@@ -4135,7 +4188,7 @@ mod tests {
         assert_eq!(app.tab_ids(), [0]);
         assert!(!app.tab_switch_blocked());
         assert!(app.activate_new_tab(&ctx));
-        app.cycle_tab(&ctx, false);
+        app.switch_tab(&ctx, false);
         assert_eq!(app.tab.id, 0);
         assert_eq!(sent(app, host), []);
     }

@@ -136,6 +136,8 @@ pub struct ViewConfig {
     pub independent_scroll: bool,
     /// A start without files opens the tabs of the last run again.
     pub restore_tabs: bool,
+    /// Stop tab switching (Alt+Left/Right and Ctrl+Tab/Ctrl+Shift+Tab) at the first and last tab instead of wrapping around.
+    pub stop_at_tab_ends: bool,
     /// Rows kept above a region that navigation jumps to.
     pub jump_context_lines: u8,
     /// Wheel scrolling and jumps glide to where they go instead of moving at once.
@@ -186,6 +188,7 @@ impl Default for ViewConfig {
             show_minimap: true,
             independent_scroll: false,
             restore_tabs: true,
+            stop_at_tab_ends: true,
             jump_context_lines: DEFAULT_JUMP_CONTEXT_LINES,
             smooth_scrolling: true,
             smooth_scroll_ms: DEFAULT_SMOOTH_SCROLL_MS,
@@ -468,7 +471,7 @@ mod tests {
         let dir = temp_dir("tabs");
         let path = dir.join("gui.toml");
         let mut config = GuiConfig::default();
-        assert!(config.view.restore_tabs && config.tabs.open.is_empty());
+        assert!(config.view.restore_tabs && config.view.stop_at_tab_ends && config.tabs.open.is_empty());
         save(&path, &config).unwrap();
         assert_eq!(load(&path).unwrap().tabs, TabsConfig::default());
         let labels = kdiff4_protocol::Labels { a: Some("Base".to_string()), b: None, c: Some("Theirs".to_string()) };
@@ -478,10 +481,12 @@ mod tests {
         ];
         config.tabs.active = 1;
         config.view.restore_tabs = false;
+        config.view.stop_at_tab_ends = false;
         save(&path, &config).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.tabs, config.tabs);
         assert!(!loaded.view.restore_tabs);
+        assert!(!loaded.view.stop_at_tab_ends);
     }
 
     #[test]
@@ -552,6 +557,7 @@ last_dir = \"x\"
             show_minimap: false,
             independent_scroll: true,
             restore_tabs: false,
+            stop_at_tab_ends: false,
             jump_context_lines: 7,
             smooth_scrolling: false,
             smooth_scroll_ms: 400,
