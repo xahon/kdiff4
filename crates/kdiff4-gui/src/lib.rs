@@ -66,7 +66,7 @@ pub enum OpenDocument {
     Open(OpenFiles),
     OpenMany(Vec<OpenFiles>),
     Prefill(Vec<(Document, PathBuf)>, Labels),
-    Restore,
+    Restore { force: bool },
     OpenDialog,
 }
 

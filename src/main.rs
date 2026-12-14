@@ -128,12 +128,11 @@ fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
 
 
 fn launch_without_files() -> anyhow::Result<bool> {
-    // Support legacy KDIFF4_RESTORE_TABS=1 restarts when upgrading from v0.25.x.
-    let restore_after_update = std::env::var_os(instance::RESTORE_TABS_ENV).is_some();
-    if restore_after_update
-        && !instance::has_window().unwrap_or(false)
-        && kdiff4_gui::has_tabs_to_restore()
-        && instance::restore_tabs().unwrap_or(false)
+    // Support legacy KDIFF4_RESTORE_TABS=1 restarts when upgrading from v0.25.x, and restore previous tabs when view.restore_tabs is enabled.
+    let force_restore = std::env::var_os(instance::RESTORE_TABS_ENV).is_some();
+    if !instance::has_window().unwrap_or(false)
+        && kdiff4_gui::has_tabs_to_restore(force_restore)
+        && instance::restore_tabs(force_restore).unwrap_or(false)
     {
         return Ok(true);
     }

@@ -647,8 +647,19 @@ impl KdiffApp {
             return;
         }
         self.exiting = true;
+        let all_cli_tabs = std::iter::once(&self.tab)
+            .chain(&self.background)
+            .all(|tab| tab.completion.is_some());
+        let remembered = self.remembered_tabs();
         let restart = self.restart.take().map(|exe| self.build_restart_request(exe));
-        let tabs = TabsConfig::default();
+        let tabs = if !self.config.view.restore_tabs {
+            TabsConfig::default()
+        } else if all_cli_tabs {
+            // A window that only served waiting CLI invocations should not wipe previously saved app tabs.
+            self.config.tabs.clone()
+        } else {
+            remembered
+        };
         let tabs_changed = tabs != self.config.tabs;
         self.config.tabs = tabs;
         if self.window_placement_changed || tabs_changed {
@@ -716,7 +727,7 @@ impl KdiffApp {
                     self.restore_handoff(ctx, state);
                 }
                 LaunchEvent::Request(request) => {
-                    self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore | OpenDocument::OpenDialog);
+                    self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore { .. } | OpenDocument::OpenDialog);
                     if request.document == OpenDocument::OpenDialog {
                         self.handle_open_dialog_launch(request.completion);
                         continue;
@@ -736,8 +747,8 @@ impl KdiffApp {
                 OpenCompletion::TabClosed { request_id, result, canceled } => (Some((request_id, result)), Some(canceled), None),
                 OpenCompletion::Dispatched { result } => (None, None, Some(result)),
             };
-            if request.document == OpenDocument::Restore {
-                let restored = self.restore_tabs(ctx);
+            if let OpenDocument::Restore { force } = request.document {
+                let restored = self.restore_tabs(ctx, force);
                 if let Some(completion) = on_close.map(|(_, result)| result).or(on_dispatch) {
                     let _ = completion.send(restored);
                 }
@@ -817,7 +828,7 @@ impl KdiffApp {
                     self.tab.form.set_labels(labels);
                     true
                 }
-                OpenDocument::OpenMany(_) | OpenDocument::Restore | OpenDocument::OpenDialog => false,
+                OpenDocument::OpenMany(_) | OpenDocument::Restore { .. } | OpenDocument::OpenDialog => false,
             };
             if let Some(completion) = on_dispatch {
                 let _ = completion.send(dispatched);
@@ -1033,7 +1044,6 @@ impl KdiffApp {
 
 
     /// The tabs to open again on the next start, in the order of the tab strip, and which of them is active: those that have files and no command line waiting for them. A path that is not Unicode can't be saved, so its tab is left out.
-    #[cfg(test)]
     fn remembered_tabs(&self) -> TabsConfig {
         let mut tabs = TabsConfig::default();
         for id in self.tab_order.open_ids() {
@@ -1055,13 +1065,22 @@ impl KdiffApp {
         tabs
     }
 
-    /// Opens the tabs saved across an update restart, clears the saved list so it is one-shot, and activates the tab that was active. False when none were saved or none could be opened.
-    fn restore_tabs(&mut self, ctx: &egui::Context) -> bool {
-        let tabs = std::mem::take(&mut self.config.tabs);
+    /// Opens the tabs saved for the next launch (or for a legacy v0.25.x update restart when `force` is set), and activates the tab that was active. False when the setting is off (and not forced), none were saved, or none could be opened.
+    fn restore_tabs(&mut self, ctx: &egui::Context, force: bool) -> bool {
+        if !force && !self.config.view.restore_tabs {
+            return false;
+        }
+        let tabs = if self.config.view.restore_tabs {
+            self.config.tabs.clone()
+        } else {
+            std::mem::take(&mut self.config.tabs)
+        };
         if tabs.open.is_empty() {
             return false;
         }
-        self.save_config(false);
+        if !self.config.view.restore_tabs {
+            self.save_config(false);
+        }
         let mut opened = Vec::new();
         for files in tabs.open {
             if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
@@ -1236,6 +1255,9 @@ Shortcut: {}", link.display()),
         match action {
             SettingsAction::Ok => {
                 self.config.view = dialog.draft().clone();
+                if !self.config.view.restore_tabs {
+                    self.config.tabs = TabsConfig::default();
+                }
                 self.apply_view(ctx, dialog.draft());
                 self.save_config(true);
                 if let Some(options) = dialog.changed_comparison() {
@@ -4550,8 +4572,8 @@ mod tests {
         (LaunchEvent::Request(OpenRequest { document, completion: OpenCompletion::Dispatched { result } }), done)
     }
 
-    fn restore_request() -> (LaunchEvent, std::sync::mpsc::Receiver<bool>) {
-        dispatched_launch(OpenDocument::Restore)
+    fn restore_request(force: bool) -> (LaunchEvent, std::sync::mpsc::Receiver<bool>) {
+        dispatched_launch(OpenDocument::Restore { force })
     }
 
     fn open_dialog_request() -> (LaunchEvent, std::sync::mpsc::Receiver<bool>) {
@@ -4559,31 +4581,98 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_launch_opens_the_saved_tabs_activates_the_previous_one_and_clears_them() {
-        let (mut app, launch, hosts, ctx) = app_taking_launches();
-        let saved = TabsConfig { open: vec![files_named("a1", "b1"), files_named("a2", "b2"), files_named("a3", "b3")], active: 1 };
+    fn a_restore_launch_opens_saved_tabs_only_when_enabled_or_forced() {
+        let saved = TabsConfig {
+            open: vec![files_named("a1", "b1"), merge_files_named("m-base", "m-local", "m-remote", "m-out"), files_named("a3", "b3")],
+            active: 1,
+        };
+
+        // Disabled by default: a normal restore request opens nothing.
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
         app.config.tabs = saved.clone();
-        let (request, restored) = restore_request();
+        let (request, restored) = restore_request(false);
+        launch.send(request).unwrap();
+        app.receive_startup_launches(&ctx);
+        assert!(!restored.try_recv().unwrap(), "restore_tabs is off by default");
+        assert!(app.tab.is_blank() && app.background.is_empty());
+
+        // Enabled: opens every saved tab (including merge tabs), activates the previous one, and keeps saved tabs until exit.
+        let (mut app, launch, hosts, ctx) = app_taking_launches();
+        app.config.view.restore_tabs = true;
+        app.config.tabs = saved.clone();
+        let (request, restored) = restore_request(false);
         launch.send(request).unwrap();
         app.receive_startup_launches(&ctx);
         assert!(restored.try_recv().unwrap());
         assert_eq!(app.tab_ids().len(), 3);
-        assert_eq!(app.tab.form.files(), Some(files_named("a2", "b2")));
+        assert_eq!(app.tab.form.files(), Some(saved.open[1].clone()));
+        assert_eq!(app.tab.required_output, Some(PathBuf::from("m-out")));
         assert!(app.tab.completion.is_none() && app.background.iter().all(|tab| tab.completion.is_none()));
-        assert_eq!(app.config.tabs, TabsConfig::default(), "saved update-restart tabs are consumed once");
+        assert_eq!(app.config.tabs, saved);
         let commands: Vec<Command> = hosts.borrow().iter().map(|host| host.recv().unwrap().command).collect();
-        assert_eq!(commands, [1, 2, 3].map(|index| Command::Open(files_named(&format!("a{index}"), &format!("b{index}")))));
+        assert_eq!(commands, saved.open.iter().cloned().map(Command::Open).collect::<Vec<_>>());
         assert_eq!(app.remembered_tabs(), saved, "tabs still opening are remembered by their forms");
+
+        // Forced (legacy v0.25.x update restart): restores once and clears saved tabs when restore_tabs is off.
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        app.config.tabs = saved.clone();
+        let (request, restored) = restore_request(true);
+        launch.send(request).unwrap();
+        app.receive_startup_launches(&ctx);
+        assert!(restored.try_recv().unwrap());
+        assert_eq!(app.tab_ids().len(), 3);
+        assert_eq!(app.config.tabs, TabsConfig::default(), "forced restore consumes one-shot tabs when setting is off");
     }
 
     #[test]
     fn a_restore_launch_opens_nothing_when_no_tabs_are_saved() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
-        let (request, restored) = restore_request();
+        app.config.view.restore_tabs = true;
+        let (request, restored) = restore_request(false);
         launch.send(request).unwrap();
         app.receive_startup_launches(&ctx);
         assert!(!restored.try_recv().unwrap(), "nothing saved");
         assert!(app.tab.is_blank() && app.background.is_empty());
+    }
+
+
+    #[test]
+    fn exit_saves_app_tabs_when_restore_tabs_is_enabled_and_preserves_them_for_cli_only_windows() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        app.config.view.restore_tabs = true;
+        let app_merge = merge_files_named("app-base", "app-local", "app-remote", "app-out");
+        let app_diff = files_named("a3", "b3");
+        let (first, _d1) = dispatched_launch(OpenDocument::Open(app_merge.clone()));
+        let (cli, _cli_done, _canceled) = cli_launch("open-cli", OpenDocument::Open(files_named("git-a", "git-b")));
+        let (third, _d3) = dispatched_launch(OpenDocument::Open(app_diff.clone()));
+        launch.send(first).unwrap();
+        launch.send(cli).unwrap();
+        launch.send(third).unwrap();
+        app.receive_launches(&ctx, false);
+
+        app.exit(&ctx, true);
+        let saved = TabsConfig { open: vec![app_merge, app_diff], active: 1 };
+        assert_eq!(app.config.tabs, saved);
+
+        // A CLI-only window (such as git mergetool) does not wipe previously saved app tabs when it closes.
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        app.config.view.restore_tabs = true;
+        app.config.tabs = saved.clone();
+        let (cli, _cli_done, _canceled) = cli_launch("open-git", OpenDocument::Open(merge_files_named("b", "l", "r", "o")));
+        launch.send(cli).unwrap();
+        app.receive_launches(&ctx, false);
+        app.exit(&ctx, true);
+        assert_eq!(app.config.tabs, saved);
+
+        // Turning restore_tabs off in Settings clears previously saved tabs immediately.
+        let (mut app, _launch, _hosts, ctx) = app_taking_launches();
+        app.config.view.restore_tabs = true;
+        app.config.tabs = saved;
+        app.open_settings(&ctx);
+        app.settings.as_mut().unwrap().reset_to_defaults();
+        app.close_settings(&ctx, SettingsAction::Ok);
+        assert!(!app.config.view.restore_tabs);
+        assert_eq!(app.config.tabs, TabsConfig::default());
     }
 
     #[test]

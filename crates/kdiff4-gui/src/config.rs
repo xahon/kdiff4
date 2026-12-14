@@ -60,7 +60,7 @@ pub struct GuiConfig {
     pub window: Option<crate::window_placement::WindowPlacement>,
     /// The options the Heuristics Alignment window was last closed with. Its extractor is the one of the view settings.
     pub heuristics: HeuristicOptions,
-    /// The tabs saved across an in-place update restart.
+    /// The tabs saved for reopening on the next argument-free launch when `view.restore_tabs` is on.
     pub tabs: TabsConfig,
 }
 
@@ -79,7 +79,7 @@ impl Default for GuiConfig {
 }
 
 
-/// The tabs saved across an in-place update restart: those opened in the app, not the ones a command line waits for.
+/// The tabs to reopen when Kdiff4 launches without files while `view.restore_tabs` is on: those opened in the app, not the ones a command line waits for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabsConfig {
@@ -91,11 +91,11 @@ pub struct TabsConfig {
 }
 
 
-/// Whether there are saved tabs to reopen after an update restart.
-pub fn has_tabs_to_restore() -> bool {
+/// Whether there are saved tabs to reopen on an argument-free launch (`view.restore_tabs` is on, or `force` is set for legacy v0.25.x update restarts).
+pub fn has_tabs_to_restore(force: bool) -> bool {
     default_config_path()
         .and_then(|path| load(&path).ok())
-        .is_some_and(|config| !config.tabs.open.is_empty())
+        .is_some_and(|config| (force || config.view.restore_tabs) && !config.tabs.open.is_empty())
 }
 
 pub const MAX_TAB_SIZE: u8 = 100;
@@ -134,6 +134,8 @@ pub struct ViewConfig {
     pub show_minimap: bool,
     /// Every pane scrolls on its own instead of with the others.
     pub independent_scroll: bool,
+    /// A launch without files reopens the tabs of the last run instead of showing the Open dialog.
+    pub restore_tabs: bool,
     /// Stop tab switching (Alt+Left/Right and Ctrl+Tab/Ctrl+Shift+Tab) at the first and last tab instead of wrapping around.
     pub stop_at_tab_ends: bool,
     /// Rows kept above a region that navigation jumps to.
@@ -185,6 +187,7 @@ impl Default for ViewConfig {
             show_overview_strip: true,
             show_minimap: true,
             independent_scroll: false,
+            restore_tabs: false,
             stop_at_tab_ends: true,
             jump_context_lines: DEFAULT_JUMP_CONTEXT_LINES,
             smooth_scrolling: true,
@@ -460,15 +463,16 @@ mod tests {
     #[test]
     fn tests_have_no_config_file_of_the_user_to_overwrite() {
         assert_eq!(default_config_path(), None);
-        assert!(!has_tabs_to_restore());
+        assert!(!has_tabs_to_restore(false));
+        assert!(!has_tabs_to_restore(true));
     }
 
     #[test]
-    fn tabs_round_trip_and_stop_at_tab_ends_is_on_by_default() {
+    fn tabs_round_trip_and_restore_tabs_defaults_to_off() {
         let dir = temp_dir("tabs");
         let path = dir.join("gui.toml");
         let mut config = GuiConfig::default();
-        assert!(config.view.stop_at_tab_ends && config.tabs.open.is_empty());
+        assert!(!config.view.restore_tabs && config.view.stop_at_tab_ends && config.tabs.open.is_empty());
         save(&path, &config).unwrap();
         assert_eq!(load(&path).unwrap().tabs, TabsConfig::default());
         let labels = kdiff4_protocol::Labels { a: Some("Base".to_string()), b: None, c: Some("Theirs".to_string()) };
@@ -477,20 +481,23 @@ mod tests {
             OpenFiles { a: "base.rs".into(), b: "left.rs".into(), c: Some("right.rs".into()), output: Some("out dir/out.rs".into()), labels, allow_missing: Vec::new() },
         ];
         config.tabs.active = 1;
+        config.view.restore_tabs = true;
         config.view.stop_at_tab_ends = false;
         save(&path, &config).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.tabs, config.tabs);
+        assert!(loaded.view.restore_tabs);
         assert!(!loaded.view.stop_at_tab_ends);
     }
 
 
     #[test]
-    fn legacy_restore_tabs_key_is_ignored_on_load() {
-        let dir = temp_dir("legacy-restore-tabs");
+    fn restore_tabs_defaults_to_off_when_missing_from_toml() {
+        let dir = temp_dir("restore-tabs-missing");
         let path = dir.join("gui.toml");
-        fs::write(&path, "version = 1\n[view]\nrestore_tabs = false\nstop_at_tab_ends = false\n").unwrap();
+        fs::write(&path, "version = 1\n[view]\nstop_at_tab_ends = false\n").unwrap();
         let loaded = load(&path).unwrap();
+        assert!(!loaded.view.restore_tabs);
         assert!(!loaded.view.stop_at_tab_ends);
     }
 
@@ -561,6 +568,7 @@ last_dir = \"x\"
             show_overview_strip: false,
             show_minimap: false,
             independent_scroll: true,
+            restore_tabs: true,
             stop_at_tab_ends: false,
             jump_context_lines: 7,
             smooth_scrolling: false,

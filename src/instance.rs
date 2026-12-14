@@ -103,7 +103,10 @@ enum LaunchFiles {
     Open(LaunchOpenFiles),
     OpenMany(Vec<LaunchOpenFiles>),
     Prefill(Vec<(Document, OsString)>, Labels),
-    Restore,
+    Restore {
+        #[serde(default)]
+        force: bool,
+    },
     OpenDialog,
 }
 
@@ -123,7 +126,7 @@ impl LaunchFiles {
                 let paths = paths.into_iter().map(|(document, path)| Ok((document, absolute(path)?))).collect::<io::Result<_>>()?;
                 Ok(Self::Prefill(paths, labels))
             }
-            OpenDocument::Restore => Ok(Self::Restore),
+            OpenDocument::Restore { force } => Ok(Self::Restore { force }),
             OpenDocument::OpenDialog => Ok(Self::OpenDialog),
         }
     }
@@ -133,7 +136,7 @@ impl LaunchFiles {
             Self::Open(files) => OpenDocument::Open(files.into_open_files()),
             Self::OpenMany(list) => OpenDocument::OpenMany(list.into_iter().map(LaunchOpenFiles::into_open_files).collect()),
             Self::Prefill(paths, labels) => OpenDocument::Prefill(paths.into_iter().map(|(document, path)| (document, path.into())).collect(), labels),
-            Self::Restore => OpenDocument::Restore,
+            Self::Restore { force } => OpenDocument::Restore { force },
             Self::OpenDialog => OpenDocument::OpenDialog,
         }
     }
@@ -210,9 +213,9 @@ pub fn open_dialog() -> anyhow::Result<bool> {
 }
 
 
-/// Asks the window, starting it if there is none, to open the tabs saved across an update restart. False when it opened none.
-pub fn restore_tabs() -> anyhow::Result<bool> {
-    submit(OpenDocument::Restore, true)
+/// Asks the window, starting it if there is none, to reopen saved tabs. False when the setting is off (unless `force` is set) or none were opened.
+pub fn restore_tabs(force: bool) -> anyhow::Result<bool> {
+    submit(OpenDocument::Restore { force }, true)
 }
 
 
@@ -895,7 +898,7 @@ mod tests {
 
     #[test]
     fn a_request_to_restore_the_tabs_or_show_the_open_dialog_survives_the_handoff() {
-        for document in [OpenDocument::Restore, OpenDocument::OpenDialog] {
+        for document in [OpenDocument::Restore { force: false }, OpenDocument::Restore { force: true }, OpenDocument::OpenDialog] {
             let request = LaunchFiles::new(document.clone()).unwrap();
             let decoded: LaunchFiles = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
             assert_eq!(decoded.document(), document);
