@@ -1,7 +1,7 @@
 use std::io;
 use std::thread::{self, JoinHandle};
 
-use kdiff4_protocol::{Change, Command, CurrentRegion, Delta, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, ProtocolError, RequestId, Response};
+use kdiff4_protocol::{Change, Command, CurrentRegion, Delta, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, ProtocolError, RequestId, Response, SyntaxHighlights};
 
 use crate::engine_registry::EngineRegistry;
 use crate::error::CoreError;
@@ -118,6 +118,16 @@ fn handle(endpoint: &HostEndpoint, registry: &EngineRegistry, session: &mut Opti
                 documents: active.fold_ranges(&language, &documents),
             };
             let _ = endpoint.send(HostMessage::Event(Event::FoldRanges(found)));
+            return Ok(());
+        }
+        Command::FindSyntaxHighlights { language, documents } => {
+            let active = active(session)?;
+            let found = SyntaxHighlights {
+                cause: Some(id),
+                revision: active.revision(),
+                documents: active.syntax_highlights(&language, &documents),
+            };
+            let _ = endpoint.send(HostMessage::Event(Event::SyntaxHighlights(found)));
             return Ok(());
         }
         Command::ApplyHeuristicAlignments { alignments, confirmed, within } => {

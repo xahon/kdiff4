@@ -4,7 +4,7 @@ use egui::epaint::text::cursor::CCursor;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, CursorIcon, FontId, Galley, Key, LayerId, Modifiers, Order, Painter, PointerButton, Pos2, Rangef, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2};
 
-use kdiff4_protocol::{AlignmentMark, Document, LineCharRuns, RegionMerge};
+use kdiff4_protocol::{AlignmentMark, Document, LineCharRuns, LineSyntaxSpans, RegionMerge, SyntaxSpan};
 
 use crate::alignment_gutter::{self, PaneMarks, Place};
 use crate::autoscroll::{self, MiddleInput, MiddleScroll};
@@ -84,6 +84,8 @@ pub struct ViewStyle<'a> {
     pub inset_arrow_gap: f32,
     /// What the merge lets this pane offer; `None` for a diff.
     pub merge: Option<MergeView<'a>>,
+    /// Color code tokens using the selected language's syntax spans.
+    pub syntax_highlighting: bool,
 }
 
 /// What a merge lets a pane offer: choosing documents for a region, from the context menu and from the Accept Button of its gutter blocks, and, in D, editing from the context menu.
@@ -335,6 +337,7 @@ pub fn show(
     marks: PaneMarks<'_>,
     find: Option<FindHits<'_>>,
     folds: Option<&Folds>,
+    syntax: Option<&LineSyntaxSpans>,
 ) -> ViewResponse {
     let palette = style.palette;
     let font_id = TextStyle::Monospace.resolve(ui.style());
@@ -406,7 +409,12 @@ pub fn show(
                     .zip(char_runs)
                     .map(|(line, runs)| char_diff::segments(runs.document.clone(), runs.lines.line(line), runs.sources.clone()))
                     .unwrap_or_default();
-                let galley = pane_row.line.map(|line| layout_styled(ui, lines.line(line), &segments, &font_id, palette));
+                let line_syntax = pane_row
+                    .line
+                    .filter(|_| style.syntax_highlighting)
+                    .and_then(|line| syntax.map(|spans| spans.line(line)))
+                    .unwrap_or(&[]);
+                let galley = pane_row.line.map(|line| layout_styled(ui, lines.line(line), &segments, line_syntax, &font_id, palette));
                 let terminator = pane_row.line.map(|line| shown_terminator(lines, line, &style.whitespace)).unwrap_or_default();
                 let text_width = galley.as_ref().map_or(0.0, |galley| galley.size().x) + terminator.len() as f32 * char_width;
                 let closing = pane_row.line.filter(|_| pane_row.folded).and_then(|line| shown_closing(folds, lines, line));
@@ -1224,13 +1232,77 @@ fn paint_whitespace_mark(painter: &Painter, whitespace: Whitespace, cell: Rect, 
     }
 }
 
-/// Lays out `text` with the colors of its char-diff `segments`, given in columns.
-pub fn layout_styled(ui: &Ui, text: &str, segments: &[(Range<usize>, CharStyle)], font_id: &FontId, palette: &Palette) -> std::sync::Arc<Galley> {
+/// Lays out `text` with its syntax `spans` and char-diff `segments` (in columns). Red char-diff text takes precedence over syntax colors; over a document's char-diff background, syntax colors are blended toward `pane_text` to keep strong contrast.
+pub fn layout_styled(ui: &Ui, text: &str, segments: &[(Range<usize>, CharStyle)], syntax: &[SyntaxSpan], font_id: &FontId, palette: &Palette) -> std::sync::Arc<Galley> {
     let mut job = LayoutJob::default();
-    for (bytes, color) in colored_byte_ranges(text, segments, palette.pane_text, palette.red()) {
+    for (bytes, color) in styled_byte_ranges(text, segments, syntax, palette) {
         job.append(&text[bytes], 0.0, TextFormat::simple(font_id.clone(), color));
     }
     ui.painter().layout_job(job)
+}
+
+/// `text` cut into byte ranges with their foreground color: syntax colors on plain text, contrast-boosted syntax colors over document char-diff fills, and `palette.red()` on red char-diff segments.
+fn styled_byte_ranges(text: &str, segments: &[(Range<usize>, CharStyle)], syntax: &[SyntaxSpan], palette: &Palette) -> Vec<(Range<usize>, Color32)> {
+    if syntax.is_empty() {
+        return colored_byte_ranges(text, segments, palette.pane_text, palette.red());
+    }
+    if text.is_empty() {
+        return vec![(0..0, palette.pane_text)];
+    }
+    let offsets: Vec<usize> = text.char_indices().map(|(offset, _)| offset).chain(std::iter::once(text.len())).collect();
+    let byte = |column: usize| offsets.get(column).cloned().unwrap_or(text.len());
+    let char_spans: Vec<(Range<usize>, CharStyle)> = segments
+        .iter()
+        .filter_map(|(columns, style)| {
+            let start = byte(columns.start.clone());
+            let end = byte(columns.end.clone()).max(start);
+            (end > start).then_some((start..end, style.clone()))
+        })
+        .collect();
+    let syntax_spans: Vec<&SyntaxSpan> = syntax
+        .iter()
+        .filter(|span| span.range.start < span.range.end && span.range.end <= text.len() && text.is_char_boundary(span.range.start) && text.is_char_boundary(span.range.end))
+        .collect();
+    let mut points: Vec<usize> = Vec::with_capacity(2 + char_spans.len() * 2 + syntax_spans.len() * 2);
+    points.push(0);
+    points.push(text.len());
+    for (range, _) in &char_spans {
+        points.push(range.start.clone());
+        points.push(range.end.clone());
+    }
+    for span in &syntax_spans {
+        points.push(span.range.start.clone());
+        points.push(span.range.end.clone());
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut ranges: Vec<(Range<usize>, Color32)> = Vec::new();
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0].clone(), pair[1].clone());
+        if start >= end {
+            continue;
+        }
+        let char_style = char_spans
+            .iter()
+            .find(|(range, _)| range.start <= start && range.end >= end)
+            .map(|(_, style)| style.clone());
+        let syntax_kind = syntax_spans
+            .iter()
+            .find(|span| span.range.start <= start && span.range.end >= end)
+            .map(|span| span.kind);
+        let color = match (char_style, syntax_kind) {
+            (Some(CharStyle::Red), _) => palette.red(),
+            (Some(CharStyle::Document(_)), Some(kind)) => palette.syntax_on_diff_color(kind),
+            (Some(CharStyle::Document(_)), None) => palette.pane_text,
+            (None, Some(kind)) => palette.syntax_color(kind),
+            (None, None) => palette.pane_text,
+        };
+        match ranges.last_mut() {
+            Some((last_range, last_color)) if last_range.end == start && *last_color == color => last_range.end = end,
+            _ => ranges.push((start..end, color)),
+        }
+    }
+    ranges
 }
 
 /// `text` cut into byte ranges at the edges of `segments`, each with its color: `red` for a red segment, otherwise `plain`, as between segments. Columns past the text's end are ignored.
@@ -1561,8 +1633,33 @@ mod tests {
             alignment_color: None,
             inset_arrow_gap: 1.0,
             merge: None,
+            syntax_highlighting: true,
         }
     }
+
+    #[test]
+    fn styled_byte_ranges_layer_syntax_and_char_diffs_with_red_winning() {
+        let line = "fn add(x: i32)";
+        let syntax = vec![
+            SyntaxSpan { range: 0..2, kind: kdiff4_protocol::SyntaxKind::Keyword },
+            SyntaxSpan { range: 3..6, kind: kdiff4_protocol::SyntaxKind::Function },
+            SyntaxSpan { range: 10..13, kind: kdiff4_protocol::SyntaxKind::Type },
+        ];
+        let segments = vec![(0..6, CharStyle::Document(Document::B)), (10..13, CharStyle::Red)];
+        let ranges = styled_byte_ranges(line, &segments, &syntax, &LIGHT);
+        assert_eq!(
+            ranges,
+            vec![
+                (0..2, LIGHT.syntax_on_diff_color(kdiff4_protocol::SyntaxKind::Keyword)),
+                (2..3, LIGHT.pane_text),
+                (3..6, LIGHT.syntax_on_diff_color(kdiff4_protocol::SyntaxKind::Function)),
+                (6..10, LIGHT.pane_text),
+                (10..13, LIGHT.red()),
+                (13..14, LIGHT.pane_text),
+            ]
+        );
+    }
+
 
     #[test]
     fn margin_fits_the_largest_line_number() {
@@ -1709,7 +1806,7 @@ mod tests {
                     highest: test.highest,
                     insets: &test.insets,
                 };
-                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, test.caret, false, None, None, &style, marks, None, None);
+                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, test.caret, false, None, None, &style, marks, None, None, None);
                 if response.menu.is_some() {
                     test.menu = response.menu;
                 }
@@ -1770,7 +1867,7 @@ mod tests {
                     highest: 0,
                     insets: &[],
                 };
-                let response = show(ui, "pane", lines, Rows::Mapped(&rows), None, None, false, None, None, &style, marks, None, Some(&folds));
+                let response = show(ui, "pane", lines, Rows::Mapped(&rows), None, None, false, None, None, &style, marks, None, Some(&folds), None);
                 if response.pointer.is_some() {
                     test.pointer = response.pointer;
                 }
@@ -1988,7 +2085,7 @@ mod tests {
                 test.text_left = test.origin.x + margin_widths(&style, lines.count(), char_width, test.row_height, 0).total();
                 let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
                 let given = test.offset.clone();
-                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, None, false, Some(given), test.given_x.clone(), &style, marks, None, None);
+                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, None, false, Some(given), test.given_x.clone(), &style, marks, None, None, None);
                 test.horizontal = response.horizontal;
                 let max = response.viewport.max_offset();
                 test.offset = match (response.viewport.offset - given).abs() > 0.5 {
@@ -2442,7 +2539,7 @@ mod tests {
                 test.gutter_left = margin_widths(&style, lines.count(), char_width, test.row_height, 0).gutter_left();
                 let map = block_rows();
                 let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
-                let response = show(ui, "pane", lines, Rows::Mapped(&map), None, test.caret, false, None, None, &style, marks, None, None);
+                let response = show(ui, "pane", lines, Rows::Mapped(&map), None, test.caret, false, None, None, &style, marks, None, None, None);
                 test.menu = response.menu.or(test.menu.take());
                 test.pointer = response.pointer.or(test.pointer.take());
             },

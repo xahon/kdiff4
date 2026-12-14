@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use kdiff4_protocol::engine::{Comparison, ComparisonOptions, HunkChange, MergeStatus, Region, RegionStatus};
 use kdiff4_protocol::{
-    Alignments, Change, Choice, CurrentRegion, Delta, Document, DocumentText, EolChoice, FoldRanges, LineCharRuns, MergeUpdate, OutputEdit, RegionMerge, RequestId, Revision, Snapshot,
+    Alignments, Change, Choice, CurrentRegion, Delta, Document, DocumentText, EolChoice, FoldRanges, LineCharRuns, LineSyntaxSpans, MergeUpdate, OutputEdit, RegionMerge, RequestId, Revision,
+    Snapshot, SyntaxHighlights,
 };
 
 use crate::editing::{self, Edit, Lines};
@@ -100,6 +101,8 @@ pub struct Mirror {
     folded_output_rows: RowMap,
     /// Per document, in `Document::ALL` order: its fold ranges and folds.
     folds: [Folds; 4],
+    /// Per document, in `Document::ALL` order: its syntax highlight spans per line.
+    syntax: [LineSyntaxSpans; 4],
     /// Every pane gives each region the same number of rows, padding with voids, so D lines up with the source panes.
     aligned: bool,
     options: ComparisonOptions,
@@ -139,6 +142,7 @@ impl Mirror {
             output_rows: RowMap::default(),
             folded_output_rows: RowMap::default(),
             folds: Default::default(),
+            syntax: Default::default(),
             aligned,
             options: snapshot.options,
             current_region: snapshot.current_region,
@@ -231,6 +235,39 @@ impl Mirror {
 
     pub fn folds(&self, document: Document) -> &Folds {
         &self.folds[fold_index(document)]
+    }
+
+
+    pub fn syntax_spans(&self, document: Document) -> &LineSyntaxSpans {
+        &self.syntax[fold_index(document)]
+    }
+
+
+    /// Takes the syntax highlights the engine found. Those of D are dropped when D changed since, or has local edits the host has not confirmed; returns true then, so they can be asked for again.
+    pub fn set_syntax_highlights(&mut self, found: SyntaxHighlights) -> bool {
+        let mut stale = false;
+        for (document, spans) in found.documents {
+            if document == Document::D && (found.revision != self.revision || !self.pending_edits.is_empty()) {
+                stale = true;
+                continue;
+            }
+            self.syntax[fold_index(document)] = spans;
+        }
+        stale
+    }
+
+
+    /// Keeps the syntax highlights of `previous` for every document whose text is the same.
+    pub fn keep_syntax_from(&mut self, previous: &Mirror) {
+        for document in Document::ALL {
+            let same = match document {
+                Document::D => self.output.as_ref().map(|output| &output.text) == previous.output.as_ref().map(|output| &output.text),
+                document => self.document(document.clone()).map(|text| &text.text) == previous.document(document.clone()).map(|text| &text.text),
+            };
+            if same {
+                self.syntax[fold_index(document.clone())] = previous.syntax[fold_index(document)].clone();
+            }
+        }
     }
 
 
@@ -460,7 +497,7 @@ impl Mirror {
     }
 
 
-    /// Moves D's folds with an edit of `range` to `text` that has not been applied yet.
+    /// Moves D's folds and syntax lines with an edit of `range` to `text` that has not been applied yet.
     fn fold_output_edit(&mut self, range: &Range<usize>, text: &str) {
         let Some(output) = self.output.as_ref() else {
             return;
@@ -470,6 +507,12 @@ impl Mirror {
         let old_last = editing::position_of(lines, range.end.clone()).line;
         let new_last = first + editing::editor_lines(text).len().saturating_sub(1);
         self.folds[fold_index(Document::D)].edited(first, old_last, new_last);
+        let syntax = &mut self.syntax[fold_index(Document::D)].lines;
+        if !syntax.is_empty() && first < syntax.len() {
+            let end = (old_last + 1).min(syntax.len());
+            let replacement = vec![Vec::new(); new_last.saturating_sub(first) + 1];
+            syntax.splice(first..end, replacement);
+        }
     }
 
     /// For the status bar, e.g. "3 differences, 1 conflict (whitespace only); 1 unresolved".

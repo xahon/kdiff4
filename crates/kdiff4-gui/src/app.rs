@@ -102,6 +102,8 @@ enum Pending {
     HeuristicApply(Vec<Vec<std::ops::Range<usize>>>, Option<u32>),
     /// A request for the fold ranges of the documents.
     FoldRanges,
+    /// A request for the syntax highlight spans of the documents.
+    SyntaxHighlights,
 }
 
 /// A message under the panes: the differences found on open and reload, or the outcome of the last save, reload or path change.
@@ -199,6 +201,12 @@ struct DocumentTab {
     folds_language: Option<String>,
     /// D changed since its fold ranges were asked for.
     output_folds_stale: bool,
+    /// The request for syntax highlights in flight; one at a time.
+    syntax_request: Option<RequestId>,
+    /// The language the syntax highlights of the session were asked for; `None` asks again for every document.
+    syntax_language: Option<String>,
+    /// D changed since its syntax highlights were asked for.
+    output_syntax_stale: bool,
 }
 
 
@@ -300,6 +308,9 @@ impl DocumentTab {
             fold_request: None,
             folds_language: None,
             output_folds_stale: false,
+            syntax_request: None,
+            syntax_language: None,
+            output_syntax_stale: false,
         }
     }
 
@@ -1407,11 +1418,13 @@ Shortcut: {}", link.display()),
                 let mut mirror = Mirror::from_snapshot(snapshot, self.view().align_output);
                 if let Some(previous) = self.tab.mirror.as_ref() {
                     mirror.keep_folds_from(previous);
+                    mirror.keep_syntax_from(previous);
                 }
                 self.tab.language.follow(&mirror);
                 self.tab.mirror = Some(mirror);
                 self.tab.detected_indentation.set(None);
                 self.tab.folds_language = None;
+                self.tab.syntax_language = None;
                 self.tab.panes.void_row = None;
                 if opening && let Some(region) = initial_region {
                     self.jump_to(region);
@@ -1445,6 +1458,7 @@ Shortcut: {}", link.display()),
                     }
                     DeltaOutcome::Applied => {
                         self.tab.output_folds_stale |= edits_output;
+                        self.tab.output_syntax_stale |= edits_output;
                         if edits_output {
                             self.tab.detected_indentation.set(None);
                         }
@@ -1510,6 +1524,14 @@ Shortcut: {}", link.display()),
                     self.tab.output_folds_stale |= mirror.set_fold_ranges(found);
                 }
             }
+            HostMessage::Event(Event::SyntaxHighlights(found)) => {
+                if found.cause.is_some() && found.cause == self.tab.syntax_request {
+                    self.tab.syntax_request = None;
+                }
+                if let Some(mirror) = self.tab.mirror.as_mut() {
+                    self.tab.output_syntax_stale |= mirror.set_syntax_highlights(found);
+                }
+            }
             HostMessage::Response(Response { id, result }) => self.handle_response(ctx, id, result),
         }
     }
@@ -1531,6 +1553,25 @@ Shortcut: {}", link.display()),
         self.tab.folds_language = Some(language.clone());
         self.tab.output_folds_stale = false;
         self.tab.fold_request = self.send(Command::FindFoldRanges { language, documents }, Pending::FoldRanges);
+    }
+
+
+    /// Asks for the syntax highlights of every document when highlighting is on and the session or its language is new, and for those of D after it changed. One request is in flight at a time.
+    fn request_syntax_highlights(&mut self) {
+        if !self.view().syntax_highlighting || self.tab.mirror.is_none() || self.tab.syntax_request.is_some() || self.tab.engine_stopped {
+            return;
+        }
+        let language = self.tab.language.current().name().to_string();
+        let documents = if self.tab.syntax_language.as_deref() != Some(language.as_str()) {
+            Document::ALL.to_vec()
+        } else if self.tab.output_syntax_stale {
+            vec![Document::D]
+        } else {
+            return;
+        };
+        self.tab.syntax_language = Some(language.clone());
+        self.tab.output_syntax_stale = false;
+        self.tab.syntax_request = self.send(Command::FindSyntaxHighlights { language, documents }, Pending::SyntaxHighlights);
     }
 
 
@@ -1680,7 +1721,7 @@ Shortcut: {}", link.display()),
                             is_error: false,
                         }
                     }),
-                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges => {
+                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights => {
                         kept = true;
                         self.tab.status.take()
                     }
@@ -1726,6 +1767,10 @@ Shortcut: {}", link.display()),
             Pending::FoldRanges => {
                 self.tab.fold_request = None;
                 log::warn!("cannot find the fold ranges: {}", error.message);
+            }
+            Pending::SyntaxHighlights => {
+                self.tab.syntax_request = None;
+                log::warn!("cannot find syntax highlights: {}", error.message);
             }
             Pending::Edit => {
                 let rejected = self.tab.mirror.as_ref().is_some_and(|mirror| mirror.edit_rejected(&id));
@@ -3171,6 +3216,7 @@ Shortcut: {}", link.display()),
                 state.enabled = has_session;
                 state.checked = Some(self.ignores_whitespace());
             }
+            UiCommand::ToggleSyntaxHighlighting => state.checked = Some(self.view().syntax_highlighting),
             UiCommand::AddToStartMenu => state.enabled = cfg!(windows) && self.shortcut_install.is_none(),
             UiCommand::ToggleAutomaticUpdates => state.checked = Some(self.config.updates.check_automatically),
             UiCommand::KeyboardShortcuts | UiCommand::Messages => state.enabled = !self.tab_switch_blocked(),
@@ -3234,6 +3280,7 @@ Shortcut: {}", link.display()),
             UiCommand::FoldAll => self.fold_all(true),
             UiCommand::UnfoldAll => self.fold_all(false),
             UiCommand::ToggleIgnoreWhitespace => self.toggle_ignore_whitespace(),
+            UiCommand::ToggleSyntaxHighlighting => self.toggle_syntax_highlighting(),
             UiCommand::Settings => self.open_settings(ctx),
             UiCommand::AddToStartMenu => self.begin_shortcut_install(ctx),
             UiCommand::About => self.updater.update_window = Some(UpdateWindow::About),
@@ -3441,6 +3488,19 @@ Shortcut: {}", link.display()),
         self.save_config(false);
     }
 
+    /// Turns syntax highlighting on or off from the View menu or command palette. Saved at once, and followed by an open settings dialog.
+    fn toggle_syntax_highlighting(&mut self) {
+        let on = !self.view().syntax_highlighting;
+        self.config.view.syntax_highlighting = on;
+        if let Some(applied) = self.applied_view.as_mut() {
+            applied.syntax_highlighting = on;
+        }
+        if let Some(dialog) = self.settings.as_mut() {
+            dialog.set_syntax_highlighting(on);
+        }
+        self.save_config(false);
+    }
+
     fn ignores_whitespace(&self) -> bool {
         self.tab.mirror.as_ref().is_some_and(|mirror| mirror.options().ignore_whitespace)
     }
@@ -3489,6 +3549,7 @@ Shortcut: {}", link.display()),
             alignment_color: egui::Color32::from_rgba_unmultiplied(view.alignment_color[0], view.alignment_color[1], view.alignment_color[2], view.alignment_color[3]),
             inset_arrow_gap: view.inset_arrow_gap,
             choosable: self.choosable().len(),
+            syntax_highlighting: view.syntax_highlighting,
         }
     }
 
@@ -3787,6 +3848,7 @@ impl eframe::App for KdiffApp {
         self.handle_pane_keys(&ctx);
         self.unfold_around_caret();
         self.request_fold_ranges();
+        self.request_syntax_highlights();
         self.refresh_find();
         let aligned = self.view().align_output;
         if let Some(mirror) = self.tab.mirror.as_mut() {
@@ -6666,6 +6728,38 @@ mod tests {
             documents: Document::ALL.to_vec(),
         };
         let output = Command::FindFoldRanges { language, documents: vec![Document::D] };
+        assert_eq!(sent(app, host), [all, output]);
+    }
+
+
+    #[test]
+    fn syntax_highlights_are_asked_when_enabled_and_follow_toggle() {
+        let (mut app, host, ctx) = app_with_session();
+        let language = app.tab.language.current().name().to_string();
+        assert_eq!(app.command_state(UiCommand::ToggleSyntaxHighlighting).checked, Some(true));
+        app.request_syntax_highlights();
+        app.request_syntax_highlights();
+        let spans = kdiff4_protocol::LineSyntaxSpans {
+            lines: vec![vec![kdiff4_protocol::SyntaxSpan { range: 0..2, kind: kdiff4_protocol::SyntaxKind::Keyword }]],
+        };
+        let found = kdiff4_protocol::SyntaxHighlights {
+            cause: app.tab.syntax_request.clone(),
+            revision: app.tab.mirror.as_ref().unwrap().revision(),
+            documents: vec![(Document::A, spans.clone())],
+        };
+        app.handle_message(&ctx, HostMessage::Event(Event::SyntaxHighlights(found)));
+        assert_eq!(app.tab.mirror.as_ref().unwrap().syntax_spans(Document::A), &spans);
+        app.tab.output_syntax_stale = true;
+        app.run_command(&ctx, UiCommand::ToggleSyntaxHighlighting);
+        assert_eq!(app.command_state(UiCommand::ToggleSyntaxHighlighting).checked, Some(false));
+        app.request_syntax_highlights();
+        app.run_command(&ctx, UiCommand::ToggleSyntaxHighlighting);
+        app.request_syntax_highlights();
+        let all = Command::FindSyntaxHighlights {
+            language: language.clone(),
+            documents: Document::ALL.to_vec(),
+        };
+        let output = Command::FindSyntaxHighlights { language, documents: vec![Document::D] };
         assert_eq!(sent(app, host), [all, output]);
     }
 

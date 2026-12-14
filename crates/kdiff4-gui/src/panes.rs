@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use egui::{Align, Align2, Button, Color32, CursorIcon, FontId, Key, Layout, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, UiBuilder, WidgetInfo, pos2, vec2};
-use kdiff4_protocol::{AlignmentMark, Document, EolStyle};
+use kdiff4_protocol::{AlignmentMark, Document, EolStyle, LineSyntaxSpans};
 
 use crate::alignment_gutter::PaneMarks;
 use crate::config::WhitespaceConfig;
@@ -260,6 +260,8 @@ pub struct PaneOptions {
     pub inset_arrow_gap: u8,
     /// How many of the source documents can be chosen for D; 0 for a diff.
     pub choosable: usize,
+    /// Color code tokens using the selected language.
+    pub syntax_highlighting: bool,
 }
 
 /// Which scroll offset a pane follows.
@@ -322,6 +324,7 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         alignment_color: None,
         inset_arrow_gap: f32::from(options.inset_arrow_gap),
         merge: None,
+        syntax_highlighting: options.syntax_highlighting,
     };
     let documents = Document::ALL;
     let merge = Some(&documents[..options.choosable.min(documents.len())])
@@ -619,6 +622,7 @@ fn source_columns(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &m
                     insets: &mirror.alignments().insets,
                 },
                 Some(mirror.folds(text.document.clone())),
+                Some(mirror.syntax_spans(text.document.clone())),
                 group,
                 given,
                 state,
@@ -656,6 +660,7 @@ fn output_pane(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut 
                 insets: &[],
             },
             Some(mirror.folds(Document::D)),
+            Some(mirror.syntax_spans(Document::D)),
             group,
             given,
             state,
@@ -715,6 +720,7 @@ fn pane(
     char_runs: Option<CharRuns<'_>>,
     marks: PaneMarks<'_>,
     folds: Option<&Folds>,
+    syntax: Option<&LineSyntaxSpans>,
     group: ScrollGroup,
     given: f32,
     state: &mut PaneState,
@@ -744,6 +750,7 @@ fn pane(
                         marks,
                         find,
                         folds,
+                        syntax,
                     );
                     if let Some(cursor) = state.caret_in(document.clone()) {
                         state.page_rows = response.page_rows;

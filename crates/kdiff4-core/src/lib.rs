@@ -10,6 +10,7 @@ mod merge;
 mod normalizer;
 mod session;
 mod similar_lines;
+mod syntax;
 mod text;
 mod undo;
 mod whitespace_char_diff;

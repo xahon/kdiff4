@@ -7,8 +7,8 @@ use kdiff4_protocol::engine::{
     run_comparison,
 };
 use kdiff4_protocol::{
-    Alignments, Change, Choice, Document, DocumentText, EolChoice, EolStyle, HeuristicMatch, HeuristicOptions, HeuristicProposal, LineCharRuns, Navigation, OpenFiles, OutputDocument,
-    OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
+    Alignments, Change, Choice, Document, DocumentText, EolChoice, EolStyle, HeuristicMatch, HeuristicOptions, HeuristicProposal, LineCharRuns, LineSyntaxSpans, Navigation, OpenFiles,
+    OutputDocument, OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
 };
 
 use crate::alignment_marks::AlignmentMarks;
@@ -17,6 +17,7 @@ use crate::folding;
 use crate::heuristics::{self, DocumentLines, Proposed};
 use crate::merge::{self, Merge, MergeStep, RegionState};
 use crate::normalizer;
+use crate::syntax;
 use crate::text::{self, SourceText};
 use crate::undo::{History, Step};
 use crate::whitespace_char_diff;
@@ -389,6 +390,27 @@ impl Session {
                     }
                 };
                 Some((document.clone(), ranges))
+            })
+            .collect()
+    }
+
+
+    /// The syntax highlight spans of each of `documents` the session has, in the order asked.
+    pub fn syntax_highlights(&self, language: &str, documents: &[Document]) -> Vec<(Document, LineSyntaxSpans)> {
+        documents
+            .iter()
+            .filter_map(|document| {
+                let spans = match document {
+                    Document::D => {
+                        let output = self.output.as_ref()?;
+                        syntax::highlight(language, &output.text, &text::split_lines(&output.text))
+                    }
+                    _ => {
+                        let source = self.sources.iter().find(|source| source.document == *document)?;
+                        syntax::highlight(language, &source.text.text, &source.text.lines)
+                    }
+                };
+                Some((document.clone(), spans))
             })
             .collect()
     }

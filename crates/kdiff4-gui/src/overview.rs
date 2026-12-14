@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use egui::epaint::text::cursor::CCursor;
 use egui::{Align2, CursorIcon, FontId, Galley, Pos2, Rect, ScrollArea, Sense, Stroke, TextStyle, Ui, pos2, vec2};
-use kdiff4_protocol::{Document, LineCharRuns};
+use kdiff4_protocol::{Document, LineCharRuns, LineSyntaxSpans};
 
 use crate::char_diff;
 use crate::editing::{Cursor, Lines, Position};
@@ -70,6 +70,7 @@ struct Lens<'a> {
     rows: Rows<'a>,
     pane_rows: Rows<'a>,
     char_runs: Option<&'a LineCharRuns>,
+    syntax: &'a LineSyntaxSpans,
     row: Option<usize>,
 }
 
@@ -142,7 +143,8 @@ fn lenses_for<'a>(mirror: &'a Mirror, caret: Option<(Document, Cursor)>, void_ro
             lines,
             rows: source_rows,
             pane_rows,
-            char_runs: mirror.char_diffs(document),
+            char_runs: mirror.char_diffs(document.clone()),
+            syntax: mirror.syntax_spans(document),
             row: rows.sources.filter(|row| *row < source_rows.len()),
         })
         .collect();
@@ -153,6 +155,7 @@ fn lenses_for<'a>(mirror: &'a Mirror, caret: Option<(Document, Cursor)>, void_ro
             rows: output_rows,
             pane_rows,
             char_runs: None,
+            syntax: mirror.syntax_spans(Document::D),
             row: rows.output,
         });
     }
@@ -244,7 +247,8 @@ fn paint_lines(
                     .char_runs
                     .map(|runs| char_diff::segments(lens.document.clone(), runs.line(line), sources.clone()))
                     .unwrap_or_default();
-                let galley = text_view::layout_styled(ui, lens.lines.line(line), &segments, font_id, palette);
+                let line_syntax = if style.syntax_highlighting { lens.syntax.line(line) } else { &[] };
+                let galley = text_view::layout_styled(ui, lens.lines.line(line), &segments, line_syntax, font_id, palette);
                 let terminator = text_view::shown_terminator(lens.lines, line, &style.whitespace);
                 (Some(galley), segments, terminator)
             }
@@ -715,6 +719,7 @@ mod tests {
                     alignment_color: None,
                     inset_arrow_gap: 1.0,
                     merge: None,
+                    syntax_highlighting: true,
                 };
                 let shown = ui.scope(|ui| show(ui, &test.mirror, &test.panes, &style));
                 test.actions.extend(shown.inner);

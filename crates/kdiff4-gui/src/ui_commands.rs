@@ -82,6 +82,8 @@ pub const OVERVIEW_TOGGLE_LABEL: &str = "Overview Strip";
 pub const OVERVIEW_TOGGLE_HINT: &str = "Toggle the Overview Strip: the current line of every document, with its character diff";
 pub const IGNORE_WHITESPACE_TOGGLE_LABEL: &str = "Ignore Whitespace";
 pub const IGNORE_WHITESPACE_TOGGLE_HINT: &str = "Toggle ignoring whitespace and line breaks in the character diff, so reflowed or reindented text shows only its real changes";
+pub const SYNTAX_HIGHLIGHTING_TOGGLE_LABEL: &str = "Syntax Highlighting";
+pub const SYNTAX_HIGHLIGHTING_TOGGLE_HINT: &str = "Toggle syntax highlighting for the selected language";
 pub const INDEPENDENT_SCROLL_TOGGLE_LABEL: &str = "Independent Scroll";
 pub const INDEPENDENT_SCROLL_TOGGLE_HINT: &str = "Toggle independent scrolling: every pane scrolls on its own. Turned off, the panes line up again with the one last clicked or scrolled";
 pub const ADD_TO_START_MENU_LABEL: &str = "Add to Start Menu";
@@ -173,6 +175,7 @@ pub enum UiCommand {
     FoldAll,
     UnfoldAll,
     ToggleIgnoreWhitespace,
+    ToggleSyntaxHighlighting,
     Settings,
     AddToStartMenu,
     About,
@@ -261,6 +264,7 @@ impl UiCommand {
             UiCommand::FoldAll => CommandInfo::new(Group::View, "Fold All", &[FOLD_ALL_SHORTCUT]).hint("Fold the outermost functions, types and blocks of the pane with the caret"),
             UiCommand::UnfoldAll => CommandInfo::new(Group::View, "Unfold All", &[UNFOLD_ALL_SHORTCUT]).hint("Unfold everything in the pane with the caret"),
             UiCommand::ToggleIgnoreWhitespace => CommandInfo::new(Group::View, IGNORE_WHITESPACE_TOGGLE_LABEL, &[IGNORE_WHITESPACE_SHORTCUT]).hint(IGNORE_WHITESPACE_TOGGLE_HINT).toggle(),
+            UiCommand::ToggleSyntaxHighlighting => CommandInfo::new(Group::View, SYNTAX_HIGHLIGHTING_TOGGLE_LABEL, &[]).hint(SYNTAX_HIGHLIGHTING_TOGGLE_HINT).toggle(),
             UiCommand::Settings => CommandInfo::new(Group::Settings, "Configure Kdiff4...", &[SETTINGS_SHORTCUT]),
             UiCommand::AddToStartMenu => CommandInfo::new(Group::Settings, ADD_TO_START_MENU_LABEL, &[]).hint(ADD_TO_START_MENU_HINT),
             UiCommand::About => CommandInfo::new(Group::Help, "About Kdiff4...", &[]),
@@ -359,6 +363,7 @@ pub fn menu_items(menu: Group, c_choosable: bool, has_start_menu: bool) -> Vec<O
             Some(UiCommand::UnfoldAll),
             None,
             Some(UiCommand::ToggleIgnoreWhitespace),
+            Some(UiCommand::ToggleSyntaxHighlighting),
             None,
             Some(UiCommand::Messages),
         ],

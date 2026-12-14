@@ -1,6 +1,6 @@
 use egui::style::ScrollStyle;
 use egui::{Color32, CornerRadius, FontId, Frame, Id, Margin, Stroke, Style, TextStyle, Theme, ThemePreference, Ui};
-use kdiff4_protocol::Document;
+use kdiff4_protocol::{Document, SyntaxKind};
 
 use crate::char_diff::CharStyle;
 use crate::config::{ThemeChoice, ThemeColors, ViewConfig};
@@ -49,6 +49,42 @@ const fn mix(over: u8, under: u8, share: u16) -> u8 {
     ((over as u16 * share + under as u16 * (100 - share) + 50) / 100) as u8
 }
 
+/// Share of a syntax color blended toward `pane_text` when drawn over a document's char-diff background, so text stays readable over tinted fills.
+const SYNTAX_ON_DIFF_SHARE: u16 = 15;
+
+
+/// Subtle foreground colors for syntax highlighting, tuned per theme to keep high contrast on the pane and over char-diff fills.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntaxColors {
+    pub comment: Color32,
+    pub keyword: Color32,
+    pub ty: Color32,
+    pub function: Color32,
+    pub string: Color32,
+    pub number: Color32,
+    pub constant: Color32,
+    pub attribute: Color32,
+    pub property: Color32,
+}
+
+
+impl SyntaxColors {
+    pub fn color(&self, kind: SyntaxKind) -> Color32 {
+        match kind {
+            SyntaxKind::Comment => self.comment.clone(),
+            SyntaxKind::Keyword => self.keyword.clone(),
+            SyntaxKind::Type => self.ty.clone(),
+            SyntaxKind::Function => self.function.clone(),
+            SyntaxKind::String => self.string.clone(),
+            SyntaxKind::Number => self.number.clone(),
+            SyntaxKind::Constant => self.constant.clone(),
+            SyntaxKind::Attribute => self.attribute.clone(),
+            SyntaxKind::Property => self.property.clone(),
+        }
+    }
+}
+
+
 /// The colors the GUI draws with, one set per theme.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
@@ -75,6 +111,8 @@ pub struct Palette {
     pub conflict: DocumentColors,
     /// The Fold Ellipsis that stands for the hidden lines of a fold, and the button of a fold.
     pub fold_ellipsis: Color32,
+    /// Subtle syntax highlighting colors for code tokens.
+    pub syntax: SyntaxColors,
 }
 
 const LIGHT_PANE_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
@@ -108,6 +146,17 @@ pub const LIGHT: Palette = Palette {
     },
     conflict: DocumentColors::derive(Color32::from_rgb(0xB0, 0x00, 0x00), LIGHT_PANE_BG),
     fold_ellipsis: Color32::from_rgb(0xD9, 0x6C, 0x00),
+    syntax: SyntaxColors {
+        comment: Color32::from_rgb(0x4E, 0x57, 0x61),
+        keyword: Color32::from_rgb(0x5E, 0x22, 0x7A),
+        ty: Color32::from_rgb(0x0A, 0x52, 0x61),
+        function: Color32::from_rgb(0x16, 0x42, 0x80),
+        string: Color32::from_rgb(0x17, 0x5E, 0x33),
+        number: Color32::from_rgb(0x78, 0x3F, 0x06),
+        constant: Color32::from_rgb(0x6B, 0x34, 0x17),
+        attribute: Color32::from_rgb(0x5F, 0x45, 0x12),
+        property: Color32::from_rgb(0x26, 0x45, 0x63),
+    },
 };
 
 pub const DARK: Palette = Palette {
@@ -136,9 +185,29 @@ pub const DARK: Palette = Palette {
     },
     conflict: DocumentColors::derive(Color32::from_rgb(0xFF, 0xA3, 0xA3), DARK_PANE_BG),
     fold_ellipsis: Color32::from_rgb(0xFF, 0x9F, 0x3A),
+    syntax: SyntaxColors {
+        comment: Color32::from_rgb(0xC8, 0xD0, 0xDA),
+        keyword: Color32::from_rgb(0xDC, 0xB8, 0xF8),
+        ty: Color32::from_rgb(0x9C, 0xE8, 0xE8),
+        function: Color32::from_rgb(0xA8, 0xD0, 0xFC),
+        string: Color32::from_rgb(0xB0, 0xE6, 0xBC),
+        number: Color32::from_rgb(0xF2, 0xCE, 0x8E),
+        constant: Color32::from_rgb(0xF4, 0xC0, 0x9B),
+        attribute: Color32::from_rgb(0xE8, 0xD2, 0x9E),
+        property: Color32::from_rgb(0xBC, 0xDA, 0xF6),
+    },
 };
 
 impl Palette {
+    /// The foreground color of a syntax token on plain pane background.
+    pub fn syntax_color(&self, kind: SyntaxKind) -> Color32 {
+        self.syntax.color(kind)
+    }
+
+    /// The foreground color of a syntax token drawn over a document's char-diff background: subtly tinted while keeping strong contrast.
+    pub fn syntax_on_diff_color(&self, kind: SyntaxKind) -> Color32 {
+        blend(self.syntax.color(kind), self.pane_text, SYNTAX_ON_DIFF_SHARE)
+    }
     /// The red of text that differs from every other document and of the conflict marker.
     pub fn red(&self) -> Color32 {
         self.conflict.gutter_border
@@ -346,6 +415,36 @@ mod tests {
         assert!((contrast_ratio(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 0.01);
         assert!((contrast_ratio(Color32::GRAY, Color32::GRAY) - 1.0).abs() < 0.001);
     }
+
+    #[test]
+    fn syntax_colors_have_high_contrast_on_pane_jump_highlight_and_char_diffs() {
+        let kinds = [
+            SyntaxKind::Comment,
+            SyntaxKind::Keyword,
+            SyntaxKind::Type,
+            SyntaxKind::Function,
+            SyntaxKind::String,
+            SyntaxKind::Number,
+            SyntaxKind::Constant,
+            SyntaxKind::Attribute,
+            SyntaxKind::Property,
+        ];
+        let [r, g, b, a] = crate::config::DEFAULT_CURRENT_REGION_COLOR;
+        let alpha_blend = |over: u8, under: u8| ((over as f32 * a as f32 + under as f32 * (255 - a) as f32) / 255.0).round() as u8;
+        for palette in [&LIGHT, &DARK] {
+            let jump_bg = Color32::from_rgb(alpha_blend(r, palette.pane_bg.r()), alpha_blend(g, palette.pane_bg.g()), alpha_blend(b, palette.pane_bg.b()));
+            for kind in kinds {
+                let plain = palette.syntax_color(kind);
+                assert!(contrast_ratio(plain, palette.pane_bg) >= 5.5, "{kind:?} on pane_bg in {palette:?}");
+                assert!(contrast_ratio(plain, jump_bg) >= 4.5, "{kind:?} on jump_bg in {palette:?}");
+                let on_diff = palette.syntax_on_diff_color(kind);
+                for colors in &palette.sources {
+                    assert!(contrast_ratio(on_diff, colors.gutter_active) >= 4.5, "{kind:?} on char diff fill in {palette:?}");
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn pane_text_has_high_contrast_in_both_themes() {

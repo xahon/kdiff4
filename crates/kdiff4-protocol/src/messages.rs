@@ -159,6 +159,59 @@ pub enum Command {
         language: String,
         documents: Vec<Document>,
     },
+    /// Finds the syntax highlight spans of `documents` as they are at the current revision, for `language` (a name the language selector shows). The host answers with `Event::SyntaxHighlights` and changes nothing. A document the session doesn't have is left out.
+    FindSyntaxHighlights {
+        language: String,
+        documents: Vec<Document>,
+    },
+}
+
+
+/// Semantic token kind for syntax highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SyntaxKind {
+    Comment,
+    Keyword,
+    Type,
+    Function,
+    String,
+    Number,
+    Constant,
+    Attribute,
+    Property,
+}
+
+
+/// One syntax-highlighted byte range inside a line. Spans of a line are sorted and do not overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxSpan {
+    pub range: Range<usize>,
+    pub kind: SyntaxKind,
+}
+
+
+/// Per line of one document, the non-overlapping syntax spans in byte offsets within the line.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineSyntaxSpans {
+    pub lines: Vec<Vec<SyntaxSpan>>,
+}
+
+
+impl LineSyntaxSpans {
+    /// Empty for a line out of range.
+    pub fn line(&self, line: usize) -> &[SyntaxSpan] {
+        self.lines.get(line).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+
+/// The answer to `FindSyntaxHighlights`: per document, the syntax spans of its lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxHighlights {
+    pub cause: Option<RequestId>,
+    /// The revision D's highlights were found at.
+    pub revision: Revision,
+    pub documents: Vec<(Document, LineSyntaxSpans)>,
 }
 
 
@@ -347,6 +400,7 @@ pub enum Event {
     CurrentRegion(CurrentRegion),
     HeuristicProposal(HeuristicProposal),
     FoldRanges(FoldRanges),
+    SyntaxHighlights(SyntaxHighlights),
 }
 
 /// The current region changed by navigation. It does not change the revision: `revision` is the one `region` refers to. Changes of D also make their region current, without this event.

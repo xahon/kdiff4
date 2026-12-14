@@ -19,7 +19,7 @@ const SEARCH_WIDTH: f32 = 220.0;
 const NO_MATCH_LABEL: &str = "No settings match the search.";
 const PANES_TEXT: Section = Section { id: "panes_text", title: "Panes: Text", words: "font family size rendering hinting subpixel positioning text color preview monospace" };
 const OUTPUT_INDENTATION: Section = Section { id: "output_indentation", title: "Merge output: Indentation", words: "tab inserts tabs spaces auto-detect tab size indent" };
-const PANES_CONTENT: Section = Section { id: "panes_content", title: "Panes: Content", words: "show line numbers region gutters void space output pane overview strip minimap independent scrolling whitespace render" };
+const PANES_CONTENT: Section = Section { id: "panes_content", title: "Panes: Content", words: "show line numbers syntax highlighting colors region gutters void space output pane overview strip minimap independent scrolling whitespace render" };
 const PANES_SCROLLING: Section = Section { id: "panes_scrolling", title: "Panes: Navigation and scrolling", words: "context above jumps smooth scrolling animation wheel step selection drag speed middle-button scroll speed" };
 const REGION_BOXES: Section = Section { id: "region_boxes", title: "Region boxes: Borders", words: "corner radius opacity of other regions" };
 const JUMPED_TO_REGION: Section = Section { id: "jumped_to_region", title: "Jumped-to region: Highlight", words: "background color current region" };
@@ -153,6 +153,12 @@ impl SettingsDialog {
     pub fn set_independent_scroll(&mut self, independent: bool) {
         self.original.independent_scroll = independent;
         self.draft.independent_scroll = independent;
+    }
+
+    /// Follows the View menu's syntax highlighting toggle, which also works while the dialog is open.
+    pub fn set_syntax_highlighting(&mut self, enabled: bool) {
+        self.original.syntax_highlighting = enabled;
+        self.draft.syntax_highlighting = enabled;
     }
 
     pub fn original(&self) -> &ViewConfig {
@@ -317,6 +323,8 @@ impl SettingsDialog {
             ui.label("Show:");
             ui.vertical(|ui| {
                 ui.checkbox(&mut self.draft.show_line_numbers, "Line numbers");
+                ui.checkbox(&mut self.draft.syntax_highlighting, "Syntax highlighting")
+                    .on_hover_text("Color code tokens using the language selected in the status bar.");
                 ui.checkbox(&mut self.draft.show_gutters, "Region gutters in A, B and C")
                     .on_hover_text("A bordered block left of each region. D always shows where each line came from.");
                 ui.checkbox(&mut self.draft.align_output, "Void space in the output pane")

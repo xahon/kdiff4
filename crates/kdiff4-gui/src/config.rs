@@ -127,6 +127,8 @@ pub struct ViewConfig {
     /// Rounding of widgets, menus, dialogs, panes and the window frame, in pixels.
     pub corner_radius: u8,
     pub show_line_numbers: bool,
+    /// Highlight code tokens using the selected language.
+    pub syntax_highlighting: bool,
     /// The region gutters of the source panes. D's column of line origins is always shown.
     pub show_gutters: bool,
     /// D lines up with the source panes: every region gets the same rows in every pane, padded with void space.
@@ -185,6 +187,7 @@ impl Default for ViewConfig {
             subpixel_positioning: true,
             corner_radius: DEFAULT_CORNER_RADIUS,
             show_line_numbers: true,
+            syntax_highlighting: true,
             show_gutters: true,
             align_output: false,
             tab_indentation: TabIndentation::Auto,
@@ -631,6 +634,7 @@ last_dir = \"x\"
             subpixel_positioning: false,
             corner_radius: 0,
             show_line_numbers: false,
+            syntax_highlighting: false,
             show_gutters: false,
             align_output: true,
             tab_indentation: TabIndentation::Auto,

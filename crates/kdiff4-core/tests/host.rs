@@ -815,3 +815,45 @@ fn fold_ranges_are_found_for_every_document_asked_without_a_new_revision() {
     drop(client);
     host.join().unwrap();
 }
+
+
+#[test]
+fn syntax_highlights_are_found_for_every_document_asked_without_a_new_revision() {
+    let dir = temp_dir("syntax-highlights");
+    let a = write(&dir, "a.rs", "// hi\nfn f() -> i32 { 1 }\n");
+    let b = write(&dir, "b.rs", "fn g() -> i32 { 2 }\n");
+    let (mut client, host) = start();
+
+    let id = client
+        .send(Command::Open(OpenFiles {
+            a,
+            b,
+            output: Some(dir.join("out.rs")),
+            ..OpenFiles::default()
+        }))
+        .unwrap();
+    let snapshot = expect_snapshot(&client);
+    expect_ok(&client, id);
+
+    let id = client
+        .send(Command::FindSyntaxHighlights {
+            language: "Rust".to_string(),
+            documents: vec![Document::A, Document::C, Document::D],
+        })
+        .unwrap();
+    let HostMessage::Event(Event::SyntaxHighlights(found)) = next_message(&client) else {
+        panic!("expected syntax highlights");
+    };
+    expect_ok(&client, id.clone());
+    assert_eq!(found.cause, Some(id));
+    assert_eq!(found.revision, snapshot.revision);
+    assert_eq!(found.documents.len(), 2);
+    assert_eq!(found.documents[0].0, Document::A);
+    assert_eq!(found.documents[0].1.lines.len(), 2);
+    assert!(!found.documents[0].1.line(0).is_empty());
+    assert!(!found.documents[0].1.line(1).is_empty());
+    assert_eq!(found.documents[1].0, Document::D);
+
+    drop(client);
+    host.join().unwrap();
+}
