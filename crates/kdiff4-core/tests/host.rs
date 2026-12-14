@@ -1052,3 +1052,134 @@ fn client_disconnect_cancels_running_job_and_stops_host_cleanly() {
     host.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(2), "host should cancel and join promptly on disconnect");
 }
+
+
+#[test]
+fn large_comparison_streams_char_diffs_in_background_after_snapshot() {
+    let dir = temp_dir("lazy-char-diffs");
+    let count = kdiff4_core::INLINE_CHAR_DIFF_ROWS + 60;
+    let a_text: String = (0..count).map(|i| format!("line {i} alpha\n")).collect();
+    let b_text: String = (0..count).map(|i| format!("line {i} beta\n")).collect();
+    let a = write(&dir, "a.txt", &a_text);
+    let b = write(&dir, "b.txt", &b_text);
+    let (mut client, host) = start();
+
+    let id = client.send(Command::Open(OpenFiles { a, b, ..OpenFiles::default() })).unwrap();
+    let snapshot = expect_snapshot(&client);
+    expect_ok(&client, id);
+    assert!(snapshot.char_diffs[0].lines.iter().all(Vec::is_empty), "snapshot arrives immediately before background char diffs");
+
+    let mut received_a = vec![false; count];
+    let mut chunks = 0usize;
+    let mut complete = false;
+    while !complete {
+        match next_message(&client) {
+            HostMessage::Event(Event::CharDiffs(update)) => {
+                assert_eq!(update.snapshot_revision, snapshot.revision);
+                chunks += 1;
+                for (document, entries) in update.documents {
+                    if document == Document::A {
+                        for (line, runs) in entries {
+                            assert!(!runs.is_empty());
+                            received_a[line] = true;
+                        }
+                    }
+                }
+                complete = update.complete;
+            }
+            other => panic!("expected Event::CharDiffs, got {other:?}"),
+        }
+    }
+    assert!(chunks >= 2, "large comparison streams in multiple chunks");
+    assert!(received_a.iter().all(|seen| *seen), "every differing line receives char diffs");
+
+    let resync_id = client.send(Command::Resync).unwrap();
+    let resynced = expect_snapshot(&client);
+    expect_ok(&client, resync_id);
+    assert!(resynced.char_diffs[0].lines.iter().all(|runs| !runs.is_empty()), "host merged completed char diffs into session for resync");
+
+    drop(client);
+    host.join().unwrap();
+}
+
+
+struct SlowCharDiffEngine {
+    delay_ms: u64,
+    char_diff_calls: Arc<AtomicUsize>,
+}
+
+
+impl ComparisonEngine for SlowCharDiffEngine {
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            id: "slow-char-diff".to_string(),
+            ..kdiff4_core::BuiltinEngine.capabilities()
+        }
+    }
+
+    fn compare(&self, input: &CompareInput<'_>, job: &Job<'_>) -> Result<Comparison, EngineError> {
+        kdiff4_core::BuiltinEngine.compare(input, job)
+    }
+
+    fn classify(&self, hunks: &[SourceLines<'_>]) -> Result<RegionStatus, EngineError> {
+        kdiff4_core::BuiltinEngine.classify(hunks)
+    }
+
+    fn char_diff(&self, row: &[Option<&str>], options: &ComparisonOptions) -> Result<CharDiff, EngineError> {
+        self.char_diff_calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(self.delay_ms));
+        kdiff4_core::BuiltinEngine.char_diff(row, options)
+    }
+}
+
+
+#[test]
+fn new_comparison_cancels_stale_background_char_diffs() {
+    let dir = temp_dir("cancel-stale-char-diffs");
+    let count = kdiff4_core::INLINE_CHAR_DIFF_ROWS + 80;
+    let a_text: String = (0..count).map(|i| format!("row {i} left\n")).collect();
+    let b_text: String = (0..count).map(|i| format!("row {i} right\n")).collect();
+    let a = write(&dir, "a.txt", &a_text);
+    let b = write(&dir, "b.txt", &b_text);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = SlowCharDiffEngine {
+        delay_ms: 2,
+        char_diff_calls: calls.clone(),
+    };
+    let registry = kdiff4_core::EngineRegistry::with_default(Box::new(engine));
+    let (mut client, endpoint) = in_process();
+    let host = kdiff4_core::spawn_host_with_registry(endpoint, registry).unwrap();
+
+    let open1 = client.send(Command::Open(OpenFiles { a: a.clone(), b: b.clone(), ..OpenFiles::default() })).unwrap();
+    let snap1 = expect_snapshot(&client);
+    expect_ok(&client, open1);
+    assert!(snap1.char_diffs[0].lines.iter().all(Vec::is_empty));
+
+    // Replace with a tiny 2-line file while the 336-line background char-diff pass is still running.
+    let small_a = write(&dir, "small_a.txt", "one\n");
+    let small_b = write(&dir, "small_b.txt", "two\n");
+    let open2 = client.send(Command::Open(OpenFiles { a: small_a, b: small_b, ..OpenFiles::default() })).unwrap();
+    let mut got_snap2 = None;
+    loop {
+        match next_message(&client) {
+            HostMessage::Event(Event::CharDiffs(update)) => {
+                assert_eq!(update.snapshot_revision, snap1.revision);
+            }
+            HostMessage::Event(Event::Snapshot(snapshot)) => {
+                got_snap2 = Some(snapshot);
+            }
+            HostMessage::Response(Response { id, result }) if id == open2 => {
+                assert_eq!(result, Ok(()));
+                break;
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    let snap2 = got_snap2.expect("second open must send a snapshot");
+    assert_eq!(snap2.documents[0].line(0), "one");
+    assert!(!snap2.char_diffs[0].lines[0].is_empty(), "small replacement computes char diffs inline");
+    assert!(calls.load(Ordering::SeqCst) < count, "background char-diff pass was canceled before finishing all {count} rows");
+
+    drop(client);
+    host.join().unwrap();
+}

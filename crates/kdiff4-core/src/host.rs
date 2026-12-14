@@ -1,28 +1,30 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kdiff4_protocol::engine::{Job, Progress};
 use kdiff4_protocol::{
-    Change, Command, CurrentRegion, Delta, ErrorKind, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, HostSender, JobKind, JobProgress, ProtocolError, Request, RequestId, Response,
-    SyntaxHighlights, TransportError,
+    Change, CharDiffsUpdate, Command, CurrentRegion, Delta, ErrorKind, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, HostSender, JobKind, JobProgress, ProtocolError, Request,
+    RequestId, Response, Revision, SyntaxHighlights, TransportError,
 };
 
 use crate::engine_registry::EngineRegistry;
 use crate::error::CoreError;
-use crate::session::Session;
+use crate::session::{CharDiffMode, CharDiffWork, Session};
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+const CHAR_DIFF_DRAIN_INTERVAL: Duration = Duration::from_millis(50);
 
 
 struct JobOutput {
     session: Option<Session>,
     result: Result<(), ProtocolError>,
+    char_diff_work: Option<CharDiffWork>,
 }
 
 
@@ -35,6 +37,24 @@ struct ActiveJob {
 
 
 impl ActiveJob {
+    fn cancel_and_join(mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+
+struct CharDiffJob {
+    snapshot_revision: Revision,
+    cancel: Arc<AtomicBool>,
+    updates: Receiver<CharDiffsUpdate>,
+    handle: Option<JoinHandle<()>>,
+}
+
+
+impl CharDiffJob {
     fn cancel_and_join(mut self) {
         self.cancel.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
@@ -94,7 +114,7 @@ pub fn spawn_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry
 }
 
 
-/// Handles requests in arrival order until the client disconnects. Long comparison and analysis commands run on a worker thread so `Command::Cancel` can interrupt them while subsequent commands wait in arrival order.
+/// Handles requests in arrival order until the client disconnects. Long comparison and analysis commands run on a worker thread so `Command::Cancel` can interrupt them while subsequent commands wait in arrival order. Large comparisons stream character-level diffs in the background after sending `Snapshot`.
 pub fn run_host(endpoint: HostEndpoint) {
     run_host_with_registry(endpoint, EngineRegistry::default());
 }
@@ -106,6 +126,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
     let mut session: Option<Session> = None;
     let mut queued: VecDeque<Request> = VecDeque::new();
     let mut active: Option<ActiveJob> = None;
+    let mut char_diff_job: Option<CharDiffJob> = None;
     loop {
         if let Some(job) = active.as_mut() {
             let mut disconnected = false;
@@ -134,6 +155,9 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                 if let Some(job) = active.take() {
                     job.cancel_and_join();
                 }
+                if let Some(job) = char_diff_job.take() {
+                    job.cancel_and_join();
+                }
                 break;
             }
             match job.done.recv_timeout(WORKER_POLL_INTERVAL) {
@@ -145,7 +169,18 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                     session = output.session;
                     log_result(&job.id, &output.result);
                     if sender.send(HostMessage::Response(Response { id: job.id, result: output.result })).is_err() {
+                        if let Some(job) = char_diff_job.take() {
+                            job.cancel_and_join();
+                        }
                         break;
+                    }
+                    if char_diff_job.is_none() {
+                        let work = output
+                            .char_diff_work
+                            .or_else(|| session.as_ref().and_then(|session| session.char_diff_work(registry.default_engine())));
+                        if let Some(work) = work {
+                            char_diff_job = spawn_char_diff_job(work, registry.clone(), sender.clone());
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -160,23 +195,77 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                         message: "comparison worker stopped unexpectedly".to_string(),
                     });
                     if sender.send(HostMessage::Response(Response { id: job.id, result })).is_err() {
+                        if let Some(job) = char_diff_job.take() {
+                            job.cancel_and_join();
+                        }
                         break;
                     }
                 }
             }
             continue;
         }
-        let Some(request) = queued.pop_front().or_else(|| endpoint.recv()) else {
-            break;
+        drain_char_diffs(&mut char_diff_job, &mut session);
+        let request = match queued.pop_front() {
+            Some(request) => request,
+            None if char_diff_job.is_some() => match endpoint.recv_timeout(CHAR_DIFF_DRAIN_INTERVAL) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
+                Err(TransportError::Disconnected) => {
+                    if let Some(job) = char_diff_job.take() {
+                        job.cancel_and_join();
+                    }
+                    break;
+                }
+            },
+            None => match endpoint.recv() {
+                Some(request) => request,
+                None => break,
+            },
         };
+        drain_char_diffs(&mut char_diff_job, &mut session);
         log::debug!("host: request {:?}", request.id);
         if matches!(request.command, Command::Cancel) {
             if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
+                if let Some(job) = char_diff_job.take() {
+                    job.cancel_and_join();
+                }
                 break;
             }
             continue;
         }
+        if matches!(request.command, Command::Resync) {
+            let restart_char_diffs = char_diff_job
+                .as_ref()
+                .is_some_and(|job| session.as_ref().is_some_and(|session| session.revision() != job.snapshot_revision));
+            if restart_char_diffs {
+                if let Some(job) = char_diff_job.take() {
+                    job.cancel_and_join();
+                }
+                if let Some(active_session) = session.as_mut() {
+                    active_session.sync_comparison_revision();
+                }
+            }
+            let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
+            log_result(&request.id, &result);
+            if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
+                if let Some(job) = char_diff_job.take() {
+                    job.cancel_and_join();
+                }
+                break;
+            }
+            if restart_char_diffs
+                && let Some(work) = session.as_ref().and_then(|session| session.char_diff_work(registry.default_engine()))
+            {
+                char_diff_job = spawn_char_diff_job(work, registry.clone(), sender.clone());
+            }
+            continue;
+        }
         if let Some(kind) = job_kind(&request.command) {
+            if replaces_comparison(&request.command)
+                && let Some(job) = char_diff_job.take()
+            {
+                job.cancel_and_join();
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             let (done_tx, done_rx) = mpsc::channel();
             let mut owned_session = session.take();
@@ -189,8 +278,15 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                 let emitter = ProgressEmitter::new(worker_sender.clone(), id.clone(), kind);
                 let progress = |progress: Progress| emitter.report(progress);
                 let job = Job::new(&worker_cancel, &progress);
-                let result = handle_heavy(&worker_sender, &worker_registry, &mut owned_session, id, command, &job);
-                let _ = done_tx.send(JobOutput { session: owned_session, result });
+                let (result, char_diff_work) = match handle_heavy(&worker_sender, &worker_registry, &mut owned_session, id, command, &job) {
+                    Ok(work) => (Ok(()), work),
+                    Err(error) => (Err(error), None),
+                };
+                let _ = done_tx.send(JobOutput {
+                    session: owned_session,
+                    result,
+                    char_diff_work,
+                });
             });
             match spawned {
                 Ok(handle) => {
@@ -217,10 +313,84 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
         let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
         log_result(&request.id, &result);
         if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
+            if let Some(job) = char_diff_job.take() {
+                job.cancel_and_join();
+            }
             break;
         }
     }
     log::debug!("host: client disconnected");
+}
+
+
+fn spawn_char_diff_job(work: CharDiffWork, registry: Arc<EngineRegistry>, sender: HostSender) -> Option<CharDiffJob> {
+    let snapshot_revision = work.snapshot_revision.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let (host_tx, host_rx) = mpsc::channel();
+    let spawned = thread::Builder::new().name("kdiff4-char-diff".to_string()).spawn(move || {
+        work.compute(registry.default_engine(), &worker_cancel, |update| {
+            let _ = host_tx.send(update.clone());
+            let _ = sender.send(HostMessage::Event(Event::CharDiffs(update)));
+        });
+    });
+    match spawned {
+        Ok(handle) => Some(CharDiffJob {
+            snapshot_revision,
+            cancel,
+            updates: host_rx,
+            handle: Some(handle),
+        }),
+        Err(error) => {
+            log::warn!("host: failed to spawn background char-diff worker: {error}");
+            None
+        }
+    }
+}
+
+
+fn drain_char_diffs(char_diff_job: &mut Option<CharDiffJob>, session: &mut Option<Session>) {
+    let Some(job) = char_diff_job.as_mut() else {
+        return;
+    };
+    let mut finished = false;
+    loop {
+        match job.updates.try_recv() {
+            Ok(update) => {
+                let complete = update.complete;
+                if let Some(active) = session.as_mut() {
+                    active.apply_char_diffs(&update);
+                }
+                if complete {
+                    finished = true;
+                    break;
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                finished = true;
+                break;
+            }
+        }
+    }
+    if finished && let Some(mut job) = char_diff_job.take() {
+        if let Some(handle) = job.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+
+fn replaces_comparison(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Open(_)
+            | Command::LoadSource { .. }
+            | Command::Reload { .. }
+            | Command::SetComparisonOptions(_)
+            | Command::ApplyAlignments { .. }
+            | Command::ApplyHeuristicAlignments { .. }
+    )
 }
 
 
@@ -256,10 +426,10 @@ fn handle_heavy(
     id: RequestId,
     command: Command,
     job: &Job<'_>,
-) -> Result<(), ProtocolError> {
+) -> Result<Option<CharDiffWork>, ProtocolError> {
     match command {
         Command::Open(files) => {
-            let opened = Session::open_with_job(&files, registry.default_engine(), job)?;
+            let opened = Session::open_with_job(&files, registry.default_engine(), CharDiffMode::Lazy, job)?;
             log::info!(
                 "host: opened A {}, B {}, C {}, output {}",
                 files.a.display(),
@@ -267,44 +437,50 @@ fn handle_heavy(
                 describe(files.c.as_deref()),
                 describe(files.output.as_deref())
             );
+            let work = opened.char_diff_work(registry.default_engine());
             let _ = sender.send(HostMessage::Event(Event::Snapshot(opened.snapshot())));
             *session = Some(opened);
-            Ok(())
+            Ok(work)
         }
         Command::LoadSource { document, path } => {
             let active = active(session)?;
-            active.load_source_with_job(document.clone(), &path, registry.default_engine(), job)?;
+            active.load_source_with_job(document.clone(), &path, registry.default_engine(), CharDiffMode::Lazy, job)?;
             log::info!("host: reloaded {} from {}", document.letter(), path.display());
+            let work = active.char_diff_work(registry.default_engine());
             let _ = sender.send(HostMessage::Event(Event::Snapshot(active.snapshot())));
-            Ok(())
+            Ok(work)
         }
         Command::Reload { confirmed } => {
             let active = active(session)?;
-            active.reload_with_job(confirmed, registry.default_engine(), job)?;
+            active.reload_with_job(confirmed, registry.default_engine(), CharDiffMode::Lazy, job)?;
             log::info!("host: reloaded all source documents");
+            let work = active.char_diff_work(registry.default_engine());
             let _ = sender.send(HostMessage::Event(Event::Snapshot(active.snapshot())));
-            Ok(())
+            Ok(work)
         }
         Command::SetComparisonOptions(options) => {
             let active = active(session)?;
-            active.set_comparison_options_with_job(options.clone(), registry.default_engine(), job)?;
+            active.set_comparison_options_with_job(options.clone(), registry.default_engine(), CharDiffMode::Lazy, job)?;
             log::info!("host: comparison options set to {options:?}");
+            let work = active.char_diff_work(registry.default_engine());
             let _ = sender.send(HostMessage::Event(Event::Snapshot(active.snapshot())));
-            Ok(())
+            Ok(work)
         }
         Command::ApplyAlignments { confirmed } => {
             let active = active(session)?;
-            if active.apply_alignments_with_job(confirmed, registry.default_engine(), job)? {
+            if active.apply_alignments_with_job(confirmed, registry.default_engine(), CharDiffMode::Lazy, job)? {
                 log::info!("host: alignments applied");
+                let work = active.char_diff_work(registry.default_engine());
                 let _ = sender.send(HostMessage::Event(Event::Snapshot(active.snapshot())));
+                return Ok(work);
             }
-            Ok(())
+            Ok(None)
         }
         Command::ProposeHeuristicAlignments { language, options, within } => {
             let proposal = active(session)?.propose_heuristic_alignments_with_job(&language, &options, within, job)?;
             log::info!("host: Heuristics Alignment proposes {} alignments for {language}", proposal.matches.len());
             let _ = sender.send(HostMessage::Event(Event::HeuristicProposal(HeuristicProposal { cause: Some(id), ..proposal })));
-            Ok(())
+            Ok(None)
         }
         Command::FindFoldRanges { language, documents } => {
             let active = active(session)?;
@@ -315,7 +491,7 @@ fn handle_heavy(
                 documents,
             };
             let _ = sender.send(HostMessage::Event(Event::FoldRanges(found)));
-            Ok(())
+            Ok(None)
         }
         Command::FindSyntaxHighlights { language, documents } => {
             let active = active(session)?;
@@ -326,20 +502,24 @@ fn handle_heavy(
                 documents,
             };
             let _ = sender.send(HostMessage::Event(Event::SyntaxHighlights(found)));
-            Ok(())
+            Ok(None)
         }
         Command::ApplyHeuristicAlignments { alignments, confirmed, within } => {
             let active = active(session)?;
-            if active.apply_heuristic_alignments_with_job(&alignments, within, confirmed, registry.default_engine(), job)? {
+            if active.apply_heuristic_alignments_with_job(&alignments, within, confirmed, registry.default_engine(), CharDiffMode::Lazy, job)? {
                 log::info!("host: {} heuristic alignments applied", alignments.len());
+                let work = active.char_diff_work(registry.default_engine());
                 let _ = sender.send(HostMessage::Event(Event::Snapshot(active.snapshot())));
-                return Ok(());
+                return Ok(work);
             }
             let change = active.alignment_marks_change();
             send_delta(sender, active.revision(), id, change);
-            Ok(())
+            Ok(None)
         }
-        other => handle_inline(sender, registry, session, id, other),
+        other => {
+            handle_inline(sender, registry, session, id, other)?;
+            Ok(None)
+        }
     }
 }
 

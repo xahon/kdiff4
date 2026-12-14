@@ -1,14 +1,14 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kdiff4_protocol::engine::{
-    CompareInput, Comparison, ComparisonEngine, ComparisonOptions, EngineCapabilities, EngineError, HunkChange, Job, ManualAlignment, MergeStatus, Progress, Region, RegionStatus, SourceLines,
+    CharRun, CompareInput, Comparison, ComparisonEngine, ComparisonOptions, EngineCapabilities, EngineError, HunkChange, Job, ManualAlignment, MergeStatus, Progress, Region, RegionStatus, SourceLines,
     run_comparison,
 };
 use kdiff4_protocol::{
-    Alignments, Change, Choice, Document, DocumentText, EolChoice, EolStyle, HeuristicMatch, HeuristicOptions, HeuristicProposal, LineCharRuns, LineSyntaxSpans, Navigation, OpenFiles,
-    OutputDocument, OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
+    Alignments, Change, CharDiffsUpdate, Choice, Document, DocumentText, EolChoice, EolStyle, HeuristicMatch, HeuristicOptions, HeuristicProposal, LineCharRuns, LineSyntaxSpans, Navigation,
+    OpenFiles, OutputDocument, OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
 };
 
 use crate::alignment_marks::AlignmentMarks;
@@ -21,6 +21,180 @@ use crate::syntax;
 use crate::text::{self, SourceText};
 use crate::undo::{History, Step};
 use crate::whitespace_char_diff;
+
+/// Comparisons with at most this many differing rows compute character-level diffs inline before sending `Snapshot`. Larger ones stream them in the background when driven in `CharDiffMode::Lazy`.
+pub const INLINE_CHAR_DIFF_ROWS: usize = 256;
+const CHAR_DIFF_CHUNK_ROWS: usize = 128;
+
+
+/// Whether `Session` computes character-level diffs inline or defers large comparisons to a background pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharDiffMode {
+    Inline,
+    Lazy,
+}
+
+
+/// Owned inputs for computing character-level diffs off the host loop after sending a snapshot.
+pub struct CharDiffWork {
+    pub snapshot_revision: Revision,
+    documents: Vec<Document>,
+    texts: Vec<String>,
+    line_ranges: Vec<Vec<Range<usize>>>,
+    regions: Vec<Region>,
+    options: ComparisonOptions,
+    current_region: Option<usize>,
+}
+
+
+impl CharDiffWork {
+    /// Computes character-level diffs starting from `current_region` outward, streaming chunks to `on_chunk` until complete or `cancel` is set.
+    pub fn compute(self, engine: &dyn ComparisonEngine, cancel: &AtomicBool, mut on_chunk: impl FnMut(CharDiffsUpdate)) {
+        if cancel.load(Ordering::Acquire) || !engine.capabilities().char_diff {
+            return;
+        }
+        let lines: Vec<Vec<&str>> = self
+            .texts
+            .iter()
+            .zip(&self.line_ranges)
+            .map(|(text, ranges)| ranges.iter().map(|range| text.get(range.clone()).unwrap_or("")).collect())
+            .collect();
+        let doc_count = self.documents.len();
+        let mut batch: Vec<Vec<(usize, Vec<CharRun>)>> = vec![Vec::new(); doc_count];
+        let mut batch_rows = 0usize;
+        let snapshot_revision = self.snapshot_revision.clone();
+        let documents = &self.documents;
+        let flush = |batch: &mut Vec<Vec<(usize, Vec<CharRun>)>>, batch_rows: &mut usize, complete: bool, on_chunk: &mut dyn FnMut(CharDiffsUpdate)| {
+            let entries: Vec<(Document, Vec<(usize, Vec<CharRun>)>)> = documents
+                .iter()
+                .zip(batch.iter_mut())
+                .filter_map(|(document, lines)| {
+                    if lines.is_empty() {
+                        None
+                    } else {
+                        Some((document.clone(), std::mem::take(lines)))
+                    }
+                })
+                .collect();
+            *batch_rows = 0;
+            if !entries.is_empty() || complete {
+                on_chunk(CharDiffsUpdate {
+                    snapshot_revision: snapshot_revision.clone(),
+                    documents: entries,
+                    complete,
+                });
+            }
+        };
+        let order = region_priority_order(self.regions.len(), self.current_region.clone());
+        if self.options.ignore_whitespace {
+            for region_index in order {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let region = &self.regions[region_index];
+                let hunks: Vec<Vec<(usize, &str)>> = region
+                    .hunks
+                    .iter()
+                    .enumerate()
+                    .map(|(document, hunk)| hunk.clone().filter_map(|line| Some((line.clone(), lines.get(document)?.get(line).copied()?))).collect())
+                    .collect();
+                if hunks.iter().all(|hunk| texts(hunk) == texts(&hunks[0])) {
+                    continue;
+                }
+                let chunks: Vec<Vec<Vec<(usize, &str)>>> = if whitespace_char_diff::exceeds_limit(&hunks.iter().map(|hunk| texts(hunk)).collect::<Vec<_>>(), &self.options) {
+                    region
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            row.lines
+                                .iter()
+                                .enumerate()
+                                .map(|(document, line)| line.and_then(|line| Some((line.clone(), lines.get(document)?.get(line).copied()?))).into_iter().collect())
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    vec![hunks]
+                };
+                for chunk in chunks {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let runs = match whitespace_char_diff::chunk_runs(engine, &chunk.iter().map(|part| texts(part)).collect::<Vec<_>>(), &self.options) {
+                        Ok(runs) => runs,
+                        Err(EngineError::Canceled) => return,
+                        Err(error) => {
+                            log::warn!("char diff: {error}; remaining lines are left unmarked");
+                            flush(&mut batch, &mut batch_rows, true, &mut on_chunk);
+                            return;
+                        }
+                    };
+                    for (document, (part, runs)) in chunk.iter().zip(runs).enumerate() {
+                        if let Some(target) = batch.get_mut(document) {
+                            for ((line, _), runs) in part.iter().zip(runs) {
+                                target.push((line.clone(), runs));
+                            }
+                        }
+                    }
+                    batch_rows += chunk.iter().map(Vec::len).max().unwrap_or(0);
+                    if batch_rows >= CHAR_DIFF_CHUNK_ROWS {
+                        flush(&mut batch, &mut batch_rows, false, &mut on_chunk);
+                    }
+                }
+            }
+            if !cancel.load(Ordering::Acquire) {
+                flush(&mut batch, &mut batch_rows, true, &mut on_chunk);
+            }
+            return;
+        }
+        let mut checked = 0usize;
+        for region_index in order {
+            let region = &self.regions[region_index];
+            for row in &region.rows {
+                if checked % 32 == 0 && cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                checked += 1;
+                let row_texts: Vec<Option<&str>> = row
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(document, line)| line.and_then(|line| lines.get(document)?.get(line).copied()))
+                    .collect();
+                if row_texts.iter().all(|text| text.is_some() && *text == row_texts[0]) {
+                    continue;
+                }
+                let diff = match engine.char_diff(&row_texts, &self.options) {
+                    Ok(diff) => diff,
+                    Err(EngineError::Canceled) => return,
+                    Err(error) => {
+                        log::warn!("char diff: {error}; remaining lines are left unmarked");
+                        flush(&mut batch, &mut batch_rows, true, &mut on_chunk);
+                        return;
+                    }
+                };
+                if diff.runs.len() != row_texts.len() {
+                    log::warn!("char diff: {} lines for a row of {}; remaining lines are left unmarked", diff.runs.len(), row_texts.len());
+                    flush(&mut batch, &mut batch_rows, true, &mut on_chunk);
+                    return;
+                }
+                for (document, runs) in diff.runs.into_iter().enumerate() {
+                    if let (Some(line), Some(target)) = (row.lines[document].clone(), batch.get_mut(document)) {
+                        target.push((line, runs));
+                    }
+                }
+                batch_rows += 1;
+                if batch_rows >= CHAR_DIFF_CHUNK_ROWS {
+                    flush(&mut batch, &mut batch_rows, false, &mut on_chunk);
+                }
+            }
+        }
+        if !cancel.load(Ordering::Acquire) {
+            flush(&mut batch, &mut batch_rows, true, &mut on_chunk);
+        }
+    }
+}
+
 
 #[derive(Debug)]
 struct Source {
@@ -64,6 +238,8 @@ struct Output {
 #[derive(Debug)]
 pub struct Session {
     revision: u64,
+    /// Revision of the snapshot that produced the current comparison; unchanged by D edits.
+    comparison_revision: u64,
     sources: Vec<Source>,
     output: Option<Output>,
     options: ComparisonOptions,
@@ -73,6 +249,8 @@ pub struct Session {
     current: Option<usize>,
     /// Per source document, the character-level diff of its lines; recomputed with the comparison.
     char_diffs: Vec<LineCharRuns>,
+    /// True while character-level diffs for the current comparison are still being computed in the background.
+    char_diffs_pending: bool,
     /// The alignment marks and the alignments the comparison was computed with.
     alignments: AlignmentMarks,
 }
@@ -80,11 +258,11 @@ pub struct Session {
 impl Session {
     /// For a merge, every region is auto-resolved and D is built from the result. The first conflict is current, or the first difference when there are no conflicts.
     pub fn open(files: &OpenFiles, engine: &dyn ComparisonEngine) -> Result<Session, CoreError> {
-        run_sync(|job| Session::open_with_job(files, engine, job))
+        run_sync(|job| Session::open_with_job(files, engine, CharDiffMode::Inline, job))
     }
 
     /// Like `open`, checking `job` for cancellation and reporting progress.
-    pub fn open_with_job(files: &OpenFiles, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<Session, CoreError> {
+    pub fn open_with_job(files: &OpenFiles, engine: &dyn ComparisonEngine, char_diff_mode: CharDiffMode, job: &Job<'_>) -> Result<Session, CoreError> {
         job.check_canceled()?;
         if let Some(output) = files.output.as_deref()
             && output.is_dir()
@@ -111,7 +289,7 @@ impl Session {
         }
         let options = ComparisonOptions::default();
         let comparison = compare(&sources, engine, &options, &[], job)?;
-        let char_diffs = char_diffs(&sources, &comparison, engine, &options, job)?;
+        let (char_diffs, char_diffs_pending) = initial_char_diffs(&sources, &comparison, engine, &options, char_diff_mode, job)?;
         let (merge, output) = if files.is_merge() {
             let (merge, text) = Merge::with_output(comparison.regions, &source_lines(&sources));
             (
@@ -134,6 +312,7 @@ impl Session {
             .or_else(|| regions.iter().position(|region| merge::is_difference(&region.status)));
         Ok(Session {
             revision: 1,
+            comparison_revision: 1,
             sources,
             output,
             options,
@@ -141,8 +320,53 @@ impl Session {
             engine: engine.capabilities(),
             current,
             char_diffs,
+            char_diffs_pending,
             alignments: AlignmentMarks::default(),
         })
+    }
+
+    /// Builds a background character-level diff task when the current comparison deferred char diffs.
+    pub fn char_diff_work(&self, engine: &dyn ComparisonEngine) -> Option<CharDiffWork> {
+        if !self.char_diffs_pending || !engine.capabilities().char_diff {
+            return None;
+        }
+        Some(CharDiffWork {
+            snapshot_revision: Revision(self.comparison_revision.clone()),
+            documents: self.sources.iter().map(|source| source.document.clone()).collect(),
+            texts: self.sources.iter().map(|source| source.text.text.clone()).collect(),
+            line_ranges: self.sources.iter().map(|source| source.text.lines.clone()).collect(),
+            regions: self.merge.regions().to_vec(),
+            options: self.options.clone(),
+            current_region: self.current.clone(),
+        })
+    }
+
+    /// Merges a background character-level diff chunk into the session if it belongs to the current comparison.
+    pub fn apply_char_diffs(&mut self, update: &CharDiffsUpdate) {
+        if update.snapshot_revision != Revision(self.comparison_revision.clone()) {
+            return;
+        }
+        for (document, entries) in &update.documents {
+            let Some(index) = self.sources.iter().position(|source| source.document == *document) else {
+                continue;
+            };
+            let Some(target) = self.char_diffs.get_mut(index) else {
+                continue;
+            };
+            for (line, runs) in entries {
+                if let Some(slot) = target.lines.get_mut(line.clone()) {
+                    *slot = runs.clone();
+                }
+            }
+        }
+        if update.complete {
+            self.char_diffs_pending = false;
+        }
+    }
+
+    /// Advances `comparison_revision` to `revision` when resyncing a session that still has background char diffs pending.
+    pub fn sync_comparison_revision(&mut self) {
+        self.comparison_revision = self.revision.clone();
     }
 
     pub fn revision(&self) -> Revision {
@@ -184,11 +408,11 @@ impl Session {
 
     /// Replaces A, B or C with the file at `path` and recomputes the regions and rows. D is rebuilt from them, its choices and edits are dropped and its undo history starts over. The alignment marks and the applied alignments go too, since their lines moved. On failure the session is unchanged.
     pub fn load_source(&mut self, document: Document, path: &Path, engine: &dyn ComparisonEngine) -> Result<(), CoreError> {
-        run_sync(|job| self.load_source_with_job(document, path, engine, job))
+        run_sync(|job| self.load_source_with_job(document, path, engine, CharDiffMode::Inline, job))
     }
 
     /// Like `load_source`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
-    pub fn load_source_with_job(&mut self, document: Document, path: &Path, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<(), CoreError> {
+    pub fn load_source_with_job(&mut self, document: Document, path: &Path, engine: &dyn ComparisonEngine, char_diff_mode: CharDiffMode, job: &Job<'_>) -> Result<(), CoreError> {
         job.check_canceled()?;
         let index = self
             .sources
@@ -198,8 +422,8 @@ impl Session {
         let text = SourceText::load(path)?;
         let old_text = std::mem::replace(&mut self.sources[index].text, text);
         let result = compare(&self.sources, engine, &self.options, &[], job)
-            .and_then(|comparison| char_diffs(&self.sources, &comparison, engine, &self.options, job).map(|diffs| (comparison, diffs)));
-        let (comparison, diffs) = match result {
+            .and_then(|comparison| initial_char_diffs(&self.sources, &comparison, engine, &self.options, char_diff_mode, job).map(|(diffs, pending)| (comparison, diffs, pending)));
+        let (comparison, diffs, pending) = match result {
             Ok(done) => done,
             Err(error) => {
                 self.sources[index].text = old_text;
@@ -209,7 +433,7 @@ impl Session {
         self.sources[index].path = path.to_path_buf();
         self.sources[index].allow_missing = false;
         self.alignments.reset();
-        self.rebuild(comparison, diffs, engine);
+        self.rebuild(comparison, diffs, pending, engine);
         let eol = auto_eol(&self.sources);
         if let Some(output) = self.output.as_mut() {
             output.eol = eol;
@@ -219,11 +443,11 @@ impl Session {
 
     /// Reads every source document again from its path and recomputes the regions and rows, like `load_source` for all of them at once (see `Command::Reload`). Without `confirmed`, a D that holds choices or edits is refused. On failure the session is unchanged.
     pub fn reload(&mut self, confirmed: bool, engine: &dyn ComparisonEngine) -> Result<(), CoreError> {
-        run_sync(|job| self.reload_with_job(confirmed, engine, job))
+        run_sync(|job| self.reload_with_job(confirmed, engine, CharDiffMode::Inline, job))
     }
 
     /// Like `reload`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
-    pub fn reload_with_job(&mut self, confirmed: bool, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<(), CoreError> {
+    pub fn reload_with_job(&mut self, confirmed: bool, engine: &dyn ComparisonEngine, char_diff_mode: CharDiffMode, job: &Job<'_>) -> Result<(), CoreError> {
         job.check_canceled()?;
         if !confirmed && self.output.is_some() && self.merge.has_user_work() {
             return Err(CoreError::NeedsConfirmation);
@@ -241,8 +465,8 @@ impl Session {
             .map(|(source, text)| std::mem::replace(&mut source.text, text))
             .collect();
         let result = compare(&self.sources, engine, &self.options, &[], job)
-            .and_then(|comparison| char_diffs(&self.sources, &comparison, engine, &self.options, job).map(|diffs| (comparison, diffs)));
-        let (comparison, diffs) = match result {
+            .and_then(|comparison| initial_char_diffs(&self.sources, &comparison, engine, &self.options, char_diff_mode, job).map(|(diffs, pending)| (comparison, diffs, pending)));
+        let (comparison, diffs, pending) = match result {
             Ok(done) => done,
             Err(error) => {
                 for (source, text) in self.sources.iter_mut().zip(old_texts) {
@@ -252,7 +476,7 @@ impl Session {
             }
         };
         self.alignments.reset();
-        self.rebuild(comparison, diffs, engine);
+        self.rebuild(comparison, diffs, pending, engine);
         let eol = auto_eol(&self.sources);
         if let Some(output) = self.output.as_mut() {
             output.eol = eol;
@@ -262,11 +486,11 @@ impl Session {
 
     /// Recomputes the regions and rows with `options` and the applied alignments, and rebuilds D from them, like a reload. When only options of character-level diffs change, just those are recomputed, and D keeps its choices, edits and undo history. On failure the session is unchanged.
     pub fn set_comparison_options(&mut self, options: ComparisonOptions, engine: &dyn ComparisonEngine) -> Result<(), CoreError> {
-        run_sync(|job| self.set_comparison_options_with_job(options, engine, job))
+        run_sync(|job| self.set_comparison_options_with_job(options, engine, CharDiffMode::Inline, job))
     }
 
     /// Like `set_comparison_options`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
-    pub fn set_comparison_options_with_job(&mut self, options: ComparisonOptions, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<(), CoreError> {
+    pub fn set_comparison_options_with_job(&mut self, options: ComparisonOptions, engine: &dyn ComparisonEngine, char_diff_mode: CharDiffMode, job: &Job<'_>) -> Result<(), CoreError> {
         job.check_canceled()?;
         let only_char_diffs = ComparisonOptions {
             ignore_whitespace: options.ignore_whitespace.clone(),
@@ -276,15 +500,18 @@ impl Session {
             let comparison = Comparison {
                 regions: self.merge.regions().to_vec(),
             };
-            self.char_diffs = char_diffs(&self.sources, &comparison, engine, &options, job)?;
+            let (diffs, pending) = initial_char_diffs(&self.sources, &comparison, engine, &options, char_diff_mode, job)?;
+            self.char_diffs = diffs;
+            self.char_diffs_pending = pending;
             self.options = options;
             self.revision += 1;
+            self.comparison_revision = self.revision.clone();
             return Ok(());
         }
         let comparison = compare(&self.sources, engine, &options, self.alignments.applied(), job)?;
-        let diffs = char_diffs(&self.sources, &comparison, engine, &options, job)?;
+        let (diffs, pending) = initial_char_diffs(&self.sources, &comparison, engine, &options, char_diff_mode, job)?;
         self.options = options;
-        self.rebuild(comparison, diffs, engine);
+        self.rebuild(comparison, diffs, pending, engine);
         Ok(())
     }
 
@@ -390,11 +617,11 @@ impl Session {
 
     /// Compares again with the alignments the marks give (see `Command::ApplyAlignments`), rebuilding D like a reload. Returns whether anything changed: `false` when the marks give the alignments already applied. Without `confirmed`, a D that holds choices or edits is refused. On failure the session is unchanged.
     pub fn apply_alignments(&mut self, confirmed: bool, engine: &dyn ComparisonEngine) -> Result<bool, CoreError> {
-        run_sync(|job| self.apply_alignments_with_job(confirmed, engine, job))
+        run_sync(|job| self.apply_alignments_with_job(confirmed, engine, CharDiffMode::Inline, job))
     }
 
     /// Like `apply_alignments`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
-    pub fn apply_alignments_with_job(&mut self, confirmed: bool, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<bool, CoreError> {
+    pub fn apply_alignments_with_job(&mut self, confirmed: bool, engine: &dyn ComparisonEngine, char_diff_mode: CharDiffMode, job: &Job<'_>) -> Result<bool, CoreError> {
         job.check_canceled()?;
         let alignments = self.alignments.to_apply(&self.line_counts())?;
         if alignments == self.alignments.applied() {
@@ -404,10 +631,10 @@ impl Session {
             return Err(CoreError::NeedsConfirmation);
         }
         let comparison = compare(&self.sources, engine, &self.options, &alignments, job)?;
-        let diffs = char_diffs(&self.sources, &comparison, engine, &self.options, job)?;
+        let (diffs, pending) = initial_char_diffs(&self.sources, &comparison, engine, &self.options, char_diff_mode, job)?;
         log::info!("alignment: applied {} alignments", alignments.len());
         self.alignments.set_applied(alignments);
-        self.rebuild(comparison, diffs, engine);
+        self.rebuild(comparison, diffs, pending, engine);
         Ok(true)
     }
 
@@ -538,11 +765,11 @@ impl Session {
 
     /// Replaces the heuristic marks with `alignments`, or with `within` only the ones nested inside that alignment, and applies all marks (see `Command::ApplyHeuristicAlignments`). Returns whether the comparison changed; when it did not, the marks may still have. On failure the marks are unchanged.
     pub fn apply_heuristic_alignments(&mut self, alignments: &[Vec<Range<usize>>], within: Option<u32>, confirmed: bool, engine: &dyn ComparisonEngine) -> Result<bool, CoreError> {
-        run_sync(|job| self.apply_heuristic_alignments_with_job(alignments, within, confirmed, engine, job))
+        run_sync(|job| self.apply_heuristic_alignments_with_job(alignments, within, confirmed, engine, CharDiffMode::Inline, job))
     }
 
     /// Like `apply_heuristic_alignments`, checking `job` for cancellation and reporting progress. On failure or cancellation the marks and session are unchanged.
-    pub fn apply_heuristic_alignments_with_job(&mut self, alignments: &[Vec<Range<usize>>], within: Option<u32>, confirmed: bool, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<bool, CoreError> {
+    pub fn apply_heuristic_alignments_with_job(&mut self, alignments: &[Vec<Range<usize>>], within: Option<u32>, confirmed: bool, engine: &dyn ComparisonEngine, char_diff_mode: CharDiffMode, job: &Job<'_>) -> Result<bool, CoreError> {
         job.check_canceled()?;
         let saved = self.alignments.clone();
         let line_counts = self.line_counts();
@@ -550,7 +777,7 @@ impl Session {
             Some(number) => self.alignments.replace_heuristic_within(alignments, &line_counts, number),
             None => self.alignments.replace_heuristic(alignments, &line_counts),
         };
-        let result = replaced.and_then(|_| self.apply_alignments_with_job(confirmed, engine, job));
+        let result = replaced.and_then(|_| self.apply_alignments_with_job(confirmed, engine, char_diff_mode, job));
         if result.is_err() {
             self.alignments = saved;
         }
@@ -576,10 +803,11 @@ impl Session {
     }
 
     /// Takes a new comparison: D is rebuilt from its regions, its choices and edits are dropped and its undo history starts over.
-    fn rebuild(&mut self, comparison: Comparison, char_diffs: Vec<LineCharRuns>, engine: &dyn ComparisonEngine) {
+    fn rebuild(&mut self, comparison: Comparison, char_diffs: Vec<LineCharRuns>, char_diffs_pending: bool, engine: &dyn ComparisonEngine) {
         self.engine = engine.capabilities();
         self.current = None;
         self.char_diffs = char_diffs;
+        self.char_diffs_pending = char_diffs_pending;
         match self.output.as_mut() {
             Some(output) => {
                 let (merge, text) = Merge::with_output(comparison.regions, &source_lines(&self.sources));
@@ -591,6 +819,7 @@ impl Session {
             None => self.merge = Merge::without_output(comparison.regions),
         }
         self.revision += 1;
+        self.comparison_revision = self.revision.clone();
     }
 
     /// A hand edit of D. The regions it touches become one edited region; several are joined, and `engine` classifies the result.
@@ -1099,6 +1328,59 @@ fn compare(sources: &[Source], engine: &dyn ComparisonEngine, options: &Comparis
     let comparison = run_comparison(engine, &input, job)?;
     log::info!("compare: {} regions with {}", comparison.regions.len(), engine.capabilities().id);
     Ok(comparison)
+}
+
+
+fn unmarked_char_diffs(sources: &[Source]) -> Vec<LineCharRuns> {
+    sources
+        .iter()
+        .map(|source| LineCharRuns {
+            lines: vec![Vec::new(); source.text.lines.len()],
+        })
+        .collect()
+}
+
+
+fn differing_row_count(regions: &[Region]) -> usize {
+    regions
+        .iter()
+        .filter(|region| !matches!(region.status, RegionStatus::Diff(HunkChange::Unchanged) | RegionStatus::Merge(MergeStatus::Unchanged)))
+        .map(|region| region.rows.len())
+        .sum()
+}
+
+
+fn region_priority_order(count: usize, start: Option<usize>) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let center = start.unwrap_or(0).min(count - 1);
+    let mut order = Vec::with_capacity(count);
+    order.push(center);
+    for offset in 1..count {
+        if center + offset < count {
+            order.push(center + offset);
+        }
+        if offset <= center {
+            order.push(center - offset);
+        }
+    }
+    order
+}
+
+
+fn initial_char_diffs(
+    sources: &[Source],
+    comparison: &Comparison,
+    engine: &dyn ComparisonEngine,
+    options: &ComparisonOptions,
+    mode: CharDiffMode,
+    job: &Job<'_>,
+) -> Result<(Vec<LineCharRuns>, bool), CoreError> {
+    if mode == CharDiffMode::Lazy && engine.capabilities().char_diff && differing_row_count(&comparison.regions) > INLINE_CHAR_DIFF_ROWS {
+        return Ok((unmarked_char_diffs(sources), true));
+    }
+    Ok((char_diffs(sources, comparison, engine, options, job)?, false))
 }
 
 

@@ -229,6 +229,18 @@ impl LineSyntaxSpans {
 }
 
 
+/// Incremental character-level diffs computed in the background for a large comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharDiffsUpdate {
+    /// Revision of the snapshot whose comparison these character-level diffs belong to.
+    pub snapshot_revision: Revision,
+    /// Per source document, `(line_index, runs)` entries to merge into its character-level diffs.
+    pub documents: Vec<(Document, Vec<(usize, Vec<CharRun>)>)>,
+    /// True on the final update for this comparison.
+    pub complete: bool,
+}
+
+
 /// The answer to `FindSyntaxHighlights`: per document, the syntax spans of its lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxHighlights {
@@ -426,6 +438,7 @@ pub enum Event {
     FoldRanges(FoldRanges),
     SyntaxHighlights(SyntaxHighlights),
     Progress(JobProgress),
+    CharDiffs(CharDiffsUpdate),
 }
 
 /// The current region changed by navigation. It does not change the revision: `revision` is the one `region` refers to. Changes of D also make their region current, without this event.

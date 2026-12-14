@@ -1448,7 +1448,7 @@ Shortcut: {}", link.display()),
     }
 
     fn handle_message(&mut self, ctx: &egui::Context, message: HostMessage) {
-        if !matches!(message, HostMessage::Event(Event::Progress(_))) {
+        if !matches!(message, HostMessage::Event(Event::Progress(_) | Event::CharDiffs(_))) {
             self.tab.panes.find.stale = true;
         }
         match message {
@@ -1586,6 +1586,11 @@ Shortcut: {}", link.display()),
             HostMessage::Event(Event::Progress(progress)) => {
                 if progress.cause.as_ref().is_none_or(|id| self.tab.pending.contains_key(id)) {
                     self.tab.active_job = Some(progress);
+                }
+            }
+            HostMessage::Event(Event::CharDiffs(update)) => {
+                if let Some(mirror) = self.tab.mirror.as_mut() {
+                    mirror.apply_char_diffs(update);
                 }
             }
             HostMessage::Response(Response { id, result }) => self.handle_response(ctx, id, result),

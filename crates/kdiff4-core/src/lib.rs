@@ -19,5 +19,5 @@ pub use builtin_engine::{BUILTIN_ENGINE_ID, BuiltinEngine};
 pub use engine_registry::EngineRegistry;
 pub use error::CoreError;
 pub use host::{run_host, run_host_with_registry, spawn_host, spawn_host_with_registry};
-pub use session::Session;
+pub use session::{INLINE_CHAR_DIFF_ROWS, Session};
 pub use text::{SourceText, split_lines};

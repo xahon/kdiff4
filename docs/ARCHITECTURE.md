@@ -32,7 +32,7 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 
 | Crate | File | Responsibility |
 |---|---|---|
-| protocol | `messages.rs` | the message vocabulary: commands (including cancel), responses, events (progress, snapshot, delta and its changes, current region, heuristic proposal, fold ranges, syntax highlights) and the small types both sides share, such as document, labels, EOL style, revision, navigation, job progress and protocol error |
+| protocol | `messages.rs` | the message vocabulary: commands (including cancel), responses, events (progress, snapshot, delta and its changes, incremental char diffs, current region, heuristic proposal, fold ranges, syntax highlights) and the small types both sides share, such as document, labels, EOL style, revision, navigation, job progress and protocol error |
 | protocol | `transport.rs` | the client, host endpoint, cloneable host sender, and the in-process transport, with the waker that tells a front end a message arrived |
 | protocol | `engine/mod.rs` | the comparison engine interface, its input and result types, the cancel and progress handle, engine errors, and the single entry point the host compares through |
 | protocol | `engine/alignment.rs` | validation of manual alignments and the segmentation helper |
@@ -49,7 +49,7 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | core | `heuristics/matching.rs` | pairing entities across documents in stages (equal signature, unique name, similar signature and body), keeping overloads apart, pairing 3 documents through A and anchoring an entity one document lacks between its neighbors, then pairing the children of every pair the same way, with the blocks kept in order |
 | core | `merge.rs` | the merge state: regions with their choices, auto-resolve, building D from choices, which regions an edit touches, joining regions, which regions are differences and conflicts |
 | core | `undo.rs` | D's undo steps, each with the merge change it made, and the saved/modified tracking |
-| core | `host.rs` | the host thread: owns the engine registry, runs heavy load/compare/heuristic/folding/syntax commands on a cancelable worker thread that streams throttled `Event::Progress` updates while keeping `Command::Cancel` responsive and queueing subsequent requests in order, and runs fast commands inline |
+| core | `host.rs` | the host thread: owns the engine registry, runs heavy load/compare/heuristic/folding/syntax commands on a cancelable worker thread that streams throttled `Event::Progress` updates while keeping `Command::Cancel` responsive and queueing subsequent requests in order, streams background character-level diffs (`Event::CharDiffs`) for large comparisons after sending `Snapshot`, and runs fast commands inline |
 | core | `normalizer.rs` | turns the lines of all source documents into tokens |
 | core | `error.rs` | core's errors and their conversion to protocol errors |
 | core | `builtin_engine.rs` | the built-in engine: rows, regions and statuses on top of `imara-diff`, and the character-level diffs of a row |
@@ -603,7 +603,7 @@ All communication between the engine and anything else goes through this crate: 
 - The current region belongs to the session, so navigation is the same for every client and can be driven from outside, as automation would. Navigation commands move it, and the host broadcasts it in a current-region event, which names the revision its region index refers to but does not change it, so an edit in flight stays valid. A change of D makes its first region current without an event, so undoing a choice makes that region current again. Navigation is not an undo step. Every client follows the event: the GUI jumps there whoever moved it.
 - Front ends render from the mirror only and never compute diffs, alignment or merge results themselves. View state (scroll position, cursor, selection, focus) stays in the front end.
 - Typing in D: the client applies the edit to its mirror at once and sends it as a command tagged with the revision it was based on. The host is the authority. The delta caused by an accepted edit carries the request id, so the client does not apply it twice; a rejected edit makes the client drop its local change and resync. One editing client per session in v1.
-- Character-level diffs come with the snapshot and stay in the mirror until the next one.
+- Character-level diffs come inline with the snapshot for comparisons up to `INLINE_CHAR_DIFF_ROWS` (256) differing rows. Larger comparisons send the snapshot immediately with unmarked lines and stream incremental `Event::CharDiffs` chunks from a cancelable background worker (prioritizing regions around `current_region` first); chunks are tagged with the snapshot's revision so stale updates from a superseded comparison are ignored while edits to D keep receiving updates. The host also merges completed chunks into `Session` so `Command::Resync` gets them.
 
 ### Threading and cancellation
 

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use kdiff4_protocol::engine::{Comparison, ComparisonOptions, HunkChange, MergeStatus, Region, RegionStatus};
 use kdiff4_protocol::{
-    Alignments, Change, Choice, CurrentRegion, Delta, Document, DocumentText, EolChoice, FoldRanges, LineCharRuns, LineSyntaxSpans, MergeUpdate, OutputEdit, RegionMerge, RequestId, Revision,
-    Snapshot, SyntaxHighlights,
+    Alignments, Change, CharDiffsUpdate, Choice, CurrentRegion, Delta, Document, DocumentText, EolChoice, FoldRanges, LineCharRuns, LineSyntaxSpans, MergeUpdate, OutputEdit, RegionMerge, RequestId,
+    Revision, Snapshot, SyntaxHighlights,
 };
 
 use crate::editing::{self, Edit, Lines};
@@ -85,6 +85,8 @@ fn differs(region: &Region) -> bool {
 #[derive(Debug, Clone)]
 pub struct Mirror {
     revision: Revision,
+    /// Revision of the snapshot that built this comparison; unchanged by D deltas, used to match incremental `Event::CharDiffs` updates.
+    snapshot_revision: Revision,
     documents: Vec<DocumentText>,
     output: Option<OutputMirror>,
     comparison: Comparison,
@@ -131,6 +133,7 @@ impl Mirror {
             }
         });
         let mut mirror = Mirror {
+            snapshot_revision: snapshot.revision.clone(),
             revision: snapshot.revision,
             documents: snapshot.documents,
             output,
@@ -216,6 +219,37 @@ impl Mirror {
             .iter()
             .position(|text| text.document == document)
             .and_then(|index| self.char_diffs.get(index))
+    }
+
+    /// Merges an incremental background character-level diff chunk when it matches the current comparison's snapshot revision. Returns `true` if accepted.
+    pub fn apply_char_diffs(&mut self, update: CharDiffsUpdate) -> bool {
+        if update.snapshot_revision != self.snapshot_revision {
+            return false;
+        }
+        let mut changed = false;
+        for (document, entries) in update.documents {
+            let Some(index) = self.documents.iter().position(|text| text.document == document) else {
+                continue;
+            };
+            let line_count = self.documents[index].lines.len();
+            if self.char_diffs.len() <= index {
+                self.char_diffs.resize_with(self.documents.len(), || LineCharRuns { lines: Vec::new() });
+            }
+            if self.char_diffs[index].lines.len() < line_count {
+                self.char_diffs[index].lines.resize_with(line_count, Vec::new);
+            }
+            let target = &mut self.char_diffs[index];
+            for (line, runs) in entries {
+                if let Some(slot) = target.lines.get_mut(line) {
+                    *slot = runs;
+                    changed = true;
+                }
+            }
+        }
+        if changed && self.options.ignore_whitespace {
+            self.refresh_rows();
+        }
+        true
     }
 
     /// The rows `document`'s pane shows, with its folds folded.
@@ -1618,5 +1652,64 @@ mod tests {
         assert_eq!(merge.edge_conflict(false), Some(2), "resolved conflict still counts as a conflict");
         assert_eq!(merge.conflict_from(Some(1), true), Some(2));
         assert_eq!(merge.conflict_from(Some(2), false), Some(1));
+    }
+
+
+    #[test]
+    fn apply_char_diffs_merges_updates_for_matching_snapshot_and_ignores_stale_ones() {
+        use kdiff4_protocol::engine::CharRun;
+
+        let snapshot = Snapshot {
+            revision: Revision(3),
+            documents: vec![
+                DocumentText {
+                    document: Document::A,
+                    path: PathBuf::from("a.txt"),
+                    label: None,
+                    eol: Some(kdiff4_protocol::EolStyle::Lf),
+                    text: "alpha\nbeta\n".to_string(),
+                    lines: vec![0..5, 6..10],
+                    allow_missing: false,
+                },
+                DocumentText {
+                    document: Document::B,
+                    path: PathBuf::from("b.txt"),
+                    label: None,
+                    eol: Some(kdiff4_protocol::EolStyle::Lf),
+                    text: "alpha\ngamma\n".to_string(),
+                    lines: vec![0..5, 6..11],
+                    allow_missing: false,
+                },
+            ],
+            output: None,
+            comparison: Comparison::default(),
+            engine: kdiff4_protocol::engine::EngineCapabilities {
+                char_diff: true,
+                ..kdiff4_protocol::engine::EngineCapabilities::default()
+            },
+            merge: Vec::new(),
+            options: ComparisonOptions::default(),
+            current_region: None,
+            char_diffs: vec![LineCharRuns { lines: vec![Vec::new(); 2] }, LineCharRuns { lines: vec![Vec::new(); 2] }],
+            alignments: Alignments::default(),
+        };
+        let mut mirror = Mirror::from_snapshot(snapshot, false);
+        let run = CharRun {
+            columns: 0..4,
+            same_in: vec![true, false],
+        };
+        assert!(!mirror.apply_char_diffs(CharDiffsUpdate {
+            snapshot_revision: Revision(2),
+            documents: vec![(Document::A, vec![(1, vec![run.clone()])])],
+            complete: true,
+        }));
+        assert!(mirror.char_diffs(Document::A).unwrap().line(1).is_empty());
+
+        assert!(mirror.apply_char_diffs(CharDiffsUpdate {
+            snapshot_revision: Revision(3),
+            documents: vec![(Document::A, vec![(1, vec![run.clone()])])],
+            complete: true,
+        }));
+        assert_eq!(mirror.char_diffs(Document::A).unwrap().line(1), &[run]);
     }
 }
