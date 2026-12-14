@@ -43,7 +43,7 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | core | `session.rs` | one open comparison: the sources, their regions and rows, D and its history, the comparison options, the alignment marks, the current region, the revision, and load, compare, apply alignments, merge ops (choices and edits), navigation, undo and save |
 | core | `alignment_marks.rs` | the alignment marks: numbering, the checks on marking, renumbering with swap, which numbers give alignments and the errors that name the user's numbers, the display order of the alignments, where an inset could be shown and which documents move its hunk, each mark's status, and the alignments the comparison was last computed with |
 | core | `heuristics/mod.rs` | Heuristics Alignment: finding the entities of every source document, limiting them to the inside of an alignment for a scoped run, pairing them and naming the pairs, and the function around a line for marking it |
-| core | `heuristics/extract.rs` | the extractor: parsing a document with tree-sitter (C and C++ for now; C falls back to the C++ grammar for headers that hold C++), and turning functions, methods, types and (when asked) the blocks inside functions into a tree of entities with their name, signature, lines with the comments right above them, body and children |
+| core | `heuristics/extract.rs` | the extractor: parsing a document with tree-sitter (C, C++, CUDA, Rust, Python, JavaScript, TypeScript/TSX, Go, Java and C#; C falls back to C++ and TypeScript falls back to TSX), and turning functions, methods, types and (when asked) the blocks inside functions into a tree of entities with their name, signature, lines with the comments right above them, body and children |
 | core | `folding.rs` | the fold ranges of a document: the functions, methods, types and blocks the extractor finds, each from the line its signature ends on, and for languages it can't parse the lines below a line that are more indented |
 | core | `heuristics/matching.rs` | pairing entities across documents in stages (equal signature, unique name, similar signature and body), keeping overloads apart, pairing 3 documents through A and anchoring an entity one document lacks between its neighbors, then pairing the children of every pair the same way, with the blocks kept in order |
 | core | `merge.rs` | the merge state: regions with their choices, auto-resolve, building D from choices, which regions an edit touches, joining regions, which regions are differences and conflicts |
@@ -123,7 +123,7 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | File dialogs | `rfd` | gui |
 | Update check and download | `ureq` (rustls), `semver`, `serde_json` | gui |
 | Release notes display | `egui_commonmark` | gui |
-| Code structure for Heuristics Alignment | `tree-sitter`, `tree-sitter-c`, `tree-sitter-cpp` | core |
+| Code structure for Heuristics Alignment and folding | `tree-sitter`, `tree-sitter-c`, `tree-sitter-cpp`, `tree-sitter-rust`, `tree-sitter-python`, `tree-sitter-javascript`, `tree-sitter-typescript`, `tree-sitter-go`, `tree-sitter-java`, `tree-sitter-c-sharp` | core |
 | Font discovery and monospace detection | `fontique`, `skrifa` | gui |
 | CLI | `clap` | bin |
 | Log output | `flexi_logger` | bin |
@@ -498,7 +498,7 @@ Heuristics Alignment creates nested alignments for the entities inside paired en
 
 Marking every function of three documents by hand to merge moved code is slow. Heuristics Alignment does it: it finds the entities of every source document, pairs them across the documents, then the entities inside each pair, and marks each pair as one alignment, nested in the alignment of the pair that holds it. Where a document moved an entity, its alignment is an inset and the hunks are exchanged as described above.
 
-**Entities.** The extractor parses each document with the grammar of the session's language, the one the language selector shows (C, C++ and CUDA for now; a C document that does not parse cleanly as C is parsed as C++, since `.h` files often hold C++). It finds:
+**Entities.** The extractor parses each document with the grammar of the session's language, the one the language selector shows (C, C++, CUDA, Rust, Python, JavaScript, TypeScript, Go, Java and C#; a C document that does not parse cleanly as C falls back to C++ since `.h` files often hold C++, and a TypeScript document that does not parse cleanly as TypeScript falls back to TSX). It finds:
 
 - functions: function definitions with a body, outside types;
 - methods: function definitions inside a type, or with a qualified name such as `Widget::draw`;

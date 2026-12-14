@@ -187,6 +187,17 @@ int add(int a, int b) {
 
 
     #[test]
+    fn function_at_works_for_rust_and_python() {
+        let rust = "/// Adds.\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+        assert_eq!(function("Rust", rust, 0).unwrap(), Some(0..4));
+        assert_eq!(function("Rust", rust, 2).unwrap(), Some(0..4));
+        let python = "@staticmethod\ndef greet():\n    return 'hi'\n";
+        assert_eq!(function("Python", python, 0).unwrap(), Some(0..3));
+        assert_eq!(function("Python", python, 2).unwrap(), Some(0..3));
+    }
+
+
+    #[test]
     fn a_language_the_extractor_cannot_parse_is_rejected() {
         assert!(matches!(function("Plain Text", "x
 ", 0), Err(CoreError::UnsupportedLanguage { .. })));

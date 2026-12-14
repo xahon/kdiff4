@@ -583,6 +583,39 @@ fn heuristics_alignment_inside_an_alignment_that_is_not_applied_fails() {
 
 
 #[test]
+fn heuristics_alignment_merges_moved_and_changed_rust_functions_cleanly() {
+    let (mut client, host) = start();
+    open(&mut client, "moved_and_changed_rs");
+    let proposal = propose(&mut client, "Rust", HeuristicOptions::default());
+    assert_eq!(proposal.found, vec![8, 8, 8]);
+    assert_eq!(proposal.matches.len(), 8);
+    assert!(proposal.matches.iter().any(|found| found.moved));
+    let parts: Vec<Vec<std::ops::Range<usize>>> = proposal.matches.iter().map(|found| found.parts.clone()).collect();
+    let applied = run(&mut client, Command::ApplyHeuristicAlignments { alignments: parts, confirmed: false, within: None }).expect("Test: apply answers with a snapshot");
+    assert_eq!(
+        counts(&applied),
+        Counts {
+            differences: 3,
+            conflicts: 0,
+            unresolved: 0
+        }
+    );
+    let merged = applied.output.as_ref().expect("Test: merge has output").text.as_str();
+    assert!(merged.contains("unwrap_or_default()"), "Right's change inside moved Inventory::count should survive");
+    assert!(merged.contains("split_once(':')"), "Left's change inside moved parse_line should survive");
+    assert!(merged.contains("to_lowercase()"), "Right's change inside moved parse_line should survive");
+    for source in &applied.documents {
+        let base = resync(&mut client).revision;
+        run(&mut client, Command::ChooseEverywhere { base, document: source.document.clone(), confirmed: true });
+        assert_eq!(resync(&mut client).output.as_ref().expect("Test: merge has output").text, as_output(source));
+    }
+
+    drop(client);
+    host.join().unwrap();
+}
+
+
+#[test]
 fn heuristics_alignment_refuses_languages_it_can_not_parse() {
     let (mut client, host) = start();
     open(&mut client, "moved_and_changed_cpp");

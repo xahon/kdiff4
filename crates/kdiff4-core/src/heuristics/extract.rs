@@ -3,13 +3,41 @@ use std::ops::Range;
 use kdiff4_protocol::{EntityKind, Extractor};
 use tree_sitter::{Language, Node, Parser, Tree};
 
-const TYPE_KINDS: &[&str] = &["class_specifier", "struct_specifier", "union_specifier", "enum_specifier"];
-/// Nodes that wrap an entity without adding anything but its own lines: a template header, or the declaration or typedef of a type.
-/// The statements that are blocks inside a function.
-const BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "for_range_loop", "while_statement", "do_statement", "switch_statement", "case_statement", "try_statement"];
 /// A block spans at least this many lines, from its header to its closing line; smaller ones are not aligned.
 const MIN_BLOCK_LINES: usize = 3;
-const WRAPPERS: &[&str] = &["template_declaration", "declaration", "type_definition", "field_declaration"];
+
+const C_TYPE_KINDS: &[&str] = &["class_specifier", "struct_specifier", "union_specifier", "enum_specifier"];
+const C_BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "for_range_loop", "while_statement", "do_statement", "switch_statement", "case_statement", "try_statement"];
+const C_WRAPPERS: &[&str] = &["template_declaration", "declaration", "type_definition", "field_declaration"];
+
+const RUST_TYPE_KINDS: &[&str] = &["struct_item", "enum_item", "union_item", "trait_item", "impl_item"];
+const RUST_BLOCK_KINDS: &[&str] = &["if_expression", "for_expression", "while_expression", "loop_expression", "match_expression", "match_arm", "unsafe_block", "async_block", "try_block", "const_block"];
+
+const PYTHON_BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "while_statement", "with_statement", "try_statement", "match_statement", "case_clause"];
+
+const JS_TYPE_KINDS: &[&str] = &["class_declaration", "abstract_class_declaration", "class", "interface_declaration", "enum_declaration"];
+const JS_BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "for_in_statement", "while_statement", "do_statement", "switch_statement", "switch_case", "switch_default", "try_statement", "with_statement"];
+
+const GO_BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "expression_switch_statement", "type_switch_statement", "select_statement", "expression_case", "type_case", "communication_case", "default_case"];
+
+const JAVA_TYPE_KINDS: &[&str] = &["class_declaration", "interface_declaration", "enum_declaration", "record_declaration", "annotation_type_declaration"];
+const JAVA_BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "enhanced_for_statement", "while_statement", "do_statement", "switch_expression", "switch_block_statement_group", "switch_rule", "try_statement", "try_with_resources_statement", "synchronized_statement"];
+
+const CSHARP_TYPE_KINDS: &[&str] = &["class_declaration", "struct_declaration", "interface_declaration", "record_declaration", "enum_declaration"];
+const CSHARP_BLOCK_KINDS: &[&str] = &["if_statement", "for_statement", "foreach_statement", "while_statement", "do_statement", "switch_statement", "switch_section", "try_statement", "using_statement", "lock_statement", "fixed_statement", "checked_statement", "unsafe_statement"];
+
+
+/// Language family for AST walking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    CFamily,
+    Rust,
+    Python,
+    JavaScript,
+    Go,
+    Java,
+    CSharp,
+}
 
 
 /// A function, method, type or block found in one document.
@@ -47,11 +75,21 @@ pub fn extract(extractor: Extractor, language: &str, text: &str, lines: &[Range<
 }
 
 
-/// The grammars to try for `language`, best first. A C header may hold C++, so C falls back to the C++ grammar.
-fn grammars(language: &str) -> Vec<Language> {
+/// The grammars to try for `language`, best first. A C header may hold C++, and a TypeScript file may hold TSX, so each falls back when the first grammar sees errors.
+fn grammars(language: &str) -> Vec<(Language, Lang)> {
     match language {
-        "C" => vec![tree_sitter_c::LANGUAGE.into(), tree_sitter_cpp::LANGUAGE.into()],
-        "C++" | "CUDA" => vec![tree_sitter_cpp::LANGUAGE.into()],
+        "C" => vec![(tree_sitter_c::LANGUAGE.into(), Lang::CFamily), (tree_sitter_cpp::LANGUAGE.into(), Lang::CFamily)],
+        "C++" | "CUDA" => vec![(tree_sitter_cpp::LANGUAGE.into(), Lang::CFamily)],
+        "Rust" => vec![(tree_sitter_rust::LANGUAGE.into(), Lang::Rust)],
+        "Python" => vec![(tree_sitter_python::LANGUAGE.into(), Lang::Python)],
+        "JavaScript" => vec![(tree_sitter_javascript::LANGUAGE.into(), Lang::JavaScript)],
+        "TypeScript" => vec![
+            (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), Lang::JavaScript),
+            (tree_sitter_typescript::LANGUAGE_TSX.into(), Lang::JavaScript),
+        ],
+        "Go" => vec![(tree_sitter_go::LANGUAGE.into(), Lang::Go)],
+        "Java" => vec![(tree_sitter_java::LANGUAGE.into(), Lang::Java)],
+        "C#" => vec![(tree_sitter_c_sharp::LANGUAGE.into(), Lang::CSharp)],
         _ => Vec::new(),
     }
 }
@@ -62,8 +100,8 @@ fn extract_tree_sitter(language: &str, text: &str, lines: &[Range<usize>], kinds
     if grammars.is_empty() {
         return None;
     }
-    let mut best: Option<Tree> = None;
-    for grammar in grammars.iter() {
+    let mut best: Option<(Tree, Lang)> = None;
+    for (grammar, lang) in grammars.iter() {
         let mut parser = Parser::new();
         if parser.set_language(grammar).is_err() {
             log::warn!("heuristics: the tree-sitter grammar for {language} does not fit the tree-sitter library");
@@ -73,17 +111,18 @@ fn extract_tree_sitter(language: &str, text: &str, lines: &[Range<usize>], kinds
             continue;
         };
         let clean = !tree.root_node().has_error();
-        if best.as_ref().is_none_or(|best| error_count(tree.root_node()) < error_count(best.root_node())) {
-            best = Some(tree);
+        if best.as_ref().is_none_or(|(best, _)| error_count(tree.root_node()) < error_count(best.root_node())) {
+            best = Some((tree, lang.clone()));
         }
         if clean {
             break;
         }
     }
-    let Some(tree) = best else {
+    let Some((tree, lang)) = best else {
         return Some(Vec::new());
     };
     let walker = Walker {
+        lang,
         text,
         lines,
         kinds,
@@ -103,23 +142,55 @@ fn error_count(node: Node) -> usize {
 
 
 struct Walker<'a> {
+    lang: Lang,
     text: &'a str,
     lines: &'a [Range<usize>],
     kinds: &'a [EntityKind],
 }
 
+
 impl Walker<'_> {
     fn visit_children(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
         let mut cursor = node.walk();
         let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        children.into_iter().flat_map(|child| self.visit(child, scope, in_type)).collect()
+        let mut current_scope = scope.to_string();
+        let mut entities = Vec::new();
+        for child in children {
+            if self.lang == Lang::CSharp && child.kind() == "file_scoped_namespace_declaration" {
+                let name = child
+                    .child_by_field_name("name")
+                    .map(|name| self.normalized(name.start_byte(), name.end_byte(), &[]))
+                    .unwrap_or_default();
+                current_scope = qualify(scope, &name);
+                entities.extend(self.visit_children(child, &current_scope, false));
+                continue;
+            }
+            entities.extend(self.visit(child, &current_scope, in_type));
+        }
+        entities
     }
 
 
     fn visit(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+        if self.is_skipped_leaf(node.kind()) {
+            return Vec::new();
+        }
+        match self.lang {
+            Lang::CFamily => self.visit_c(node, scope, in_type),
+            Lang::Rust => self.visit_rust(node, scope, in_type),
+            Lang::Python => self.visit_python(node, scope, in_type),
+            Lang::JavaScript => self.visit_js(node, scope, in_type),
+            Lang::Go => self.visit_go(node, scope, in_type),
+            Lang::Java => self.visit_java(node, scope, in_type),
+            Lang::CSharp => self.visit_csharp(node, scope, in_type),
+        }
+    }
+
+
+    fn visit_c(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
         match node.kind() {
-            "function_definition" => self.function(node, scope, in_type),
-            kind if TYPE_KINDS.contains(&kind) => self.type_entity(node, scope),
+            "function_definition" => self.c_function(node, scope, in_type),
+            kind if C_TYPE_KINDS.contains(&kind) => self.c_type_entity(node, scope),
             "namespace_definition" => {
                 let name = node.child_by_field_name("name").map(|name| self.normalized(name.start_byte(), name.end_byte(), &[])).unwrap_or_default();
                 match node.child_by_field_name("body") {
@@ -127,17 +198,104 @@ impl Walker<'_> {
                     None => Vec::new(),
                 }
             }
-            "compound_statement" | "comment" | "string_literal" | "raw_string_literal" => Vec::new(),
+            "compound_statement" => Vec::new(),
             _ => self.visit_children(node, scope, in_type),
         }
     }
 
 
-    fn function(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+    fn visit_rust(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+        match node.kind() {
+            "function_item" => self.named_function(node, scope, in_type),
+            "macro_definition" => self.rust_macro(node, scope),
+            kind if RUST_TYPE_KINDS.contains(&kind) => self.rust_type_entity(node, scope),
+            "mod_item" => {
+                let name = node.child_by_field_name("name").map(|name| self.normalized(name.start_byte(), name.end_byte(), &[])).unwrap_or_default();
+                match node.child_by_field_name("body") {
+                    Some(body) => self.visit_children(body, &qualify(scope, &name), false),
+                    None => Vec::new(),
+                }
+            }
+            "block" => Vec::new(),
+            _ => self.visit_children(node, scope, in_type),
+        }
+    }
+
+
+    fn visit_python(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+        match node.kind() {
+            "function_definition" => self.named_function(node, scope, in_type),
+            "class_definition" => self.standard_type_entity(node, scope, true),
+            _ => self.visit_children(node, scope, in_type),
+        }
+    }
+
+
+    fn visit_js(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+        match node.kind() {
+            "function_declaration" | "generator_function_declaration" => self.named_function(node, scope, in_type),
+            "method_definition" => self.named_function(node, scope, true),
+            "field_definition" | "public_field_definition" if in_type => self.js_class_field_function(node, scope),
+            "lexical_declaration" | "variable_declaration" => self.js_variable_function(node, scope, in_type),
+            kind if JS_TYPE_KINDS.contains(&kind) => self.standard_type_entity(node, scope, !matches!(kind, "interface_declaration" | "enum_declaration")),
+            "internal_module" | "module" => {
+                let name = node.child_by_field_name("name").map(|name| self.normalized(name.start_byte(), name.end_byte(), &[])).unwrap_or_default();
+                match node.child_by_field_name("body") {
+                    Some(body) => self.visit_children(body, &qualify(scope, &name), false),
+                    None => Vec::new(),
+                }
+            }
+            "statement_block" => Vec::new(),
+            _ => self.visit_children(node, scope, in_type),
+        }
+    }
+
+
+    fn visit_go(&self, node: Node, scope: &str, _in_type: bool) -> Vec<Entity> {
+        match node.kind() {
+            "function_declaration" => self.named_function(node, scope, false),
+            "method_declaration" => self.go_method(node, scope),
+            "type_spec" => self.go_type_entity(node, scope),
+            "block" => Vec::new(),
+            _ => self.visit_children(node, scope, false),
+        }
+    }
+
+
+    fn visit_java(&self, node: Node, scope: &str, _in_type: bool) -> Vec<Entity> {
+        match node.kind() {
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" => self.named_function(node, scope, true),
+            kind if JAVA_TYPE_KINDS.contains(&kind) => self.standard_type_entity(node, scope, kind != "annotation_type_declaration"),
+            "block" | "constructor_body" => Vec::new(),
+            _ => self.visit_children(node, scope, false),
+        }
+    }
+
+
+    fn visit_csharp(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+        match node.kind() {
+            "method_declaration" | "constructor_declaration" | "destructor_declaration" => self.csharp_method(node, scope),
+            "operator_declaration" | "conversion_operator_declaration" => self.csharp_operator(node, scope),
+            "local_function_statement" => self.named_function(node, scope, in_type),
+            kind if CSHARP_TYPE_KINDS.contains(&kind) => self.standard_type_entity(node, scope, kind != "enum_declaration"),
+            "namespace_declaration" => {
+                let name = node.child_by_field_name("name").map(|name| self.normalized(name.start_byte(), name.end_byte(), &[])).unwrap_or_default();
+                match node.child_by_field_name("body") {
+                    Some(body) => self.visit_children(body, &qualify(scope, &name), false),
+                    None => Vec::new(),
+                }
+            }
+            "block" => Vec::new(),
+            _ => self.visit_children(node, scope, in_type),
+        }
+    }
+
+
+    fn c_function(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
         let Some(body) = node.child_by_field_name("body") else {
             return Vec::new();
         };
-        let Some(name) = function_name(node) else {
+        let Some(name) = c_function_name(node) else {
             return Vec::new();
         };
         let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
@@ -145,7 +303,7 @@ impl Walker<'_> {
         if !self.kinds.contains(&kind) {
             return Vec::new();
         }
-        let outer = outermost(node);
+        let outer = self.outermost(node);
         let mut cursor = node.walk();
         let initializers = node.children(&mut cursor).find(|child| child.kind() == "field_initializer_list");
         let end = initializers.map_or(body.start_byte(), |initializers| initializers.start_byte());
@@ -155,18 +313,256 @@ impl Walker<'_> {
     }
 
 
-    /// The type itself when `types` is on, holding the entities of its members; otherwise the entities of its members. Enums count as a whole only.
-    fn type_entity(&self, node: Node, scope: &str) -> Vec<Entity> {
+    fn named_function(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
         let Some(body) = node.child_by_field_name("body") else {
             return Vec::new();
         };
-        let outer = outermost(node);
+        let Some(name) = node.child_by_field_name("name") else {
+            return Vec::new();
+        };
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let kind = if in_type { EntityKind::Method } else { EntityKind::Function };
+        if !self.kinds.contains(&kind) {
+            return Vec::new();
+        }
+        let outer = self.outermost(node);
+        let qualified = qualify(scope, &name);
+        let children = self.blocks_in(body, &qualified);
+        vec![self.entity(kind, Some(qualified), outer, body.start_byte(), body.start_byte(), children)]
+    }
+
+
+    fn rust_macro(&self, node: Node, scope: &str) -> Vec<Entity> {
+        if !self.kinds.contains(&EntityKind::Function) {
+            return Vec::new();
+        }
+        let Some(name) = node.child_by_field_name("name") else {
+            return Vec::new();
+        };
+        let mut cursor = node.walk();
+        let body_start = node
+            .children(&mut cursor)
+            .find(|child| matches!(child.kind(), "{" | "(" | "["))
+            .map(|open| open.start_byte())
+            .unwrap_or_else(|| name.end_byte());
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let qualified = qualify(scope, &name);
+        vec![self.entity(EntityKind::Function, Some(qualified), node, body_start, body_start, Vec::new())]
+    }
+
+
+    fn rust_type_entity(&self, node: Node, scope: &str) -> Vec<Entity> {
+        let Some(body) = node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        let (type_name, member_scope, has_members) = if node.kind() == "impl_item" {
+            let Some(ty) = node.child_by_field_name("type") else {
+                return Vec::new();
+            };
+            let ty = self.normalized(ty.start_byte(), ty.end_byte(), &[]);
+            let trait_name = node
+                .child_by_field_name("trait")
+                .map(|tr| self.normalized(tr.start_byte(), tr.end_byte(), &[]));
+            match trait_name {
+                Some(tr) => (qualify(scope, &format!("impl {tr} for {ty}")), qualify(scope, &format!("{ty}::{tr}")), true),
+                None => (qualify(scope, &format!("impl {ty}")), qualify(scope, &ty), true),
+            }
+        } else {
+            let Some(name) = node.child_by_field_name("name") else {
+                return Vec::new();
+            };
+            let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+            let qualified = qualify(scope, &name);
+            (qualified.clone(), qualified, node.kind() == "trait_item")
+        };
+        let members = if has_members { self.visit_children(body, &member_scope, true) } else { Vec::new() };
+        if !self.kinds.contains(&EntityKind::Type) {
+            return members;
+        }
+        vec![self.entity(EntityKind::Type, Some(type_name), node, body.start_byte(), body.start_byte(), members)]
+    }
+
+
+    fn js_class_field_function(&self, node: Node, scope: &str) -> Vec<Entity> {
+        if !self.kinds.contains(&EntityKind::Method) {
+            return Vec::new();
+        }
+        let Some(name) = node.child_by_field_name("property").or_else(|| node.child_by_field_name("name")) else {
+            return Vec::new();
+        };
+        let Some(value) = node.child_by_field_name("value") else {
+            return Vec::new();
+        };
+        if !matches!(value.kind(), "arrow_function" | "function_expression" | "generator_function") {
+            return Vec::new();
+        }
+        let Some(body) = value.child_by_field_name("body").filter(|body| body.kind() == "statement_block") else {
+            return Vec::new();
+        };
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let qualified = qualify(scope, &name);
+        let children = self.blocks_in(body, &qualified);
+        vec![self.entity(EntityKind::Method, Some(qualified), node, body.start_byte(), body.start_byte(), children)]
+    }
+
+
+    fn js_variable_function(&self, node: Node, scope: &str, in_type: bool) -> Vec<Entity> {
+        let kind = if in_type { EntityKind::Method } else { EntityKind::Function };
+        if !self.kinds.contains(&kind) {
+            return Vec::new();
+        }
+        let mut cursor = node.walk();
+        let declarators: Vec<Node> = node.named_children(&mut cursor).filter(|child| child.kind() == "variable_declarator").collect();
+        if declarators.len() != 1 {
+            return Vec::new();
+        }
+        let declarator = declarators[0];
+        let Some(name) = declarator.child_by_field_name("name").filter(|name| name.kind() == "identifier") else {
+            return Vec::new();
+        };
+        let Some(value) = declarator.child_by_field_name("value") else {
+            return Vec::new();
+        };
+        if !matches!(value.kind(), "arrow_function" | "function_expression" | "generator_function") {
+            return Vec::new();
+        }
+        let Some(body) = value.child_by_field_name("body").filter(|body| body.kind() == "statement_block") else {
+            return Vec::new();
+        };
+        let outer = self.outermost(node);
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let qualified = qualify(scope, &name);
+        let children = self.blocks_in(body, &qualified);
+        vec![self.entity(kind, Some(qualified), outer, body.start_byte(), body.start_byte(), children)]
+    }
+
+
+    fn go_method(&self, node: Node, scope: &str) -> Vec<Entity> {
+        if !self.kinds.contains(&EntityKind::Method) {
+            return Vec::new();
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        let Some(name) = node.child_by_field_name("name") else {
+            return Vec::new();
+        };
+        let receiver = node
+            .child_by_field_name("receiver")
+            .and_then(|recv| self.go_receiver_type(recv))
+            .unwrap_or_default();
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let qualified = qualify(&qualify(scope, &receiver), &name);
+        let children = self.blocks_in(body, &qualified);
+        vec![self.entity(EntityKind::Method, Some(qualified), node, body.start_byte(), body.start_byte(), children)]
+    }
+
+
+    fn go_receiver_type(&self, receiver: Node) -> Option<String> {
+        let mut cursor = receiver.walk();
+        let param = receiver.named_children(&mut cursor).find(|child| child.kind() == "parameter_declaration")?;
+        let mut ty = param.child_by_field_name("type")?;
+        loop {
+            match ty.kind() {
+                "pointer_type" => ty = ty.named_child(0)?,
+                "generic_type" => ty = ty.child_by_field_name("type")?,
+                _ => return Some(self.normalized(ty.start_byte(), ty.end_byte(), &[])),
+            }
+        }
+    }
+
+
+    fn go_type_entity(&self, node: Node, scope: &str) -> Vec<Entity> {
+        if !self.kinds.contains(&EntityKind::Type) {
+            return Vec::new();
+        }
+        let Some(name) = node.child_by_field_name("name") else {
+            return Vec::new();
+        };
+        let Some(ty) = node.child_by_field_name("type") else {
+            return Vec::new();
+        };
+        if !matches!(ty.kind(), "struct_type" | "interface_type") {
+            return Vec::new();
+        }
+        let Some(body_start) = open_brace_byte(ty) else {
+            return Vec::new();
+        };
+        let outer = self.outermost(node);
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let qualified = qualify(scope, &name);
+        vec![self.entity(EntityKind::Type, Some(qualified), outer, body_start, body_start, Vec::new())]
+    }
+
+
+    fn csharp_method(&self, node: Node, scope: &str) -> Vec<Entity> {
+        if !self.kinds.contains(&EntityKind::Method) {
+            return Vec::new();
+        }
+        let Some(name) = node.child_by_field_name("name") else {
+            return Vec::new();
+        };
+        let body = node.child_by_field_name("body").or_else(|| child_of_kind(node, "arrow_expression_clause"));
+        let Some(body) = body else {
+            return Vec::new();
+        };
+        let name = self.normalized(name.start_byte(), name.end_byte(), &[]);
+        let qualified = qualify(scope, &name);
+        let children = if body.kind() == "block" { self.blocks_in(body, &qualified) } else { Vec::new() };
+        vec![self.entity(EntityKind::Method, Some(qualified), node, body.start_byte(), body.start_byte(), children)]
+    }
+
+
+    fn csharp_operator(&self, node: Node, scope: &str) -> Vec<Entity> {
+        if !self.kinds.contains(&EntityKind::Method) {
+            return Vec::new();
+        }
+        let body = node.child_by_field_name("body").or_else(|| child_of_kind(node, "arrow_expression_clause"));
+        let Some(body) = body else {
+            return Vec::new();
+        };
+        let label = node
+            .child_by_field_name("operator")
+            .or_else(|| node.child_by_field_name("type"))
+            .map(|token| format!("operator {}", self.normalized(token.start_byte(), token.end_byte(), &[])));
+        let Some(label) = label else {
+            return Vec::new();
+        };
+        let qualified = qualify(scope, &label);
+        let children = if body.kind() == "block" { self.blocks_in(body, &qualified) } else { Vec::new() };
+        vec![self.entity(EntityKind::Method, Some(qualified), node, body.start_byte(), body.start_byte(), children)]
+    }
+
+
+    /// The type itself when `types` is on, holding the entities of its members; otherwise the entities of its members. Enums count as a whole only.
+    fn c_type_entity(&self, node: Node, scope: &str) -> Vec<Entity> {
+        let Some(body) = node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        let outer = self.outermost(node);
         let name = node
             .child_by_field_name("name")
             .or_else(|| (outer.kind() == "type_definition").then(|| outer.child_by_field_name("declarator")).flatten())
             .map(|name| self.normalized(name.start_byte(), name.end_byte(), &[]));
         let qualified = qualify(scope, name.as_deref().unwrap_or(""));
         let members = if node.kind() == "enum_specifier" { Vec::new() } else { self.visit_children(body, &qualified, true) };
+        if name.is_none() || !self.kinds.contains(&EntityKind::Type) {
+            return members;
+        }
+        vec![self.entity(EntityKind::Type, Some(qualified), outer, body.start_byte(), body.start_byte(), members)]
+    }
+
+
+    fn standard_type_entity(&self, node: Node, scope: &str, collect_members: bool) -> Vec<Entity> {
+        let Some(body) = node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        let outer = self.outermost(node);
+        let name = node
+            .child_by_field_name("name")
+            .map(|name| self.normalized(name.start_byte(), name.end_byte(), &[]));
+        let qualified = qualify(scope, name.as_deref().unwrap_or(""));
+        let members = if collect_members { self.visit_children(body, &qualified, true) } else { Vec::new() };
         if name.is_none() || !self.kinds.contains(&EntityKind::Type) {
             return members;
         }
@@ -186,30 +582,46 @@ impl Walker<'_> {
 
 
     fn block_or_inside(&self, node: Node, scope: &str) -> Vec<Entity> {
-        match node.kind() {
-            "comment" | "string_literal" | "raw_string_literal" | "number_literal" | "char_literal" => Vec::new(),
-            "function_definition" => self.nested_function(node, scope),
-            "lambda_expression" => self.lambda(node, scope),
-            kind if TYPE_KINDS.contains(&kind) => self.type_entity(node, scope),
-            kind if BLOCK_KINDS.contains(&kind) => self.block(node, scope),
-            _ => self.blocks_in(node, scope),
+        if self.is_skipped_leaf(node.kind()) {
+            return Vec::new();
         }
+        if self.is_nested_function(node.kind()) {
+            return self.nested_function(node, scope);
+        }
+        if self.is_lambda(node) {
+            return self.lambda(node, scope);
+        }
+        if self.is_type_kind(node.kind()) {
+            return match self.lang {
+                Lang::CFamily => self.c_type_entity(node, scope),
+                Lang::Rust => self.rust_type_entity(node, scope),
+                Lang::Go => self.go_type_entity(node, scope),
+                _ => self.standard_type_entity(node, scope, true),
+            };
+        }
+        if self.is_block_kind(node.kind()) {
+            return self.block(node, scope);
+        }
+        self.blocks_in(node, scope)
     }
 
 
     fn block(&self, node: Node, scope: &str) -> Vec<Entity> {
-        let Some((header_end, body_start)) = block_header(node) else {
+        let Some((header_end, body_start)) = self.block_header(node) else {
             return self.blocks_in(node, scope);
         };
         let children = match node.kind() {
-            "if_statement" => self.if_children(node, scope),
+            "if_statement" | "if_expression" => self.if_children(node, scope),
             _ => self.blocks_in(node, scope),
         };
         let Some(mut entity) = self.block_entity(node, header_end, body_start, children.clone()) else {
             return children;
         };
         if node.kind() == "do_statement" {
-            let condition = node.child_by_field_name("condition").map(|condition| self.normalized(condition.start_byte(), condition.end_byte(), &[])).unwrap_or_default();
+            let condition = node
+                .child_by_field_name("condition")
+                .map(|condition| self.normalized(condition.start_byte(), condition.end_byte(), &[]))
+                .unwrap_or_default();
             entity.signature = format!("do while {condition}");
             entity.name = entity.signature.clone();
         }
@@ -217,22 +629,34 @@ impl Walker<'_> {
     }
 
 
-    /// The blocks in the branches of an `if` and of the `else if` and `else` after it, which are not blocks of their own.
+    /// The blocks in the branches of an `if` and of the `else if` / `elif` and `else` after it, which are not blocks of their own.
     fn if_children(&self, node: Node, scope: &str) -> Vec<Entity> {
         let mut children = Vec::new();
         if let Some(consequence) = node.child_by_field_name("consequence") {
             children.extend(self.block_or_inside(consequence, scope));
         }
-        let Some(alternative) = node.child_by_field_name("alternative") else {
-            return children;
-        };
-        let mut cursor = alternative.walk();
-        let branches: Vec<Node> = if alternative.kind() == "else_clause" { alternative.named_children(&mut cursor).collect() } else { vec![alternative] };
-        for branch in branches {
-            if branch.kind() == "if_statement" {
-                children.extend(self.if_children(branch, scope));
-            } else {
-                children.extend(self.block_or_inside(branch, scope));
+        let mut cursor = node.walk();
+        let alternatives: Vec<Node> = node.children_by_field_name("alternative", &mut cursor).collect();
+        for alternative in alternatives {
+            match alternative.kind() {
+                "else_clause" => {
+                    let mut branch_cursor = alternative.walk();
+                    let branches: Vec<Node> = alternative.named_children(&mut branch_cursor).collect();
+                    for branch in branches {
+                        if matches!(branch.kind(), "if_statement" | "if_expression") {
+                            children.extend(self.if_children(branch, scope));
+                        } else {
+                            children.extend(self.block_or_inside(branch, scope));
+                        }
+                    }
+                }
+                "elif_clause" => {
+                    if let Some(consequence) = alternative.child_by_field_name("consequence") {
+                        children.extend(self.block_or_inside(consequence, scope));
+                    }
+                }
+                "if_statement" | "if_expression" => children.extend(self.if_children(alternative, scope)),
+                _ => children.extend(self.block_or_inside(alternative, scope)),
             }
         }
         children
@@ -253,7 +677,8 @@ impl Walker<'_> {
 
     /// A lambda is a block as the statement that holds it, when that statement starts its line and the lambda is not in the header of another block.
     fn lambda(&self, node: Node, scope: &str) -> Vec<Entity> {
-        let Some(body) = node.child_by_field_name("body") else {
+        let body = node.child_by_field_name("body").or_else(|| child_of_kind(node, "block"));
+        let Some(body) = body else {
             return Vec::new();
         };
         let inside = self.blocks_in(body, scope);
@@ -262,10 +687,10 @@ impl Walker<'_> {
             let Some(parent) = statement.parent() else {
                 return inside;
             };
-            if is_statement_of(parent, statement) {
+            if self.is_statement_of(parent, statement) {
                 break;
             }
-            if BLOCK_KINDS.contains(&parent.kind()) {
+            if self.is_block_kind(parent.kind()) {
                 return inside;
             }
             statement = parent;
@@ -280,16 +705,16 @@ impl Walker<'_> {
     }
 
 
-    /// A block made of `node` with its template header, or `None` when it spans fewer than `MIN_BLOCK_LINES` lines.
+    /// A block made of `node` with its wrapper, or `None` when it spans fewer than `MIN_BLOCK_LINES` lines.
     fn block_entity(&self, node: Node, header_end: usize, body_start: usize, children: Vec<Entity>) -> Option<Entity> {
-        let entity = self.entity(EntityKind::Block, None, outermost(node), header_end, body_start, children);
+        let entity = self.entity(EntityKind::Block, None, self.outermost(node), header_end, body_start, children);
         (entity.lines.len() >= MIN_BLOCK_LINES).then_some(entity)
     }
 
 
     /// An entity of `outer`, named `name` or, without one, by its signature, the text of `outer` up to `signature_end`.
     fn entity(&self, kind: EntityKind, name: Option<String>, outer: Node, signature_end: usize, body_start: usize, children: Vec<Entity>) -> Entity {
-        let comments = comments_before(outer, signature_end);
+        let comments = self.comments_before(outer, signature_end);
         let signature = self.normalized(outer.start_byte(), signature_end, &comments);
         let start = self.first_line(outer);
         let end = self.line_of(outer.end_byte().saturating_sub(1)) + 1;
@@ -313,12 +738,12 @@ impl Walker<'_> {
     }
 
 
-    /// The line `outer` starts on, moved up over the comments right above it: each must start its line and end on the line before the next.
+    /// The line `outer` starts on, moved up over the comments (and Rust outer attributes) right above it: each must start its line and end on the line before the next.
     fn first_line(&self, outer: Node) -> usize {
         let mut first = self.line_of(outer.start_byte());
         let mut current = outer;
         while let Some(previous) = current.prev_named_sibling() {
-            if previous.kind() != "comment" || self.line_of(previous.end_byte().saturating_sub(1)) + 1 != first || !self.starts_line(previous) {
+            if !self.is_leading_attachment(previous.kind()) || self.line_of(previous.end_byte().saturating_sub(1)) + 1 != first || !self.starts_line(previous) {
                 break;
             }
             first = self.line_of(previous.start_byte());
@@ -366,6 +791,174 @@ impl Walker<'_> {
         }
         result
     }
+
+
+    fn is_comment_kind(&self, kind: &str) -> bool {
+        match self.lang {
+            Lang::Rust | Lang::Java => matches!(kind, "line_comment" | "block_comment"),
+            Lang::JavaScript => matches!(kind, "comment" | "html_comment"),
+            Lang::CFamily | Lang::Python | Lang::Go | Lang::CSharp => kind == "comment",
+        }
+    }
+
+
+    fn is_leading_attachment(&self, kind: &str) -> bool {
+        self.is_comment_kind(kind) || (self.lang == Lang::Rust && kind == "attribute_item")
+    }
+
+
+    fn is_skipped_leaf(&self, kind: &str) -> bool {
+        self.is_comment_kind(kind)
+            || matches!(
+                kind,
+                "string_literal" | "raw_string_literal" | "interpreted_string_literal" | "string" | "template_string" | "verbatim_string_literal" | "number_literal" | "char_literal"
+            )
+    }
+
+
+    fn is_type_kind(&self, kind: &str) -> bool {
+        match self.lang {
+            Lang::CFamily => C_TYPE_KINDS.contains(&kind),
+            Lang::Rust => RUST_TYPE_KINDS.contains(&kind),
+            Lang::Python => kind == "class_definition",
+            Lang::JavaScript => JS_TYPE_KINDS.contains(&kind),
+            Lang::Go => kind == "type_spec",
+            Lang::Java => JAVA_TYPE_KINDS.contains(&kind),
+            Lang::CSharp => CSHARP_TYPE_KINDS.contains(&kind),
+        }
+    }
+
+
+    fn is_block_kind(&self, kind: &str) -> bool {
+        match self.lang {
+            Lang::CFamily => C_BLOCK_KINDS.contains(&kind),
+            Lang::Rust => RUST_BLOCK_KINDS.contains(&kind),
+            Lang::Python => PYTHON_BLOCK_KINDS.contains(&kind),
+            Lang::JavaScript => JS_BLOCK_KINDS.contains(&kind),
+            Lang::Go => GO_BLOCK_KINDS.contains(&kind),
+            Lang::Java => JAVA_BLOCK_KINDS.contains(&kind),
+            Lang::CSharp => CSHARP_BLOCK_KINDS.contains(&kind),
+        }
+    }
+
+
+    fn is_nested_function(&self, kind: &str) -> bool {
+        match self.lang {
+            Lang::CFamily | Lang::Python => kind == "function_definition",
+            Lang::Rust => kind == "function_item",
+            Lang::JavaScript => matches!(kind, "function_declaration" | "generator_function_declaration"),
+            Lang::CSharp => kind == "local_function_statement",
+            Lang::Go | Lang::Java => false,
+        }
+    }
+
+
+    fn is_lambda(&self, node: Node) -> bool {
+        match self.lang {
+            Lang::CFamily => node.kind() == "lambda_expression",
+            Lang::Rust => node.kind() == "closure_expression",
+            Lang::Python => false,
+            Lang::JavaScript => matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function")
+                && node.child_by_field_name("body").is_some_and(|body| body.kind() == "statement_block"),
+            Lang::Go => node.kind() == "func_literal",
+            Lang::Java => node.kind() == "lambda_expression" && node.child_by_field_name("body").is_some_and(|body| body.kind() == "block"),
+            Lang::CSharp => {
+                (node.kind() == "lambda_expression" && node.child_by_field_name("body").is_some_and(|body| body.kind() == "block"))
+                    || (node.kind() == "anonymous_method_expression" && child_of_kind(node, "block").is_some())
+            }
+        }
+    }
+
+
+    fn outermost<'a>(&self, node: Node<'a>) -> Node<'a> {
+        let mut outer = node;
+        while let Some(parent) = outer.parent() {
+            let wrap = match self.lang {
+                Lang::CFamily => C_WRAPPERS.contains(&parent.kind()),
+                Lang::Python => parent.kind() == "decorated_definition",
+                Lang::JavaScript => parent.kind() == "export_statement",
+                Lang::Go => {
+                    parent.kind() == "type_declaration" && {
+                        let mut cursor = parent.walk();
+                        parent.named_children(&mut cursor).filter(|child| child.kind() == "type_spec").count() == 1
+                    }
+                }
+                Lang::Rust | Lang::Java | Lang::CSharp => false,
+            };
+            if !wrap {
+                break;
+            }
+            outer = parent;
+        }
+        outer
+    }
+
+
+    /// Where the header of a block ends and its body starts, in bytes.
+    fn block_header(&self, node: Node) -> Option<(usize, usize)> {
+        match node.kind() {
+            "if_statement" | "if_expression" => node.child_by_field_name("consequence").map(|body| (body.start_byte(), body.start_byte())),
+            "case_statement" | "switch_case" | "switch_default" | "expression_case" | "type_case" | "communication_case" | "default_case" | "switch_section" | "switch_block_statement_group" => {
+                let colon = child_of_kind(node, ":")?;
+                Some((colon.start_byte(), colon.end_byte()))
+            }
+            "case_clause" => {
+                let body = node.child_by_field_name("consequence")?;
+                Some((body.start_byte(), body.start_byte()))
+            }
+            "match_arm" => {
+                let arrow = child_of_kind(node, "=>")?;
+                let body = node.child_by_field_name("value").map_or(arrow.end_byte(), |value| value.start_byte());
+                Some((arrow.start_byte(), body))
+            }
+            "switch_rule" => {
+                let arrow = child_of_kind(node, "->")?;
+                Some((arrow.start_byte(), arrow.end_byte()))
+            }
+            "expression_switch_statement" | "type_switch_statement" | "select_statement" => {
+                let brace = open_brace_byte(node)?;
+                Some((brace, brace))
+            }
+            "unsafe_block" | "async_block" | "try_block" | "const_block" | "lock_statement" | "fixed_statement" | "checked_statement" | "unsafe_statement" => {
+                let block = node.child_by_field_name("body").or_else(|| child_of_kind(node, "block"))?;
+                Some((block.start_byte(), block.start_byte()))
+            }
+            _ => node
+                .child_by_field_name("body")
+                .or_else(|| child_of_kind(node, "block"))
+                .map(|body| (body.start_byte(), body.start_byte())),
+        }
+    }
+
+
+    /// Whether `child` is a statement of `parent` rather than a part of its header.
+    fn is_statement_of(&self, parent: Node, child: Node) -> bool {
+        let is_field = |name: &str| parent.child_by_field_name(name).is_some_and(|field| field.id() == child.id());
+        match parent.kind() {
+            "compound_statement" | "else_clause" | "block" | "statement_block" | "statement_list" | "constructor_body" | "switch_section" | "switch_block_statement_group" | "program" | "source_file" => true,
+            "case_statement" | "switch_case" | "switch_default" | "expression_case" | "type_case" | "communication_case" | "default_case" => !is_field("value"),
+            "match_arm" => is_field("value"),
+            _ => is_field("body") || is_field("consequence"),
+        }
+    }
+
+
+    /// The byte ranges of the comments in `node` that start before `end`.
+    fn comments_before(&self, node: Node, end: usize) -> Vec<Range<usize>> {
+        let mut comments = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.start_byte() >= end {
+                break;
+            }
+            if self.is_comment_kind(child.kind()) {
+                comments.push(child.start_byte()..child.end_byte());
+            } else if child.child_count() > 0 {
+                comments.extend(self.comments_before(child, end));
+            }
+        }
+        comments
+    }
 }
 
 
@@ -383,28 +976,23 @@ fn tidy(mut entities: Vec<Entity>) -> Vec<Entity> {
 }
 
 
-/// Where the header of a block ends and its body starts, in bytes.
-fn block_header(node: Node) -> Option<(usize, usize)> {
-    match node.kind() {
-        "if_statement" => node.child_by_field_name("consequence").map(|body| (body.start_byte(), body.start_byte())),
-        "case_statement" => {
-            let mut cursor = node.walk();
-            let colon = node.children(&mut cursor).find(|child| child.kind() == ":")?;
-            Some((colon.start_byte(), colon.end_byte()))
-        }
-        _ => node.child_by_field_name("body").map(|body| (body.start_byte(), body.start_byte())),
-    }
+fn child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).find(|child| child.kind() == kind)
 }
 
 
-/// Whether `child` is a statement of `parent` rather than a part of its header.
-fn is_statement_of(parent: Node, child: Node) -> bool {
-    let is_field = |name: &str| parent.child_by_field_name(name).is_some_and(|field| field.id() == child.id());
-    match parent.kind() {
-        "compound_statement" | "else_clause" => true,
-        "case_statement" => !is_field("value"),
-        _ => is_field("body") || is_field("consequence"),
+fn open_brace_byte(node: Node) -> Option<usize> {
+    if let Some(brace) = child_of_kind(node, "{") {
+        return Some(brace.start_byte());
     }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(brace) = child_of_kind(child, "{") {
+            return Some(brace.start_byte());
+        }
+    }
+    None
 }
 
 
@@ -422,44 +1010,13 @@ fn qualify(scope: &str, name: &str) -> String {
 }
 
 
-/// The node that holds `node` with its template header or declaration.
-fn outermost(node: Node) -> Node {
-    let mut outer = node;
-    while let Some(parent) = outer.parent() {
-        if !WRAPPERS.contains(&parent.kind()) {
-            break;
-        }
-        outer = parent;
-    }
-    outer
-}
-
-
-/// The name in the function declarator of a function definition, under any pointer or reference declarators.
-fn function_name(node: Node) -> Option<Node> {
+/// The name in the function declarator of a C/C++ function definition, under any pointer or reference declarators.
+fn c_function_name(node: Node) -> Option<Node> {
     let mut declarator = node.child_by_field_name("declarator")?;
     while declarator.kind() != "function_declarator" {
         declarator = declarator.child_by_field_name("declarator").or_else(|| declarator.named_child(0))?;
     }
     declarator.child_by_field_name("declarator")
-}
-
-
-/// The byte ranges of the comments in `node` that start before `end`.
-fn comments_before(node: Node, end: usize) -> Vec<Range<usize>> {
-    let mut comments = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.start_byte() >= end {
-            break;
-        }
-        if child.kind() == "comment" {
-            comments.push(child.start_byte()..child.end_byte());
-        } else if child.child_count() > 0 {
-            comments.extend(comments_before(child, end));
-        }
-    }
-    comments
 }
 
 
@@ -471,6 +1028,7 @@ mod tests {
     const ALL: &[EntityKind] = &[EntityKind::Function, EntityKind::Method, EntityKind::Type];
     const WITHOUT_TYPES: &[EntityKind] = &[EntityKind::Function, EntityKind::Method];
     const WITH_BLOCKS: &[EntityKind] = &[EntityKind::Function, EntityKind::Method, EntityKind::Block];
+    const ALL_WITH_BLOCKS: &[EntityKind] = &[EntityKind::Function, EntityKind::Method, EntityKind::Type, EntityKind::Block];
 
     fn entities(language: &str, text: &str, kinds: &[EntityKind]) -> Vec<(EntityKind, String, Range<usize>)> {
         let lines = split_lines(text);
@@ -506,12 +1064,13 @@ mod tests {
 
 
     #[test]
-    fn only_c_family_languages_are_supported() {
-        assert!(supports(Extractor::TreeSitter, "C++"));
-        assert!(supports(Extractor::TreeSitter, "C"));
-        assert!(supports(Extractor::TreeSitter, "CUDA"));
+    fn supported_and_unsupported_languages() {
+        for language in ["C", "C++", "CUDA", "Rust", "Python", "JavaScript", "TypeScript", "Go", "Java", "C#"] {
+            assert!(supports(Extractor::TreeSitter, language), "{language} should be supported");
+        }
         assert!(!supports(Extractor::TreeSitter, "Plain text"));
-        assert_eq!(extract(Extractor::TreeSitter, "Python", "def f():\n    pass\n", &split_lines("def f():\n    pass\n"), ALL), None);
+        assert!(!supports(Extractor::TreeSitter, "YAML"));
+        assert_eq!(extract(Extractor::TreeSitter, "YAML", "a: 1\n", &split_lines("a: 1\n"), ALL), None);
     }
 
 
@@ -771,7 +1330,263 @@ struct P {
     };
 }
 ";
-        assert_eq!(tree("C++", text, ALL.iter().cloned().chain([EntityKind::Block]).collect::<Vec<_>>().as_slice()), ["Function f 0..10", "  Type f::Local 2..9", "    Method f::Local::get 4..8"]);
+        assert_eq!(tree("C++", text, ALL_WITH_BLOCKS), ["Function f 0..10", "  Type f::Local 2..9", "    Method f::Local::get 4..8"]);
         assert_eq!(tree("C++", text, WITH_BLOCKS), ["Function f 0..10", "  Method f::Local::get 4..8"]);
+    }
+
+
+    #[test]
+    fn rust_extracts_modules_types_impls_methods_attributes_and_blocks() {
+        let text = "\
+mod net {
+    /// Holds state.
+    #[derive(Debug)]
+    struct Client {
+        id: u32,
+    }
+
+    impl Client {
+        #[inline]
+        fn send(&self, n: i32) {
+            if n > 0 {
+                go(n);
+            } else {
+                stop();
+            }
+            match n {
+                0 => {
+                    zero();
+                }
+                _ => other(),
+            }
+        }
+    }
+
+    impl Display for Client {
+        fn fmt(&self) {}
+    }
+
+    fn helper() {}
+}
+";
+        assert_eq!(
+            tree("Rust", text, ALL_WITH_BLOCKS),
+            [
+                "Type net::Client 1..6",
+                "Type net::impl Client 7..23",
+                "  Method net::Client::send 8..22",
+                "    Block if n>0 10..15",
+                "    Block match n 15..21",
+                "      Block 0 16..19",
+                "Type net::impl Display for Client 24..27",
+                "  Method net::Client::Display::fmt 25..26",
+                "Function net::helper 28..29"
+            ]
+        );
+        assert_eq!(
+            entities("Rust", text, WITHOUT_TYPES),
+            vec![
+                (EntityKind::Method, "net::Client::send".to_string(), 8..22),
+                (EntityKind::Method, "net::Client::Display::fmt".to_string(), 25..26),
+                (EntityKind::Function, "net::helper".to_string(), 28..29)
+            ]
+        );
+    }
+
+
+    #[test]
+    fn python_extracts_decorated_classes_methods_functions_and_blocks() {
+        let text = "\
+# Top comment.
+@dataclass
+class Greeter:
+    @staticmethod
+    def greet(name: str) -> str:
+        if name:
+            a = 1
+            return name
+        elif name == '':
+            return 'empty'
+        else:
+            return 'anon'
+
+def helper():
+    for i in range(3):
+        step(i)
+        done(i)
+";
+        assert_eq!(
+            tree("Python", text, ALL_WITH_BLOCKS),
+            [
+                "Type Greeter 0..12",
+                "  Method Greeter::greet 3..12",
+                "    Block if name: 5..12",
+                "Function helper 13..17",
+                "  Block for i in range(3): 14..17"
+            ]
+        );
+        assert_eq!(
+            entities("Python", text, WITHOUT_TYPES),
+            vec![(EntityKind::Method, "Greeter::greet".to_string(), 3..12), (EntityKind::Function, "helper".to_string(), 13..17)]
+        );
+    }
+
+
+    #[test]
+    fn javascript_and_typescript_extract_classes_methods_arrows_and_tsx_fallback() {
+        let ts = "\
+namespace api {
+    export interface Item {
+        id: string;
+    }
+
+    export class Store {
+        get(id: string): Item | null {
+            if (id) {
+                return lookup(id);
+            }
+            return null;
+        }
+    }
+
+    export const load = async (id: string) => {
+        return fetch(id);
+    };
+}
+";
+        assert_eq!(
+            tree("TypeScript", ts, ALL_WITH_BLOCKS),
+            [
+                "Type api::Item 1..4",
+                "Type api::Store 5..13",
+                "  Method api::Store::get 6..12",
+                "    Block if(id) 7..10",
+                "Function api::load 14..17"
+            ]
+        );
+        let tsx = "\
+export function Badge({ label }: { label: string }) {
+    return <span>{label}</span>;
+}
+";
+        assert_eq!(entities("TypeScript", tsx, WITHOUT_TYPES), vec![(EntityKind::Function, "Badge".to_string(), 0..3)]);
+        let js = "\
+function run(items) {
+    for (const item of items) {
+        handle(item);
+    }
+}
+";
+        assert_eq!(tree("JavaScript", js, WITH_BLOCKS), ["Function run 0..5", "  Block for(const item of items) 1..4"]);
+    }
+
+
+    #[test]
+    fn go_extracts_structs_interfaces_methods_functions_and_switch_blocks() {
+        let text = "\
+package app
+
+// Server handles traffic.
+type Server struct {
+    port int
+}
+
+func (s *Server) Handle(code int) {
+    switch code {
+    case 200:
+        ok()
+        return
+    default:
+        fail()
+        return
+    }
+}
+
+func main() {
+    run()
+}
+";
+        assert_eq!(
+            tree("Go", text, ALL_WITH_BLOCKS),
+            [
+                "Type Server 2..6",
+                "Method Server::Handle 7..17",
+                "  Block switch code 8..16",
+                "    Block case 200 9..12",
+                "    Block default 12..15",
+                "Function main 18..21"
+            ]
+        );
+    }
+
+
+    #[test]
+    fn java_extracts_classes_records_constructors_methods_and_blocks() {
+        let text = "\
+class Service {
+    Service(int id) {
+        this.id = id;
+    }
+
+    // Runs work.
+    void run(int n) {
+        try {
+            work(n);
+        } catch (Exception e) {
+            fail(e);
+        }
+    }
+}
+record Point(int x, int y) {
+    int sum() {
+        return x + y;
+    }
+}
+";
+        assert_eq!(
+            tree("Java", text, ALL_WITH_BLOCKS),
+            [
+                "Type Service 0..14",
+                "  Method Service::Service 1..4",
+                "  Method Service::run 5..13",
+                "    Block try 7..12",
+                "Type Point 14..19",
+                "  Method Point::sum 15..18"
+            ]
+        );
+    }
+
+
+    #[test]
+    fn csharp_extracts_file_scoped_namespaces_types_methods_and_blocks() {
+        let text = "\
+namespace Demo.Core;
+
+public class Worker
+{
+    public Worker()
+    {
+        Init();
+    }
+
+    // Processes items.
+    public void Run(int[] items)
+    {
+        foreach (var item in items)
+        {
+            Handle(item);
+        }
+    }
+}
+";
+        assert_eq!(
+            tree("C#", text, ALL_WITH_BLOCKS),
+            [
+                "Type Demo.Core::Worker 2..18",
+                "  Method Demo.Core::Worker::Worker 4..8",
+                "  Method Demo.Core::Worker::Run 9..17",
+                "    Block foreach(var item in items) 12..16"
+            ]
+        );
     }
 }

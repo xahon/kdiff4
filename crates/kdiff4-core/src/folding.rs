@@ -104,15 +104,15 @@ mod tests {
 
     #[test]
     fn indentation_folds_the_more_indented_lines_below_a_line() {
-        let text = "def f():\n    a = 1\n\n    if a:\n        b()\n\nx = 2\n";
-        assert_eq!(ranges("Python", text), [0..5, 3..5]);
+        let text = "def f\n  a = 1\n\n  if a\n    b\n\nx = 2\n";
+        assert_eq!(ranges("Ruby", text), [0..5, 3..5]);
     }
 
 
     #[test]
     fn a_closing_bracket_line_at_the_header_indentation_ends_an_indented_fold() {
-        let text = "impl S {\n    fn f() {\n        g();\n\n    }\n}\nx\n  y\nz\n";
-        assert_eq!(ranges("Rust", text), [0..6, 1..5, 6..8]);
+        let text = "class S {\n    fun f() {\n        g()\n\n    }\n}\nx\n  y\nz\n";
+        assert_eq!(ranges("Kotlin", text), [0..6, 1..5, 6..8]);
     }
 
 
@@ -162,6 +162,28 @@ struct S {
     fn c_folds_through_tree_sitter_and_other_languages_by_indentation() {
         let text = "int f(void) {\n    return 0;\n}\n";
         assert_eq!(ranges("C", text), [0..3]);
-        assert_eq!(ranges("Go", text), [0..3]);
+        assert_eq!(ranges("Kotlin", text), [0..3]);
+    }
+
+
+    #[test]
+    fn added_tree_sitter_languages_fold_by_ast() {
+        let rust = "// doc\nimpl S {\n    fn f() {\n        g();\n    }\n}\n";
+        assert_eq!(ranges("Rust", rust), [1..6, 2..5]);
+
+        let python = "# doc\n@dec\ndef f():\n    if x:\n        a()\n        b()\n    return 1\n";
+        assert_eq!(ranges("Python", python), [2..7, 3..6]);
+
+        let go = "package p\nfunc f() {\n    if ok {\n        a()\n    }\n}\n";
+        assert_eq!(ranges("Go", go), [1..6, 2..5]);
+
+        let ts = "class A {\n    m() {\n        return 1;\n    }\n}\n";
+        assert_eq!(ranges("TypeScript", ts), [0..5, 1..4]);
+
+        let java = "class A {\n    void m() {\n        x();\n    }\n}\n";
+        assert_eq!(ranges("Java", java), [0..5, 1..4]);
+
+        let csharp = "class A\n{\n    void M()\n    {\n        X();\n    }\n}\n";
+        assert_eq!(ranges("C#", csharp), [0..7, 2..6]);
     }
 }
