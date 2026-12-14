@@ -58,13 +58,14 @@ pub enum GuiError {
     Eframe(String),
 }
 
-/// Files to open in one or more tabs, paths to prefill when the invocation supplied fewer than two inputs, or the tabs of the last run to open again.
-#[derive(Debug, PartialEq, Eq)]
+/// Files to open in one or more tabs, paths to prefill when the invocation supplied fewer than two inputs, the tabs to restore across an update restart, or a request to show the Open dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenDocument {
     Open(OpenFiles),
     OpenMany(Vec<OpenFiles>),
     Prefill(Vec<(Document, PathBuf)>, Labels),
     Restore,
+    OpenDialog,
 }
 
 
@@ -76,7 +77,7 @@ pub struct OpenRequest {
 
 pub enum OpenCompletion {
     TabClosed { result: Sender<bool>, canceled: Arc<AtomicBool> },
-    Dispatched { result: Sender<bool>, last_dir: Option<PathBuf> },
+    Dispatched { result: Sender<bool> },
 }
 
 
@@ -96,7 +97,6 @@ pub fn run(
     new_client: impl Fn() -> std::io::Result<Client> + 'static,
     incoming: Receiver<OpenRequest>,
     set_waker: impl FnOnce(Box<dyn Fn() + Send + Sync>),
-    open_window: impl Fn() -> std::io::Result<()> + 'static,
 ) -> Result<Option<PathBuf>, GuiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title(app::WINDOW_TITLE).with_inner_size(app::INITIAL_WINDOW_SIZE).with_icon(icons::application()),
@@ -109,19 +109,9 @@ pub fn run(
             let mut app = app::KdiffApp::new(&cc.egui_ctx, client, new_client);
             app.restore_window(cc);
             app.connect_launches(incoming, restart);
-            app.set_open_window(open_window);
             app.receive_startup_launches(&cc.egui_ctx);
             app.begin_startup_update_tasks(&cc.egui_ctx);
             Ok(Box::new(app))
         })).map_err(|error| GuiError::Eframe(error.to_string()))?;
     Ok(restarted.try_recv().ok())
-}
-
-
-/// Runs an independent Open window and submits the chosen files to the comparison window.
-pub fn run_open_window(
-    check_for_updates: bool,
-    submit: impl Fn(OpenFiles, Option<PathBuf>) -> Result<(), String> + Send + Sync + 'static,
-) -> Result<Option<PathBuf>, GuiError> {
-    open_dialog::run_window(check_for_updates, submit)
 }

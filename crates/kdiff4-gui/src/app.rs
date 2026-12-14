@@ -58,6 +58,8 @@ const UNSAVABLE_HINT: &str = "Resolve every conflict before saving";
 const ALIGNMENTS_CHANGED_HINT: &str = "Alignments changed: Apply Alignments (Ctrl+Y) compares the documents again";
 pub const WINDOW_TITLE: &str = "Kdiff4";
 pub const INITIAL_WINDOW_SIZE: [f32; 2] = [640.0, 190.0];
+const OPEN_DIALOG_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+const EMPTY_WORKSPACE_OPEN_LABEL: &str = "Open Files...";
 
 /// A save held back until the user chooses the output's line ending style.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +203,14 @@ pub struct KdiffApp {
     new_client: Box<dyn Fn() -> std::io::Result<Client>>,
     incoming: Option<Receiver<OpenRequest>>,
     waiting_launches: VecDeque<OpenRequest>,
-    open_window: Option<Box<dyn Fn() -> std::io::Result<()>>>,
+    /// The owned Open dialog window, while it is open.
+    open_dialog: Option<OpenForm>,
+    /// Opens the Open dialog once any other blocking modal dialog closes.
+    pending_open_dialog: bool,
+    /// When a launch-triggered Open dialog started waiting for the main window to settle before opening its native viewport.
+    open_dialog_wait_since: Option<Instant>,
+    /// Whether the main window is waiting for a pending `Maximized(true)` command to take effect before centering a startup Open dialog.
+    expect_maximized: bool,
     restart_sender: Option<Sender<PathBuf>>,
     restart: Option<PathBuf>,
     close_tab_requested: bool,
@@ -374,7 +383,10 @@ impl KdiffApp {
             new_client: Box::new(new_client),
             incoming: None,
             waiting_launches: VecDeque::new(),
-            open_window: None,
+            open_dialog: None,
+            pending_open_dialog: false,
+            open_dialog_wait_since: None,
+            expect_maximized: false,
             restart_sender: None,
             restart: None,
             close_tab_requested: false,
@@ -440,10 +452,6 @@ impl KdiffApp {
     pub fn connect_launches(&mut self, incoming: Receiver<OpenRequest>, restart: Sender<PathBuf>) {
         self.incoming = Some(incoming);
         self.restart_sender = Some(restart);
-    }
-
-    pub fn set_open_window(&mut self, open_window: impl Fn() -> std::io::Result<()> + 'static) {
-        self.open_window = Some(Box::new(open_window));
     }
 
     fn new_tab(&mut self, ctx: &egui::Context) -> std::io::Result<DocumentTab> {
@@ -609,7 +617,8 @@ impl KdiffApp {
             return;
         }
         self.exiting = true;
-        let tabs = self.remembered_tabs();
+        // Saved tabs are only kept across an in-place update restart; normal exits clear them.
+        let tabs = if self.restart.is_some() { self.remembered_tabs() } else { TabsConfig::default() };
         let tabs_changed = tabs != self.config.tabs;
         self.config.tabs = tabs;
         if self.window_placement_changed || tabs_changed {
@@ -628,8 +637,8 @@ impl KdiffApp {
     }
 
     fn tab_switch_blocked(&self) -> bool {
-        self.close_confirmation.is_some() || self.settings.is_some() || self.updater.update_window.is_some() || self.tab.inset_prompt.is_some() || self.tab.eol_prompt.is_some()
-            || self.tab.heuristics.is_some() || self.shortcuts_dialog.is_some() || self.messages_open
+        self.close_confirmation.is_some() || self.open_dialog.is_some() || self.settings.is_some() || self.updater.update_window.is_some()
+            || self.tab.inset_prompt.is_some() || self.tab.eol_prompt.is_some() || self.tab.heuristics.is_some() || self.shortcuts_dialog.is_some() || self.messages_open
     }
 
     fn show_close_confirmation(&mut self, ctx: &egui::Context) {
@@ -650,6 +659,9 @@ impl KdiffApp {
         });
         if discard || cancel || closed {
             self.close_confirmation = None;
+            if !discard && confirmation == CloseConfirmation::Window {
+                self.restart = None;
+            }
             ctx.request_repaint();
         }
         if discard {
@@ -666,11 +678,14 @@ impl KdiffApp {
 
 
     fn receive_launches(&mut self, ctx: &egui::Context, starting: bool) {
-        if let Some(incoming) = &self.incoming {
-            for request in incoming.try_iter() {
-                self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore);
-                self.waiting_launches.push_back(request);
+        let requests: Vec<_> = self.incoming.as_ref().map(|incoming| incoming.try_iter().collect()).unwrap_or_default();
+        for request in requests {
+            self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore | OpenDocument::OpenDialog);
+            if request.document == OpenDocument::OpenDialog {
+                self.handle_open_dialog_launch(request.completion);
+                continue;
             }
+            self.waiting_launches.push_back(request);
         }
         while !self.tab_switch_blocked() {
             let Some(request) = self.waiting_launches.pop_front() else {
@@ -679,9 +694,9 @@ impl KdiffApp {
             if request.completion.is_canceled() {
                 continue;
             }
-            let (on_close, canceled, on_dispatch, last_dir) = match request.completion {
-                OpenCompletion::TabClosed { result, canceled } => (Some(result), Some(canceled), None, None),
-                OpenCompletion::Dispatched { result, last_dir } => (None, None, Some(result), last_dir),
+            let (on_close, canceled, on_dispatch) = match request.completion {
+                OpenCompletion::TabClosed { result, canceled } => (Some(result), Some(canceled), None),
+                OpenCompletion::Dispatched { result } => (None, None, Some(result)),
             };
             if request.document == OpenDocument::Restore {
                 let restored = self.restore_tabs(ctx);
@@ -691,7 +706,6 @@ impl KdiffApp {
                 continue;
             }
             if let OpenDocument::OpenMany(list) = request.document {
-                self.set_last_dir(last_dir);
                 if list.is_empty() {
                     if let Some(completion) = on_close.or(on_dispatch) {
                         let _ = completion.send(true);
@@ -747,7 +761,6 @@ impl KdiffApp {
                 }
                 continue;
             }
-            self.set_last_dir(last_dir);
             self.tab.completion = on_close.map(TabCompletion::Single);
             self.tab.canceled = canceled;
             let dispatched = match request.document {
@@ -766,12 +779,33 @@ impl KdiffApp {
                     self.tab.form.set_labels(labels);
                     true
                 }
-                OpenDocument::OpenMany(_) | OpenDocument::Restore => false,
+                OpenDocument::OpenMany(_) | OpenDocument::Restore | OpenDocument::OpenDialog => false,
             };
             if let Some(completion) = on_dispatch {
                 let _ = completion.send(dispatched);
             }
             self.reveal_tab = true;
+        }
+    }
+
+
+    /// Acknowledges an argument-free launch at once and opens (or queues) the owned Open dialog in front of the main window.
+    fn handle_open_dialog_launch(&mut self, completion: OpenCompletion) {
+        if completion.is_canceled() {
+            return;
+        }
+        if self.open_dialog.is_none() {
+            if self.tab_switch_blocked() {
+                self.pending_open_dialog = true;
+            } else {
+                self.open_dialog = Some(OpenForm::default());
+                self.open_dialog_wait_since = Some(Instant::now());
+            }
+        }
+        match completion {
+            OpenCompletion::TabClosed { result, .. } | OpenCompletion::Dispatched { result } => {
+                let _ = result.send(true);
+            }
         }
     }
 
@@ -847,12 +881,13 @@ impl KdiffApp {
         tabs
     }
 
-    /// Opens the tabs of the last run again and activates the one that was active. False when the setting is off, there are none, or none could be opened.
+    /// Opens the tabs saved across an update restart, clears the saved list so it is one-shot, and activates the tab that was active. False when none were saved or none could be opened.
     fn restore_tabs(&mut self, ctx: &egui::Context) -> bool {
-        if !self.config.view.restore_tabs {
+        let tabs = std::mem::take(&mut self.config.tabs);
+        if tabs.open.is_empty() {
             return false;
         }
-        let tabs = self.config.tabs.clone();
+        self.save_config(false);
         let mut opened = Vec::new();
         for files in tabs.open {
             if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
@@ -867,6 +902,18 @@ impl KdiffApp {
         }
         self.reveal_tab = true;
         !opened.is_empty()
+    }
+
+
+    fn enlarge_window(&mut self, ctx: &egui::Context) {
+        if !self.window_enlarged {
+            let monitor_size = ctx.input(|input| input.viewport().monitor_size);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(crate::window_placement::default_size(monitor_size)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            self.window_enlarged = true;
+            self.window_settling = true;
+            self.expect_maximized = true;
+        }
     }
 
     /// Records where the main window is. Until the window got its working size it still has the small one it starts with, which is not the user's choice and is not recorded. The window reports that size for a frame or more after it was told to grow.
@@ -892,6 +939,7 @@ impl KdiffApp {
             if let Some(saved) = &self.config.window {
                 if saved.maximized {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    self.expect_maximized = true;
                 }
                 if saved.minimized && !self.activate_window {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -904,6 +952,9 @@ impl KdiffApp {
             });
             let (viewport, pixels_per_point) = ctx.input(|input| (input.viewport().clone(), input.pixels_per_point));
             self.record_window_placement(&viewport, pixels_per_point, monitor);
+        }
+        if !self.window_enlarged && (self.open_dialog.is_some() || self.pending_open_dialog) {
+            self.enlarge_window(ctx);
         }
         if self.activate_window {
             if ctx.input(|input| input.viewport().minimized == Some(true)) {
@@ -1160,13 +1211,7 @@ Shortcut: {}", link.display()),
                     self.jump_to(region);
                 }
                 self.tab.error = None;
-                if !self.window_enlarged {
-                    let monitor_size = ctx.input(|input| input.viewport().monitor_size);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(crate::window_placement::default_size(monitor_size)));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    self.window_enlarged = true;
-                    self.window_settling = true;
-                }
+                self.enlarge_window(ctx);
             }
             HostMessage::Event(Event::Delta(delta)) => {
                 let from_undo = delta.cause.as_ref().is_some_and(|cause| self.tab.pending.get(cause) == Some(&Pending::UndoRedo));
@@ -1542,8 +1587,96 @@ Shortcut: {}", link.display()),
     }
 
     fn open_form(&mut self) {
-        if let Some(open_window) = &self.open_window && let Err(error) = open_window() {
-            self.report_error(format!("Cannot start the Open window: {error}"));
+        if self.open_dialog.is_none() && !self.tab_switch_blocked() {
+            self.open_dialog = Some(OpenForm::default());
+            self.open_dialog_wait_since = None;
+        }
+    }
+
+
+    fn open_in_tab(&mut self, ctx: &egui::Context, files: OpenFiles) -> bool {
+        if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
+            return false;
+        }
+        self.tab.required_output = files.output.clone();
+        self.tab.form.set_files(&files);
+        let dispatched = self.open_files(files);
+        self.reveal_tab = true;
+        dispatched
+    }
+
+
+    /// Waits briefly for a freshly launched or restored main window to finish maximizing or positioning so the native Open dialog centers over its final rectangle.
+    fn open_dialog_window_ready(&mut self, ctx: &egui::Context) -> bool {
+        let Some(since) = self.open_dialog_wait_since else {
+            return true;
+        };
+        if ctx.embed_viewports() {
+            self.open_dialog_wait_since = None;
+            self.expect_maximized = false;
+            return true;
+        }
+        let viewport = ctx.input(|input| input.viewport().clone());
+        let timed_out = since.elapsed() >= OPEN_DIALOG_SETTLE_TIMEOUT;
+        let ready = !self.restore_window_state
+            && !self.activate_window
+            && viewport.minimized != Some(true)
+            && viewport.outer_rect.is_some()
+            && (!self.expect_maximized || viewport.maximized == Some(true));
+        if ready || timed_out {
+            self.open_dialog_wait_since = None;
+            self.expect_maximized = false;
+            return true;
+        }
+        false
+    }
+
+
+    fn show_open_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending_open_dialog && !self.tab_switch_blocked() {
+            self.pending_open_dialog = false;
+            self.open_dialog = Some(OpenForm::default());
+            self.open_dialog_wait_since = Some(Instant::now());
+        }
+        if self.open_dialog.is_none() || self.updater.update_window.is_some() || self.close_confirmation.is_some() {
+            return;
+        }
+        if !self.open_dialog_window_ready(ctx) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            return;
+        }
+        let Some(form) = self.open_dialog.as_mut() else { return };
+        let mut action = None;
+        let spec = DialogSpec { id: "open_dialog", title: "Open", width: open_dialog::DIALOG_WIDTH, closable: true, resizable: None };
+        let closed = self.dialogs.show(ctx, &spec, |ui| {
+            action = form.show(ui, None, None, true);
+        });
+        if action.is_none() && closed {
+            action = Some(FormAction::Cancel);
+        }
+        match action {
+            Some(FormAction::Browse(document)) => {
+                if let Some(path) = self.pick_open_path(document.clone())
+                    && let Some(form) = self.open_dialog.as_mut()
+                {
+                    form.set_path(document, &path);
+                }
+            }
+            Some(FormAction::Run) => {
+                let confirmed = self.open_dialog.as_ref().and_then(OpenForm::confirmed_files);
+                if let Some(files) = confirmed {
+                    self.open_dialog = None;
+                    self.open_dialog_wait_since = None;
+                    self.open_in_tab(ctx, files);
+                    ctx.request_repaint();
+                }
+            }
+            Some(FormAction::Cancel) => {
+                self.open_dialog = None;
+                self.open_dialog_wait_since = None;
+                ctx.request_repaint();
+            }
+            None => {}
         }
     }
 
@@ -1994,7 +2127,7 @@ Shortcut: {}", link.display()),
             Some((document, _)) => document,
             None => return,
         };
-        if self.tab.mirror.is_none() || self.close_confirmation.is_some() || self.settings.is_some() || self.updater.update_window.is_some() || self.tab.eol_prompt.is_some() || ctx.text_edit_focused() {
+        if self.tab.mirror.is_none() || self.close_confirmation.is_some() || self.open_dialog.is_some() || self.settings.is_some() || self.updater.update_window.is_some() || self.tab.eol_prompt.is_some() || ctx.text_edit_focused() {
             return;
         }
         let accepts_tab = self.output_accepts_tab(ctx);
@@ -2791,7 +2924,8 @@ Shortcut: {}", link.display()),
         let is_merge = self.is_merge();
         let mut state = CommandState { enabled: true, checked: None, disabled_hint: None };
         match command {
-            UiCommand::Open | UiCommand::Exit | UiCommand::Settings | UiCommand::About | UiCommand::CheckForUpdates => {}
+            UiCommand::Exit | UiCommand::Settings | UiCommand::About | UiCommand::CheckForUpdates => {}
+            UiCommand::Open => state.enabled = !self.tab_switch_blocked(),
             UiCommand::Reload | UiCommand::Find | UiCommand::FindNext | UiCommand::FindPrevious | UiCommand::GoToLine | UiCommand::Navigate(_) => state.enabled = has_session,
             UiCommand::PreviousConflictAcrossTabs | UiCommand::NextConflictAcrossTabs => {
                 state.enabled = self.has_any_session() && !self.tab_switch_blocked() && self.tab_drag.is_none();
@@ -3323,6 +3457,30 @@ Shortcut: {}", link.display()),
         }
     }
 
+    /// Whether a tab without a loaded comparison should show the inline Open form (opening spinner, partial CLI prefill, or an open error) instead of the empty workspace.
+    fn shows_tab_form(&self) -> bool {
+        self.is_opening() || self.tab.error.is_some() || self.tab.form != OpenForm::default()
+    }
+
+
+    /// Clean empty workspace shown when no comparison is open and no inline form is active. Returns whether Open Files was clicked.
+    fn show_empty_workspace(&self, ui: &mut egui::Ui) -> bool {
+        let open_shortcut = ui.ctx().format_shortcut(&OPEN_SHORTCUT);
+        let settings_shortcut = ui.ctx().format_shortcut(&SETTINGS_SHORTCUT);
+        let mut open_clicked = false;
+        let top_space = (ui.available_height() * 0.42).max(16.0);
+        ui.vertical_centered(|ui| {
+            ui.add_space(top_space);
+            ui.label(RichText::new("No comparison open").strong());
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Press {open_shortcut} to open files, or {settings_shortcut} to change settings.")).weak());
+            ui.add_space(10.0);
+            open_clicked = ui.button(EMPTY_WORKSPACE_OPEN_LABEL).clicked();
+        });
+        open_clicked
+    }
+
+
     fn show_tab_form(&mut self, ui: &mut egui::Ui) -> Option<FormAction> {
         if self.is_opening() {
             ui.horizontal(|ui| {
@@ -3414,7 +3572,7 @@ impl eframe::App for KdiffApp {
             self.show_toolbar(ui);
         }
         self.show_tabs(ui);
-        if self.close_confirmation.is_none() && self.updater.update_window.is_none() && self.tab.eol_prompt.is_none() {
+        if self.close_confirmation.is_none() && self.open_dialog.is_none() && self.updater.update_window.is_none() && self.tab.eol_prompt.is_none() {
             self.handle_shortcuts(&ctx);
         }
         if self.exiting {
@@ -3431,6 +3589,7 @@ impl eframe::App for KdiffApp {
         let pane_options = self.pane_options();
 
         let mut form_action = None;
+        let mut open_requested = false;
         let mut pane_actions = Vec::new();
         let mut find_events = Vec::new();
         let mut go_to_line_event = None;
@@ -3440,7 +3599,11 @@ impl eframe::App for KdiffApp {
         match self.tab.mirror.as_ref() {
             None => {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    form_action = self.show_tab_form(ui);
+                    if self.shows_tab_form() {
+                        form_action = self.show_tab_form(ui);
+                    } else {
+                        open_requested = self.show_empty_workspace(ui);
+                    }
                 });
             }
             Some(mirror) => {
@@ -3483,10 +3646,14 @@ impl eframe::App for KdiffApp {
         if let Some(action) = form_action {
             self.handle_form_action(action);
         }
+        if open_requested {
+            self.open_form();
+        }
         if let Some(style) = eol_pick {
             self.send(Command::SetOutputEol(style), Pending::SetOutputEol);
         }
         self.show_palette(&ctx, palette_top);
+        self.show_open_dialog(&ctx);
         self.show_inset_prompt(&ctx);
         self.show_eol_prompt(&ctx);
         self.show_heuristics(&ctx);
@@ -4168,13 +4335,19 @@ mod tests {
 
     fn restore_request() -> (OpenRequest, std::sync::mpsc::Receiver<bool>) {
         let (result, restored) = std::sync::mpsc::channel();
-        (OpenRequest { document: OpenDocument::Restore, completion: OpenCompletion::Dispatched { result, last_dir: None } }, restored)
+        (OpenRequest { document: OpenDocument::Restore, completion: OpenCompletion::Dispatched { result } }, restored)
+    }
+
+    fn open_dialog_request() -> (OpenRequest, std::sync::mpsc::Receiver<bool>) {
+        let (result, opened) = std::sync::mpsc::channel();
+        (OpenRequest { document: OpenDocument::OpenDialog, completion: OpenCompletion::Dispatched { result } }, opened)
     }
 
     #[test]
-    fn a_restore_launch_opens_the_tabs_of_the_last_run_and_activates_the_one_that_was_active() {
+    fn a_restore_launch_opens_the_saved_tabs_activates_the_previous_one_and_clears_them() {
         let (mut app, launch, hosts, ctx) = app_taking_launches();
-        app.config.tabs = TabsConfig { open: vec![files_named("a1", "b1"), files_named("a2", "b2"), files_named("a3", "b3")], active: 1 };
+        let saved = TabsConfig { open: vec![files_named("a1", "b1"), files_named("a2", "b2"), files_named("a3", "b3")], active: 1 };
+        app.config.tabs = saved.clone();
         let (request, restored) = restore_request();
         launch.send(request).unwrap();
         app.receive_startup_launches(&ctx);
@@ -4182,44 +4355,54 @@ mod tests {
         assert_eq!(app.tab_ids().len(), 3);
         assert_eq!(app.tab.form.files(), Some(files_named("a2", "b2")));
         assert!(app.tab.completion.is_none() && app.background.iter().all(|tab| tab.completion.is_none()));
+        assert_eq!(app.config.tabs, TabsConfig::default(), "saved update-restart tabs are consumed once");
         let commands: Vec<Command> = hosts.borrow().iter().map(|host| host.recv().unwrap().command).collect();
         assert_eq!(commands, [1, 2, 3].map(|index| Command::Open(files_named(&format!("a{index}"), &format!("b{index}")))));
-        assert_eq!(app.remembered_tabs(), app.config.tabs, "tabs still opening are remembered by their forms");
+        assert_eq!(app.remembered_tabs(), saved, "tabs still opening are remembered by their forms");
     }
 
     #[test]
-    fn a_restore_launch_opens_nothing_when_the_setting_is_off_or_no_tabs_are_saved() {
+    fn a_restore_launch_opens_nothing_when_no_tabs_are_saved() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
         let (request, restored) = restore_request();
         launch.send(request).unwrap();
         app.receive_startup_launches(&ctx);
         assert!(!restored.try_recv().unwrap(), "nothing saved");
-        app.config.tabs.open = vec![files_named("a1", "b1")];
-        app.config.view.restore_tabs = false;
-        let (request, restored) = restore_request();
-        launch.send(request).unwrap();
-        app.receive_launches(&ctx, false);
-        assert!(!restored.try_recv().unwrap(), "the setting is off");
         assert!(app.tab.is_blank() && app.background.is_empty());
     }
 
     #[test]
-    fn exit_remembers_the_tabs_opened_in_the_app_but_not_those_a_command_line_waits_for() {
-        let (mut app, launch, _hosts, ctx) = app_taking_launches();
-        let (result, _dispatched) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("a1", "b1")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
-        let (completion, _closed) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("git-a", "git-b")), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
-        let (result, _dispatched) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("a3", "b3")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
-        app.receive_launches(&ctx, false);
-        assert_eq!(app.tab_ids().len(), 3);
+    fn tabs_are_saved_only_when_restarting_for_an_update_and_not_on_normal_exit() {
+        let setup = || {
+            let (mut app, launch, _hosts, ctx) = app_taking_launches();
+            let (result, _dispatched) = std::sync::mpsc::channel();
+            launch.send(OpenRequest { document: OpenDocument::Open(files_named("a1", "b1")), completion: OpenCompletion::Dispatched { result } }).unwrap();
+            let (completion, _closed) = std::sync::mpsc::channel();
+            launch.send(OpenRequest { document: OpenDocument::Open(files_named("git-a", "git-b")), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
+            let (result, _dispatched) = std::sync::mpsc::channel();
+            launch.send(OpenRequest { document: OpenDocument::Open(files_named("a3", "b3")), completion: OpenCompletion::Dispatched { result } }).unwrap();
+            app.receive_launches(&ctx, false);
+            (app, ctx)
+        };
         let expected = TabsConfig { open: vec![files_named("a1", "b1"), files_named("a3", "b3")], active: 1 };
+
+        // Normal exit never saves tabs and clears any stale ones.
+        let (mut app, ctx) = setup();
+        assert_eq!(app.tab_ids().len(), 3);
         assert_eq!(app.remembered_tabs(), expected);
         app.switch_tab(&ctx, false);
         assert_eq!(app.remembered_tabs().active, 0, "the active tab is the command line's, which is not remembered");
         app.switch_tab(&ctx, false);
         assert_eq!(app.remembered_tabs().active, 0);
+        app.config.tabs = expected.clone();
+        app.exit(&ctx, true);
+        assert_eq!(app.config.tabs, TabsConfig::default());
+
+        // An update restart saves the app-opened tabs (excluding CLI tabs) so the relaunched executable can restore them.
+        let (mut app, ctx) = setup();
+        app.switch_tab(&ctx, false);
+        app.switch_tab(&ctx, false);
+        app.restart = Some(PathBuf::from("kdiff4-updated.exe"));
         app.exit(&ctx, true);
         assert_eq!(app.config.tabs, TabsConfig { open: expected.open, active: 0 });
     }
@@ -4263,7 +4446,7 @@ mod tests {
     fn a_batch_launch_into_an_existing_window_focuses_the_first_new_tab_and_cancels_as_a_group() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
         let (existing_done, _) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result: existing_done, last_dir: None } }).unwrap();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result: existing_done } }).unwrap();
         app.receive_launches(&ctx, false);
         assert_eq!(app.tab_ids(), [0]);
 
@@ -4307,7 +4490,7 @@ mod tests {
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
         let files = OpenFiles { a: "another-a.txt".into(), b: "another-b.txt".into(), ..OpenFiles::default() };
         let (result, dispatched) = std::sync::mpsc::channel();
-        let completion = OpenCompletion::Dispatched { result, last_dir: None };
+        let completion = OpenCompletion::Dispatched { result };
         launch.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion }).unwrap();
         app.receive_launches(&ctx, false);
 
@@ -4322,24 +4505,167 @@ mod tests {
 
 
     #[test]
-    fn file_open_starts_a_separate_window_without_blocking_the_main_window() {
+    fn file_open_and_ctrl_t_open_the_owned_open_dialog_and_block_tab_switching() {
         let (mut app, host, ctx) = app_with_session();
-        let (opened, opens) = std::sync::mpsc::channel();
-        app.set_open_window(move || {
-            opened.send(()).unwrap();
-            Ok(())
-        });
-        app.open_form();
-        press(&mut app, &ctx, Key::O, Modifiers::COMMAND);
-        press(&mut app, &ctx, Key::T, Modifiers::COMMAND);
-        press(&mut app, &ctx, Key::T, Modifiers::COMMAND.plus(Modifiers::SHIFT));
-        assert_eq!(opens.try_iter().count(), 3);
-        assert_eq!(app.tab_ids(), [0]);
-        assert!(!app.tab_switch_blocked());
         assert!(app.activate_new_tab(&ctx));
-        app.switch_tab(&ctx, false);
-        assert_eq!(app.tab.id, 0);
+        app.open_form();
+        assert!(app.open_dialog.is_some());
+        assert!(app.tab_switch_blocked());
+        app.open_dialog = None;
+
+        press(&mut app, &ctx, Key::O, Modifiers::COMMAND);
+        assert!(app.open_dialog.is_some());
+        app.open_dialog = None;
+
+        press(&mut app, &ctx, Key::T, Modifiers::COMMAND);
+        assert!(app.open_dialog.is_some());
+        assert_eq!(app.tab_ids(), [0, 1]);
         assert_eq!(sent(app, host), []);
+    }
+
+
+    #[test]
+    fn open_dialog_launch_shows_dialog_over_empty_workspace_and_allows_settings_after_closing() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, launch, _hosts, _ctx) = app_taking_launches();
+        let (request, opened) = open_dialog_request();
+        launch.send(request).unwrap();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(960.0, 640.0))
+            .with_accessibility_check(false)
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut KdiffApp| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            }, app);
+        harness.run();
+        assert!(opened.try_recv().unwrap());
+        assert!(harness.state().open_dialog.is_some());
+        assert!(harness.state().window_enlarged, "first-run empty window must enlarge behind the Open dialog");
+        harness.get_by_label("Run");
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+
+        assert!(harness.state().open_dialog.is_none());
+        assert!(!harness.state().exiting);
+        harness.get_by_label("No comparison open");
+        harness.get_by_label(EMPTY_WORKSPACE_OPEN_LABEL);
+        assert!(harness.query_by_label("Run").is_none(), "empty workspace does not duplicate the inline Open form");
+
+        // Closing the Open dialog leaves the main window usable for Settings and re-opening files.
+        let harness_ctx = harness.ctx.clone();
+        harness.state_mut().open_settings(&harness_ctx);
+        harness.run();
+        assert!(harness.state().settings.is_some());
+        harness.state_mut().close_settings(&harness_ctx, SettingsAction::Cancel);
+        harness.run();
+        assert!(harness.state().settings.is_none());
+
+        harness.get_by_label(EMPTY_WORKSPACE_OPEN_LABEL).click();
+        harness.run();
+        assert!(harness.state().open_dialog.is_some());
+    }
+
+
+    #[test]
+    fn submitting_the_open_dialog_reuses_a_blank_tab_then_opens_a_new_tab() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, _launch, hosts, _ctx) = app_taking_launches();
+        let first = files_named("first-a.txt", "first-b.txt");
+        let second = files_named("second-a.txt", "second-b.txt");
+        let mut form = OpenForm::default();
+        form.set_files(&first);
+        app.open_dialog = Some(form);
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(960.0, 640.0))
+            .with_accessibility_check(false)
+            .with_context_setup(egui_extras::install_image_loaders)
+            .build_ui_state(|ui, app: &mut KdiffApp| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::logic(app, ui.ctx(), &mut frame);
+                eframe::App::ui(app, ui, &mut frame);
+            }, app);
+        harness.get_by_label("Run").click();
+        harness.run_steps(2);
+        assert!(harness.state().open_dialog.is_none());
+        assert_eq!(harness.state().tab_ids(), [0], "first comparison reuses the blank tab");
+        assert_eq!(hosts.borrow()[0].recv().unwrap().command, Command::Open(first));
+
+        let mut second_form = OpenForm::default();
+        second_form.set_files(&second);
+        harness.state_mut().open_dialog = Some(second_form);
+        harness.run_steps(2);
+        harness.get_by_label("Run").click();
+        harness.run_steps(2);
+        assert!(harness.state().open_dialog.is_none());
+        assert_eq!(harness.state().tab_ids(), [0, 1], "subsequent submission opens a new tab");
+        assert_eq!(hosts.borrow()[1].recv().unwrap().command, Command::Open(second));
+    }
+
+
+    #[test]
+    fn open_dialog_launch_acknowledges_at_once_and_waits_for_blocking_dialogs() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        app.open_settings(&ctx);
+        let (request, opened) = open_dialog_request();
+        launch.send(request).unwrap();
+        app.receive_launches(&ctx, false);
+        assert!(opened.try_recv().unwrap(), "launcher must not hang while another modal dialog is open");
+        assert!(app.activate_window);
+        assert!(app.open_dialog.is_none());
+        assert!(app.pending_open_dialog);
+
+        app.close_settings(&ctx, SettingsAction::Cancel);
+        ctx.run_ui(egui::RawInput::default(), |ui| app.show_open_dialog(ui.ctx())).drop_without_applying_deltas();
+        assert!(!app.pending_open_dialog);
+        assert!(app.open_dialog.is_some());
+
+        // Another argument-free launch while the Open dialog is already visible acknowledges immediately.
+        app.activate_window = false;
+        let (second_request, second_opened) = open_dialog_request();
+        launch.send(second_request).unwrap();
+        app.receive_launches(&ctx, false);
+        assert!(second_opened.try_recv().unwrap());
+        assert!(app.activate_window);
+        assert!(app.open_dialog.is_some());
+    }
+
+
+    #[test]
+    fn prefill_and_open_errors_keep_the_inline_form_while_blank_tabs_use_empty_workspace() {
+        let (mut app, _host, _ctx) = app_with_session();
+        app.tab.mirror = None;
+        assert!(!app.shows_tab_form());
+
+        app.tab.form.set_path(Document::A, Path::new("only-a.txt"));
+        assert!(app.shows_tab_form());
+
+        app.tab.form = OpenForm::default();
+        app.tab.error = Some("cannot read file".into());
+        assert!(app.shows_tab_form());
+    }
+
+
+    #[test]
+    fn canceling_window_close_after_an_update_clears_pending_restart() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, _host, _ctx) = app_with_session();
+        app.restart = Some(PathBuf::from("kdiff4-updated.exe"));
+        app.close_confirmation = Some(CloseConfirmation::Window);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 480.0))
+            .build_ui_state(|ui, app: &mut KdiffApp| {
+                app.show_close_confirmation(ui.ctx());
+            }, app);
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().close_confirmation.is_none());
+        assert_eq!(harness.state().restart, None);
     }
 
 
@@ -4433,7 +4759,7 @@ mod tests {
     fn canceling_a_cli_tab_closes_only_that_tab_without_confirmation() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
         let (result, _dispatched) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result } }).unwrap();
         let (completion, _closed) = std::sync::mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
         launch.send(OpenRequest {
@@ -4486,7 +4812,7 @@ mod tests {
     fn canceling_a_queued_cli_launch_drops_it_before_opening() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
         let (result, _dispatched) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result, last_dir: None } }).unwrap();
+        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result } }).unwrap();
         app.receive_launches(&ctx, false);
         app.close_confirmation = Some(CloseConfirmation::Window);
 

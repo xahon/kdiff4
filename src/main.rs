@@ -44,7 +44,7 @@ struct Cli {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Launch {
-    OpenWindow,
+    OpenDialog,
     Request(OpenDocument),
     NoDifferences(PathBuf, PathBuf),
 }
@@ -73,7 +73,7 @@ fn plan_launch(cli: Cli) -> Result<Launch, String> {
             (false, false) => Ok(Launch::Request(OpenDocument::Open(OpenFiles { a, b, c: None, output: None, labels, allow_missing: Vec::new() }))),
         },
         (Some(a), Some(b), c) => Ok(Launch::Request(OpenDocument::Open(OpenFiles { a, b, c, output, labels, allow_missing: Vec::new() }))),
-        (None, _, _) if output.is_none() && labels == Labels::default() => Ok(Launch::OpenWindow),
+        (None, _, _) if output.is_none() && labels == Labels::default() => Ok(Launch::OpenDialog),
         (a, _, _) => {
             let paths = [(Document::A, a), (Document::D, output)]
                 .into_iter()
@@ -104,7 +104,7 @@ fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
         let (server, incoming, waker) = instance::Server::start(directory).context("cannot receive launch requests")?;
         let restart = kdiff4_gui::run(client, start_client, incoming, move |wake| {
             let _ = waker.set(wake);
-        }, spawn_open_window).context("GUI failed");
+        }).context("GUI failed");
         drop(server);
         if let Some(exe) = restart? {
             restart_updated_executable(&exe)?;
@@ -120,42 +120,27 @@ fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
 }
 
 
-fn spawn_open_window() -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?)
-        .env_remove(instance::SERVER_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-}
-
-
 fn restart_updated_executable(exe: &std::path::Path) -> anyhow::Result<()> {
-    std::process::Command::new(exe).env_remove(instance::SERVER_ENV).spawn()
+    std::process::Command::new(exe)
+        .env_remove(instance::SERVER_ENV)
+        .env(instance::RESTORE_TABS_ENV, "1")
+        .spawn()
         .with_context(|| format!("cannot restart {}", exe.display()))?;
     Ok(())
 }
 
 
-fn run_open_window() -> anyhow::Result<bool> {
-    let check_for_updates = !instance::has_window().unwrap_or(false);
-    // A first start without files opens the tabs of the last run instead of the Open window, when there are any.
-    if check_for_updates && kdiff4_gui::has_tabs_to_restore() && instance::restore_tabs().unwrap_or(false) {
+fn launch_without_files() -> anyhow::Result<bool> {
+    // Saved tabs are only for restoring open comparisons across an in-place update restart.
+    let restore_after_update = std::env::var_os(instance::RESTORE_TABS_ENV).is_some();
+    if restore_after_update
+        && !instance::has_window().unwrap_or(false)
+        && kdiff4_gui::has_tabs_to_restore()
+        && instance::restore_tabs().unwrap_or(false)
+    {
         return Ok(true);
     }
-    let _logger = check_for_updates.then(logging::init);
-    let restart = kdiff4_gui::run_open_window(check_for_updates, |files, last_dir| {
-        match instance::open_from_form(files, last_dir) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("Kdiff4 could not accept the files.".into()),
-            Err(error) => Err(format!("{error:#}")),
-        }
-    }).context("cannot show the Open window")?;
-    if let Some(exe) = restart {
-        restart_updated_executable(&exe)?;
-    }
-    Ok(true)
+    instance::open_dialog()
 }
 
 
@@ -192,7 +177,7 @@ fn main() -> ExitCode {
         }
     };
     match launch {
-        Launch::OpenWindow => exit_code(run_open_window()),
+        Launch::OpenDialog => exit_code(launch_without_files()),
         Launch::Request(document) => exit_code(instance::launch(document)),
         Launch::NoDifferences(left, right) => {
             println!("kdiff4: no differing files in {} and {}", left.display(), right.display());
@@ -291,8 +276,8 @@ mod tests {
     }
 
     #[test]
-    fn no_arguments_start_a_standalone_open_window() {
-        assert_eq!(launch(&[]), Ok(Launch::OpenWindow));
+    fn no_arguments_start_the_main_window_with_the_open_dialog() {
+        assert_eq!(launch(&[]), Ok(Launch::OpenDialog));
     }
 
     #[test]

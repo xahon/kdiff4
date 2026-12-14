@@ -25,10 +25,9 @@ const REGION_BOXES: Section = Section { id: "region_boxes", title: "Region boxes
 const JUMPED_TO_REGION: Section = Section { id: "jumped_to_region", title: "Jumped-to region: Highlight", words: "background color current region" };
 const ALIGNMENTS: Section = Section { id: "alignments", title: "Alignments: Gutter and navigation", words: "gutter color inset arrow gap jump stops previous next difference" };
 const DOCUMENT_COLORS: Section = Section { id: "document_colors", title: "Documents: Colors", words: "a b c differs from all red fold ellipsis color" };
-pub const RESTORE_TABS_LABEL: &str = "Reopen the tabs of the last run on start";
 pub const STOP_AT_TAB_ENDS_LABEL: &str = "Stop at the first and last tab when switching tabs";
 const WINDOW_APPEARANCE: Section = Section { id: "window_appearance", title: "Window: Appearance", words: "theme light dark system ui text color corner radius" };
-const WINDOW_TABS: Section = Section { id: "window_tabs", title: "Window: Tabs", words: "reopen restore tabs last run start switch cycle wrap first last alt ctrl" };
+const WINDOW_TABS: Section = Section { id: "window_tabs", title: "Window: Tabs", words: "tabs switch cycle wrap first last alt ctrl" };
 const BOTTOM_CONTROLS: Section = Section { id: "bottom_controls_appearance", title: "Bottom Controls", words: "bottom switch tint outline color" };
 const SUCCESS_BLINK: Section = Section { id: "success_blink_appearance", title: "Success Blink", words: "enable blink color peak alpha animation time save" };
 const HEURISTICS: Section = Section { id: "comparison_heuristics", title: "Heuristics Alignment", words: "extractor tree-sitter functions entities" };
@@ -550,10 +549,6 @@ impl SettingsDialog {
         });
         section(ui, filter, &WINDOW_TABS, |ui| {
             ui.label("");
-            ui.checkbox(&mut self.draft.restore_tabs, RESTORE_TABS_LABEL)
-                .on_hover_text("When Kdiff4 starts without files, open the comparisons its window had when it was closed, instead of the Open window. Only the files are opened again, not unsaved merge work, and tabs opened from a command line are not kept.");
-            ui.end_row();
-            ui.label("");
             ui.checkbox(&mut self.draft.stop_at_tab_ends, STOP_AT_TAB_ENDS_LABEL)
                 .on_hover_text("Disallow Alt+Left, Alt+Right, Ctrl+Tab and Ctrl+Shift+Tab from wrapping past the first or last tab.");
             ui.end_row();
@@ -833,19 +828,6 @@ mod tests {
         harness.get_by_label(SUCCESS_BLINK.title);
         assert!(harness.query_by_label(PANES_TEXT.title).is_none());
     }
-
-    #[test]
-    fn the_tabs_section_turns_reopening_the_tabs_off() {
-        use egui_kittest::kittest::Queryable;
-
-        let mut harness = search_harness("reopen tabs");
-        harness.get_by_label(WINDOW_TABS.title);
-        assert!(harness.state().draft().restore_tabs);
-        harness.get_by_label(RESTORE_TABS_LABEL).click();
-        harness.run();
-        assert!(!harness.state().draft().restore_tabs);
-    }
-
 
     #[test]
     fn the_tabs_section_toggles_stopping_at_tab_ends_and_defaults_it_on() {

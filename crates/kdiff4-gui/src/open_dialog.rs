@@ -1,20 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
 
-use eframe::egui_wgpu::wgpu::rwh::HasWindowHandle;
-use egui::{Align, Button, Color32, Id, Label, Layout, Margin, Rect, RichText, TextEdit, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetText, pos2, vec2};
+use egui::{Align, Button, Color32, Id, Label, Layout, Margin, RichText, TextEdit, TextStyle, TextWrapMode, Ui, WidgetText, vec2};
 use kdiff4_protocol::{Document, Labels, OpenFiles};
 
-use crate::{GuiError, config, theme};
-use crate::dialog_window::DialogWindows;
 use crate::paths::clean_path_text;
-use crate::updater::{UpdateWindow, Updater};
 
 /// The form fills the window or dialog up to this width; path fields take whatever the labels and buttons leave.
 const FORM_MAX_WIDTH: f32 = 720.0;
+pub(crate) const DIALOG_WIDTH: f32 = FORM_MAX_WIDTH;
 const MIN_FIELD_WIDTH: f32 = 80.0;
-const WINDOW_MIN_WIDTH: f32 = 460.0;
-const WINDOW_MARGIN: Margin = Margin::same(12);
 
 /// Paths typed or picked in the Open dialog, in `Document::ALL` order, plus labels and missing-side flags from the command line, which the dialog keeps but doesn't show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,210 +129,6 @@ pub fn path_row_height(ui: &Ui) -> f32 {
     let padding = Margin::from(spacing.button_padding).sum().y;
     let text = ui.text_style_height(&TextStyle::Body) + spacing.extra_text_line_spacing.max(0.0);
     spacing.interact_size.y.max((text + padding).ceil())
-}
-
-
-pub fn run_window(
-    check_for_updates: bool,
-    submit: impl Fn(OpenFiles, Option<PathBuf>) -> Result<(), String> + Send + Sync + 'static,
-) -> Result<Option<PathBuf>, GuiError> {
-    let options = eframe::NativeOptions {
-        centered: true,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Open")
-            .with_inner_size(vec2(FORM_MAX_WIDTH, 200.0) + WINDOW_MARGIN.sum())
-            .with_min_inner_size(vec2(WINDOW_MIN_WIDTH, 0.0)),
-        ..Default::default()
-    };
-    let (restart, restarted) = mpsc::channel();
-    eframe::run_native("Open", options, Box::new(move |cc| {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        let loaded = config::default_config_path().and_then(|path| match config::load(&path) {
-            Ok(settings) => Some((path, settings)),
-            Err(error) => {
-                log::error!("{error}");
-                None
-            }
-        });
-        let (config_path, settings) = loaded.map_or_else(|| (None, config::GuiConfig::default()), |(path, settings)| (Some(path), settings));
-        theme::apply_choice(&cc.egui_ctx, settings.view.theme.clone());
-        theme::apply_style(&cc.egui_ctx, &settings.view);
-        let mut updater = Updater::default();
-        if check_for_updates {
-            updater.begin_startup_update_tasks(&cc.egui_ctx, &settings.updates, crate::update_check::release_url());
-        }
-        Ok(Box::new(OpenWindow {
-            form: OpenForm::default(),
-            last_dir: settings.recent.last_dir,
-            picked_dir: None,
-            submit: Arc::new(submit),
-            pending: None,
-            error: None,
-            form_height: None,
-            updater,
-            updates: settings.updates,
-            dialogs: DialogWindows::default(),
-            config_path,
-            restart: Some(restart),
-        }))
-    })).map_err(|error| GuiError::Eframe(error.to_string()))?;
-    Ok(restarted.try_recv().ok())
-}
-
-
-struct OpenWindow<F> {
-    form: OpenForm,
-    last_dir: Option<PathBuf>,
-    picked_dir: Option<PathBuf>,
-    submit: Arc<F>,
-    pending: Option<mpsc::Receiver<Result<(), String>>>,
-    error: Option<String>,
-    form_height: Option<f32>,
-    updater: Updater,
-    updates: config::UpdateConfig,
-    dialogs: DialogWindows,
-    config_path: Option<PathBuf>,
-    restart: Option<mpsc::Sender<PathBuf>>,
-}
-
-
-impl<F> OpenWindow<F>
-where
-    F: Fn(OpenFiles, Option<PathBuf>) -> Result<(), String> + Send + Sync + 'static,
-{
-    fn show_panel(&mut self, ui: &mut Ui) {
-        let update_was_open = self.updater.update_window.is_some();
-        if self.pending.is_none() {
-            let previous = self.updates.clone();
-            self.updater.show(ui.ctx(), &mut self.dialogs, &mut self.updates, false);
-            if self.updates != previous && let Some(path) = &self.config_path {
-                if let Err(error) = config::load(path).and_then(|mut settings| {
-                    if self.updates.last_check_unix != previous.last_check_unix {
-                        settings.updates.last_check_unix = self.updates.last_check_unix;
-                    }
-                    if self.updates.skipped_version != previous.skipped_version {
-                        settings.updates.skipped_version = self.updates.skipped_version.clone();
-                    }
-                    config::save(path, &settings)
-                }) {
-                    log::error!("{error}");
-                }
-            }
-            if let Some(exe) = self.updater.restart.take() {
-                if let Some(restart) = &self.restart {
-                    let _ = restart.send(exe);
-                }
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
-            }
-        }
-        if matches!(self.updater.update_window, Some(UpdateWindow::Installing { .. })) && ui.input(|input| input.viewport().close_requested()) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        let update_open = update_was_open || self.updater.update_window.is_some();
-        let frame = egui::Frame::central_panel(ui.style()).inner_margin(WINDOW_MARGIN);
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            ui.add_enabled_ui(!update_open, |ui| self.show(ui));
-        });
-        if update_was_open && self.updater.update_window.is_none() {
-            ui.ctx().request_repaint();
-        }
-    }
-
-
-    fn show(&mut self, ui: &mut Ui) {
-        if let Some(pending) = &self.pending {
-            match pending.try_recv() {
-                Ok(Ok(())) => {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
-                }
-                Ok(Err(error)) => self.error = Some(error),
-                Err(mpsc::TryRecvError::Disconnected) => self.error = Some("The request to open files was interrupted.".into()),
-                Err(mpsc::TryRecvError::Empty) => {
-                    if ui.input(|input| input.viewport().close_requested()) {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    }
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Sending files to Kdiff4…");
-                    });
-                    return;
-                }
-            }
-            self.pending = None;
-        }
-        let room = ui.available_rect_before_wrap();
-        let width = room.width().min(FORM_MAX_WIDTH);
-        let height = self.form_height.unwrap_or(room.height());
-        let top = room.top() + ((room.height() - height) / 2.0).max(0.0);
-        let rect = Rect::from_min_size(pos2(room.left(), top), vec2(width, room.bottom() - top));
-        let form = ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| self.form.show(ui, None, self.error.as_deref(), true));
-        self.fit_height(ui.ctx(), form.response.rect.height().ceil());
-        let action = form.inner;
-        if !ui.is_enabled() {
-            return;
-        }
-        let action = if ui.input(|input| input.key_pressed(egui::Key::Escape)) { Some(FormAction::Cancel) } else { action };
-        match action {
-            Some(FormAction::Browse(document)) => {
-                if let Some(path) = pick_file(document, self.picked_dir.as_deref().or(self.last_dir.as_deref())) {
-                    self.picked_dir = remembered_dir(&path);
-                    self.form.set_path(document, &path);
-                }
-            }
-            Some(FormAction::Run) => {
-                if let Some(files) = self.form.confirmed_files() {
-                    self.send(ui.ctx(), files);
-                }
-            }
-            Some(FormAction::Cancel) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-            None => {}
-        }
-    }
-
-
-    fn fit_height(&mut self, ctx: &egui::Context, height: f32) {
-        if self.form_height == Some(height) {
-            return;
-        }
-        self.form_height = Some(height);
-        let viewport = ctx.viewport_rect().size();
-        let fitted = height + WINDOW_MARGIN.sum().y;
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(WINDOW_MIN_WIDTH, fitted)));
-        if (viewport.y - fitted).abs() > 1.0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(viewport.x, fitted)));
-        }
-        ctx.request_repaint();
-    }
-
-
-    fn send(&mut self, ctx: &egui::Context, files: OpenFiles) {
-        let (complete, pending) = mpsc::channel();
-        let submit = self.submit.clone();
-        let dir = self.picked_dir.clone();
-        let ctx = ctx.clone();
-        match std::thread::Builder::new().name("kdiff4-open".into()).spawn(move || {
-            let _ = complete.send(submit(files, dir));
-            ctx.request_repaint();
-        }) {
-            Ok(_) => {
-                self.pending = Some(pending);
-                self.error = None;
-            }
-            Err(error) => self.error = Some(format!("Cannot send files to Kdiff4: {error}")),
-        }
-    }
-}
-
-
-impl<F> eframe::App for OpenWindow<F>
-where
-    F: Fn(OpenFiles, Option<PathBuf>) -> Result<(), String> + Send + Sync + 'static,
-{
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        self.show_panel(ui);
-        self.dialogs.end_frame(frame.window_handle().ok().map(|handle| handle.as_raw()));
-    }
 }
 
 
@@ -465,148 +255,24 @@ mod tests {
     }
 
     #[test]
-    fn each_open_window_submits_only_its_own_form_on_run() {
+    fn cancelable_form_emits_run_and_cancel_actions() {
         use egui_kittest::kittest::Queryable;
-        use std::time::Duration;
 
-        let (sent, requests) = mpsc::channel();
-        let submit = Arc::new(move |files, last_dir| {
-            sent.send((files, last_dir)).unwrap();
-            Ok(())
-        });
-        let make_window = || OpenWindow {
-            form: OpenForm::default(),
-            last_dir: None,
-            picked_dir: None,
-            submit: submit.clone(),
-            pending: None,
-            error: None,
-            form_height: None,
-            updater: Updater::default(),
-            updates: config::UpdateConfig::default(),
-            dialogs: DialogWindows::default(),
-            config_path: None,
-            restart: None,
-        };
-        let mut first = make_window();
-        first.form = form(["a.txt", "b.txt", "", ""]);
-        let expected = first.form.files().unwrap();
-        let mut second = make_window();
-        second.form = form(["c.txt", "d.txt", "", ""]);
-        let mut cancel = egui_kittest::Harness::builder().build_ui_state(|ui, window| window.show_panel(ui), second);
-        cancel.get_by_label("Cancel").click();
-        cancel.run();
-        assert!(requests.try_recv().is_err());
-
-        let mut run = egui_kittest::Harness::builder().build_ui_state(|ui, window| window.show_panel(ui), first);
-        run.get_by_label("Run").click();
-        run.run_steps(4);
-        assert_eq!(requests.recv_timeout(Duration::from_secs(5)).unwrap(), (expected, None));
-    }
-
-
-    fn layout_test_window() -> OpenWindow<impl Fn(OpenFiles, Option<PathBuf>) -> Result<(), String>> {
-        OpenWindow {
-            form: form(["a.txt", "b.txt", "", ""]),
-            last_dir: None,
-            picked_dir: None,
-            submit: Arc::new(|_, _| Ok(())),
-            pending: None,
-            error: None,
-            form_height: None,
-            updater: Updater::default(),
-            updates: config::UpdateConfig::default(),
-            dialogs: DialogWindows::default(),
-            config_path: None,
-            restart: None,
-        }
-    }
-
-
-    #[test]
-    fn standalone_open_window_offers_a_newer_release_at_startup() {
-        use egui_kittest::kittest::Queryable;
-        use std::time::{Duration, Instant};
-
-        let mut url = Some(crate::update_check::tests::serve_once("200 OK", r#"{"tag_name":"v99.0.0","html_url":"https://example.com/release"}"#));
-        let mut harness = egui_kittest::Harness::builder().with_size(vec2(720.0, 400.0))
-            .build_ui_state(move |ui, window| {
-                if let Some(url) = url.take() {
-                    window.updater.begin_startup_update_tasks(ui.ctx(), &window.updates, url);
+        let mut harness = egui_kittest::Harness::builder().build_ui_state(
+            |ui, (open_form, action): &mut (OpenForm, Option<FormAction>)| {
+                if let Some(fired) = open_form.show(ui, None, None, true) {
+                    *action = Some(fired);
                 }
-                window.show_panel(ui);
-            }, layout_test_window());
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while harness.state().updater.update_window.is_none() && Instant::now() < deadline {
-            harness.run();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        harness.get_by_label("Update Available");
-        assert_ne!(harness.state().updates.last_check_unix, 0);
-        harness.get_by_label(crate::update_dialog::REMIND_LABEL).click();
-        harness.run_steps(2);
-        assert!(harness.state().updater.update_window.is_none());
-    }
-
-
-    #[test]
-    fn the_open_window_fits_the_form_height_and_grows_for_errors() {
-        let mut window = layout_test_window();
-        let ctx = egui::Context::default();
-        let width = 520.0;
-        let fitted_height = |window: &mut OpenWindow<_>, height| {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height))), ..Default::default() };
-            let output = ctx.run_ui(input, |ui| window.show_panel(ui));
-            let size = output.viewport_output[&egui::ViewportId::ROOT].commands.iter().find_map(|command| {
-                if let egui::ViewportCommand::InnerSize(size) = command { Some(size.clone()) } else { None }
-            });
-            output.drop_without_applying_deltas();
-            size
-        };
-        let normal = fitted_height(&mut window, 224.0).unwrap();
-        assert_eq!(normal.x, width);
-        assert!(normal.y < 180.0, "{normal:?}");
-        assert_eq!(normal.y, window.form_height.unwrap() + WINDOW_MARGIN.sum().y);
-        assert_eq!(fitted_height(&mut window, normal.y), None);
-
-        window.error = Some("Could not send the files to Kdiff4. ".repeat(8));
-        let with_error = fitted_height(&mut window, normal.y).unwrap();
-        assert!(with_error.y > normal.y);
-        assert_eq!(fitted_height(&mut window, with_error.y), None);
-        window.error = None;
-        assert_eq!(fitted_height(&mut window, with_error.y), Some(normal));
-    }
-
-
-    #[test]
-    fn the_open_window_centers_its_form_vertically_without_a_heading() {
-        for width in [WINDOW_MIN_WIDTH, 900.0] {
-            let height = 250.0;
-            let mut window = layout_test_window();
-            let ctx = egui::Context::default();
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height))), ..Default::default() };
-            ctx.run_ui(input.clone(), |ui| window.show_panel(ui)).drop_without_applying_deltas();
-            ctx.enable_accesskit();
-            let output = ctx.run_ui(input, |ui| window.show_panel(ui));
-            let nodes = &output.platform_output.accesskit_update.as_ref().unwrap().nodes;
-            let bounds = |label: &str| nodes.iter()
-                .filter(|(_, node)| node.label().as_deref() == Some(label) || node.value().as_deref() == Some(label))
-                .filter_map(|(_, node)| node.bounds())
-                .min_by(|a, b| a.y0.total_cmp(&b.y0))
-                .unwrap();
-            let run = bounds("Run");
-            let cancel = bounds("Cancel");
-            let browse = bounds("Browse...");
-            assert!(!nodes.iter().any(|(_, node)| node.label().as_deref() == Some("Open") || node.value().as_deref() == Some("Open")));
-            let form_width = (width - WINDOW_MARGIN.sum().x).min(FORM_MAX_WIDTH);
-            assert_eq!(run.x0, f64::from(WINDOW_MARGIN.left));
-            assert!(cancel.x0 > run.x1);
-            assert!(run.x1 - run.x0 < cancel.x1 - cancel.x0);
-            assert!((browse.x1 - f64::from(form_width + f32::from(WINDOW_MARGIN.left))).abs() <= 2.0, "{browse:?}");
-            assert!((browse.y0 + cancel.y1 - f64::from(height)).abs() <= 4.0, "{browse:?} {cancel:?}");
-            output.drop_without_applying_deltas();
-        }
+            },
+            (form(["a.txt", "b.txt", "", ""]), None),
+        );
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(FormAction::Cancel));
+        harness.state_mut().1 = None;
+        harness.get_by_label("Run").click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(FormAction::Run));
     }
 
     #[test]

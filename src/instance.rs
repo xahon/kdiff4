@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::interrupt;
 
 pub const SERVER_ENV: &str = "KDIFF4_WINDOW_DIRECTORY";
+pub const RESTORE_TABS_ENV: &str = "KDIFF4_RESTORE_TABS";
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST: &str = "request.json";
@@ -29,13 +30,9 @@ type Waker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 #[derive(Debug, Serialize, Deserialize)]
 struct Invocation {
     document: LaunchFiles,
-    form: Option<FormSubmission>,
-}
-
-
-#[derive(Debug, Serialize, Deserialize)]
-struct FormSubmission {
-    last_dir: Option<OsString>,
+    /// True when the launcher exits as soon as the window accepts the request, instead of waiting for a tab to close.
+    #[serde(default)]
+    dispatched: bool,
 }
 
 
@@ -89,6 +86,7 @@ enum LaunchFiles {
     OpenMany(Vec<LaunchOpenFiles>),
     Prefill(Vec<(Document, OsString)>, Labels),
     Restore,
+    OpenDialog,
 }
 
 
@@ -108,6 +106,7 @@ impl LaunchFiles {
                 Ok(Self::Prefill(paths, labels))
             }
             OpenDocument::Restore => Ok(Self::Restore),
+            OpenDocument::OpenDialog => Ok(Self::OpenDialog),
         }
     }
 
@@ -117,6 +116,7 @@ impl LaunchFiles {
             Self::OpenMany(list) => OpenDocument::OpenMany(list.into_iter().map(LaunchOpenFiles::into_open_files).collect()),
             Self::Prefill(paths, labels) => OpenDocument::Prefill(paths.into_iter().map(|(document, path)| (document, path.into())).collect(), labels),
             Self::Restore => OpenDocument::Restore,
+            Self::OpenDialog => OpenDocument::OpenDialog,
         }
     }
 }
@@ -124,20 +124,19 @@ impl LaunchFiles {
 
 /// Keeps election and request publication in order. The window holds its own liveness lock.
 pub fn launch(launch: OpenDocument) -> anyhow::Result<bool> {
-    submit(launch, None)
+    submit(launch, false)
 }
 
 
-pub fn open_from_form(files: OpenFiles, last_dir: Option<PathBuf>) -> anyhow::Result<bool> {
-    submit(OpenDocument::Open(files), Some(FormSubmission {
-        last_dir: last_dir.map(PathBuf::into_os_string),
-    }))
+/// Starts or activates the main window and shows the Open dialog in front of it.
+pub fn open_dialog() -> anyhow::Result<bool> {
+    submit(OpenDocument::OpenDialog, true)
 }
 
 
-/// Asks the window, starting it if there is none, to open the tabs of the last run again. False when it opened none.
+/// Asks the window, starting it if there is none, to open the tabs saved across an update restart. False when it opened none.
 pub fn restore_tabs() -> anyhow::Result<bool> {
-    submit(OpenDocument::Restore, Some(FormSubmission { last_dir: None }))
+    submit(OpenDocument::Restore, true)
 }
 
 
@@ -149,10 +148,10 @@ pub fn has_window() -> io::Result<bool> {
 }
 
 
-fn submit(launch: OpenDocument, form: Option<FormSubmission>) -> anyhow::Result<bool> {
+fn submit(launch: OpenDocument, dispatched: bool) -> anyhow::Result<bool> {
     let document = LaunchFiles::new(launch).context("cannot resolve launch paths")?;
-    let watch_caller = form.is_none();
-    let request = Invocation { document, form };
+    let watch_caller = !dispatched;
+    let request = Invocation { document, dispatched };
     let json = serde_json::to_vec(&request).context("cannot encode launch request")?;
     let cache = dirs::cache_dir().context("no per-user cache directory for the running window")?;
     let root = cache.join("kdiff4").join("instance-v2");
@@ -274,7 +273,7 @@ fn start_window(root: &Path, json: &[u8], watch_caller: bool) -> anyhow::Result<
     let started: anyhow::Result<_> = (|| {
         let pending = PendingRequest::publish(&window, json, watch_caller)?;
         let mut command = process::Command::new(std::env::current_exe()?);
-        command.env(SERVER_ENV, &window).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.env(SERVER_ENV, &window).env_remove(RESTORE_TABS_ENV).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         detach_child(&mut command);
         let mut guard = interrupt::ChildGuard::new(command.spawn()?);
         await_window(&window, guard.child_mut())?;
@@ -453,20 +452,19 @@ fn read_requests(
         let (completion, completed) = mpsc::channel();
         let mut canceled = None;
         match read_invocation(&claimed) {
-            Ok(Invocation { document, form }) => {
-                if form.is_none() && !caller_alive(&path)? {
+            Ok(Invocation { document, dispatched }) => {
+                if !dispatched && !caller_alive(&path)? {
                     remove_request_files(&path);
                     continue;
                 }
                 let document = document.document();
                 log::info!("launch: {document:?}");
-                let completion = match form {
-                    Some(form) => OpenCompletion::Dispatched { result: completion, last_dir: form.last_dir.map(PathBuf::from) },
-                    None => {
-                        let flag = Arc::new(AtomicBool::new(false));
-                        canceled = Some(flag.clone());
-                        OpenCompletion::TabClosed { result: completion, canceled: flag }
-                    }
+                let completion = if dispatched {
+                    OpenCompletion::Dispatched { result: completion }
+                } else {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    canceled = Some(flag.clone());
+                    OpenCompletion::TabClosed { result: completion, canceled: flag }
                 };
                 if incoming.send(OpenRequest { document, completion }).is_err() {
                     fs::rename(claimed, path.join(REQUEST))?;
@@ -546,7 +544,7 @@ mod tests {
             labels: Labels { a: Some("Base".into()), b: Some("Local".into()), c: Some("Remote".into()) },
             allow_missing: Vec::new(),
         })).unwrap();
-        Invocation { document, form: None }
+        Invocation { document, dispatched: false }
     }
 
     #[test]
@@ -561,10 +559,12 @@ mod tests {
     }
 
     #[test]
-    fn a_request_to_restore_the_tabs_survives_the_handoff() {
-        let request = LaunchFiles::new(OpenDocument::Restore).unwrap();
-        let decoded: LaunchFiles = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
-        assert_eq!(decoded.document(), OpenDocument::Restore);
+    fn a_request_to_restore_the_tabs_or_show_the_open_dialog_survives_the_handoff() {
+        for document in [OpenDocument::Restore, OpenDocument::OpenDialog] {
+            let request = LaunchFiles::new(document.clone()).unwrap();
+            let decoded: LaunchFiles = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+            assert_eq!(decoded.document(), document);
+        }
     }
 
 
@@ -637,17 +637,14 @@ mod tests {
     }
 
     #[test]
-    fn open_window_request_is_acknowledged_without_waiting_for_the_tab_to_close() {
+    fn dispatched_launch_request_is_acknowledged_without_waiting_for_the_tab_to_close() {
         let window = TestDirectory::new();
         let (server, incoming, _) = Server::start(window.0.clone()).unwrap();
-        let mut launch = merge_request("output.txt");
-        let last_dir = window.0.join("files");
-        launch.form = Some(FormSubmission { last_dir: Some(last_dir.clone().into_os_string()) });
+        let launch = Invocation { document: LaunchFiles::new(OpenDocument::OpenDialog).unwrap(), dispatched: true };
         let pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap(), false).unwrap();
         let request = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(request.document, launch.document.document());
-        let OpenCompletion::Dispatched { result, last_dir: recent } = request.completion else { panic!("expected a dispatch result") };
-        assert_eq!(recent, Some(last_dir));
+        assert_eq!(request.document, OpenDocument::OpenDialog);
+        let OpenCompletion::Dispatched { result } = request.completion else { panic!("expected a dispatch result") };
         result.send(true).unwrap();
         drop(server);
         assert_eq!(pending.wait(&window.0).unwrap(), Some(true));
