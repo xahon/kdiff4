@@ -1,5 +1,6 @@
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -67,18 +68,15 @@ impl Client {
     }
 }
 
-pub struct HostEndpoint {
-    requests: Receiver<Request>,
+/// A cloneable handle that sends host messages to the client and invokes its waker.
+#[derive(Clone)]
+pub struct HostSender {
     messages: Sender<HostMessage>,
     waker: SharedWaker,
 }
 
-impl HostEndpoint {
-    /// Blocks until a request arrives; returns `None` once the client is gone.
-    pub fn recv(&self) -> Option<Request> {
-        self.requests.recv().ok()
-    }
 
+impl HostSender {
     pub fn send(&self, message: HostMessage) -> Result<(), TransportError> {
         self.messages.send(message).map_err(|_| TransportError::Disconnected)?;
         let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -86,6 +84,51 @@ impl HostEndpoint {
             waker();
         }
         Ok(())
+    }
+}
+
+
+pub struct HostEndpoint {
+    requests: Receiver<Request>,
+    messages: Sender<HostMessage>,
+    waker: SharedWaker,
+}
+
+
+impl HostEndpoint {
+    /// Returns a cloneable sender for worker threads to emit progress and result events.
+    pub fn sender(&self) -> HostSender {
+        HostSender {
+            messages: self.messages.clone(),
+            waker: self.waker.clone(),
+        }
+    }
+
+    /// Blocks until a request arrives; returns `None` once the client is gone.
+    pub fn recv(&self) -> Option<Request> {
+        self.requests.recv().ok()
+    }
+
+    /// Never blocks: returns `Ok(None)` when no request is waiting.
+    pub fn try_recv(&self) -> Result<Option<Request>, TransportError> {
+        match self.requests.try_recv() {
+            Ok(request) => Ok(Some(request)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(TransportError::Disconnected),
+        }
+    }
+
+    /// Waits up to `timeout` for a request; returns `Ok(None)` on timeout and `Err(Disconnected)` once the client is gone.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Request>, TransportError> {
+        match self.requests.recv_timeout(timeout) {
+            Ok(request) => Ok(Some(request)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(TransportError::Disconnected),
+        }
+    }
+
+    pub fn send(&self, message: HostMessage) -> Result<(), TransportError> {
+        self.sender().send(message)
     }
 }
 
@@ -173,5 +216,37 @@ mod tests {
         drop(host);
         assert_eq!(client.try_recv(), Err(TransportError::Disconnected));
         assert_eq!(client.send(open_command()), Err(TransportError::Disconnected));
+    }
+
+    #[test]
+    fn host_sender_sends_from_worker_and_calls_waker() {
+        let (client, host) = in_process();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        client.set_waker(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let sender = host.sender();
+        std::thread::spawn(move || {
+            sender.send(ok_response(RequestId(7))).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(client.try_recv(), Ok(Some(ok_response(RequestId(7)))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn host_try_recv_and_recv_timeout_report_empty_arrival_and_disconnect() {
+        let (mut client, host) = in_process();
+        assert_eq!(host.try_recv(), Ok(None));
+        assert_eq!(host.recv_timeout(Duration::from_millis(1)), Ok(None));
+        let id = client.send(Command::Cancel).unwrap();
+        let request = host.recv_timeout(Duration::from_millis(50)).unwrap().unwrap();
+        assert_eq!(request.id, id);
+        assert_eq!(request.command, Command::Cancel);
+        drop(client);
+        assert_eq!(host.try_recv(), Err(TransportError::Disconnected));
+        assert_eq!(host.recv_timeout(Duration::from_millis(1)), Err(TransportError::Disconnected));
     }
 }

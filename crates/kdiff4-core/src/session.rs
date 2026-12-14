@@ -80,6 +80,12 @@ pub struct Session {
 impl Session {
     /// For a merge, every region is auto-resolved and D is built from the result. The first conflict is current, or the first difference when there are no conflicts.
     pub fn open(files: &OpenFiles, engine: &dyn ComparisonEngine) -> Result<Session, CoreError> {
+        run_sync(|job| Session::open_with_job(files, engine, job))
+    }
+
+    /// Like `open`, checking `job` for cancellation and reporting progress.
+    pub fn open_with_job(files: &OpenFiles, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<Session, CoreError> {
+        job.check_canceled()?;
         if let Some(output) = files.output.as_deref()
             && output.is_dir()
         {
@@ -91,6 +97,7 @@ impl Session {
         }
         let mut sources = Vec::with_capacity(paths.len());
         for (document, path) in paths {
+            job.check_canceled()?;
             let allow_missing = files.allow_missing.contains(&document);
             let text = if allow_missing { SourceText::load_optional(path)? } else { SourceText::load(path)? };
             let label = files.labels.get(document.clone()).map(str::to_string);
@@ -103,8 +110,8 @@ impl Session {
             });
         }
         let options = ComparisonOptions::default();
-        let comparison = compare(&sources, engine, &options, &[])?;
-        let char_diffs = char_diffs(&sources, &comparison, engine, &options);
+        let comparison = compare(&sources, engine, &options, &[], job)?;
+        let char_diffs = char_diffs(&sources, &comparison, engine, &options, job)?;
         let (merge, output) = if files.is_merge() {
             let (merge, text) = Merge::with_output(comparison.regions, &source_lines(&sources));
             (
@@ -177,6 +184,12 @@ impl Session {
 
     /// Replaces A, B or C with the file at `path` and recomputes the regions and rows. D is rebuilt from them, its choices and edits are dropped and its undo history starts over. The alignment marks and the applied alignments go too, since their lines moved. On failure the session is unchanged.
     pub fn load_source(&mut self, document: Document, path: &Path, engine: &dyn ComparisonEngine) -> Result<(), CoreError> {
+        run_sync(|job| self.load_source_with_job(document, path, engine, job))
+    }
+
+    /// Like `load_source`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
+    pub fn load_source_with_job(&mut self, document: Document, path: &Path, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<(), CoreError> {
+        job.check_canceled()?;
         let index = self
             .sources
             .iter()
@@ -184,8 +197,10 @@ impl Session {
             .ok_or(CoreError::NoSuchDocument { document: document.clone() })?;
         let text = SourceText::load(path)?;
         let old_text = std::mem::replace(&mut self.sources[index].text, text);
-        let comparison = match compare(&self.sources, engine, &self.options, &[]) {
-            Ok(comparison) => comparison,
+        let result = compare(&self.sources, engine, &self.options, &[], job)
+            .and_then(|comparison| char_diffs(&self.sources, &comparison, engine, &self.options, job).map(|diffs| (comparison, diffs)));
+        let (comparison, diffs) = match result {
+            Ok(done) => done,
             Err(error) => {
                 self.sources[index].text = old_text;
                 return Err(error);
@@ -194,7 +209,7 @@ impl Session {
         self.sources[index].path = path.to_path_buf();
         self.sources[index].allow_missing = false;
         self.alignments.reset();
-        self.rebuild(comparison, engine);
+        self.rebuild(comparison, diffs, engine);
         let eol = auto_eol(&self.sources);
         if let Some(output) = self.output.as_mut() {
             output.eol = eol;
@@ -204,11 +219,18 @@ impl Session {
 
     /// Reads every source document again from its path and recomputes the regions and rows, like `load_source` for all of them at once (see `Command::Reload`). Without `confirmed`, a D that holds choices or edits is refused. On failure the session is unchanged.
     pub fn reload(&mut self, confirmed: bool, engine: &dyn ComparisonEngine) -> Result<(), CoreError> {
+        run_sync(|job| self.reload_with_job(confirmed, engine, job))
+    }
+
+    /// Like `reload`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
+    pub fn reload_with_job(&mut self, confirmed: bool, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<(), CoreError> {
+        job.check_canceled()?;
         if !confirmed && self.output.is_some() && self.merge.has_user_work() {
             return Err(CoreError::NeedsConfirmation);
         }
         let mut texts = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
+            job.check_canceled()?;
             let text = if source.allow_missing { SourceText::load_optional(&source.path)? } else { SourceText::load(&source.path)? };
             texts.push(text);
         }
@@ -218,8 +240,10 @@ impl Session {
             .zip(texts)
             .map(|(source, text)| std::mem::replace(&mut source.text, text))
             .collect();
-        let comparison = match compare(&self.sources, engine, &self.options, &[]) {
-            Ok(comparison) => comparison,
+        let result = compare(&self.sources, engine, &self.options, &[], job)
+            .and_then(|comparison| char_diffs(&self.sources, &comparison, engine, &self.options, job).map(|diffs| (comparison, diffs)));
+        let (comparison, diffs) = match result {
+            Ok(done) => done,
             Err(error) => {
                 for (source, text) in self.sources.iter_mut().zip(old_texts) {
                     source.text = text;
@@ -228,7 +252,7 @@ impl Session {
             }
         };
         self.alignments.reset();
-        self.rebuild(comparison, engine);
+        self.rebuild(comparison, diffs, engine);
         let eol = auto_eol(&self.sources);
         if let Some(output) = self.output.as_mut() {
             output.eol = eol;
@@ -238,6 +262,12 @@ impl Session {
 
     /// Recomputes the regions and rows with `options` and the applied alignments, and rebuilds D from them, like a reload. When only options of character-level diffs change, just those are recomputed, and D keeps its choices, edits and undo history. On failure the session is unchanged.
     pub fn set_comparison_options(&mut self, options: ComparisonOptions, engine: &dyn ComparisonEngine) -> Result<(), CoreError> {
+        run_sync(|job| self.set_comparison_options_with_job(options, engine, job))
+    }
+
+    /// Like `set_comparison_options`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
+    pub fn set_comparison_options_with_job(&mut self, options: ComparisonOptions, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<(), CoreError> {
+        job.check_canceled()?;
         let only_char_diffs = ComparisonOptions {
             ignore_whitespace: options.ignore_whitespace.clone(),
             ..self.options.clone()
@@ -246,14 +276,15 @@ impl Session {
             let comparison = Comparison {
                 regions: self.merge.regions().to_vec(),
             };
-            self.char_diffs = char_diffs(&self.sources, &comparison, engine, &options);
+            self.char_diffs = char_diffs(&self.sources, &comparison, engine, &options, job)?;
             self.options = options;
             self.revision += 1;
             return Ok(());
         }
-        let comparison = compare(&self.sources, engine, &options, self.alignments.applied())?;
+        let comparison = compare(&self.sources, engine, &options, self.alignments.applied(), job)?;
+        let diffs = char_diffs(&self.sources, &comparison, engine, &options, job)?;
         self.options = options;
-        self.rebuild(comparison, engine);
+        self.rebuild(comparison, diffs, engine);
         Ok(())
     }
 
@@ -359,6 +390,12 @@ impl Session {
 
     /// Compares again with the alignments the marks give (see `Command::ApplyAlignments`), rebuilding D like a reload. Returns whether anything changed: `false` when the marks give the alignments already applied. Without `confirmed`, a D that holds choices or edits is refused. On failure the session is unchanged.
     pub fn apply_alignments(&mut self, confirmed: bool, engine: &dyn ComparisonEngine) -> Result<bool, CoreError> {
+        run_sync(|job| self.apply_alignments_with_job(confirmed, engine, job))
+    }
+
+    /// Like `apply_alignments`, checking `job` for cancellation and reporting progress. On failure or cancellation the session is unchanged.
+    pub fn apply_alignments_with_job(&mut self, confirmed: bool, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<bool, CoreError> {
+        job.check_canceled()?;
         let alignments = self.alignments.to_apply(&self.line_counts())?;
         if alignments == self.alignments.applied() {
             return Ok(false);
@@ -366,57 +403,82 @@ impl Session {
         if !confirmed && self.output.is_some() && self.merge.has_user_work() {
             return Err(CoreError::NeedsConfirmation);
         }
-        let comparison = compare(&self.sources, engine, &self.options, &alignments)?;
+        let comparison = compare(&self.sources, engine, &self.options, &alignments, job)?;
+        let diffs = char_diffs(&self.sources, &comparison, engine, &self.options, job)?;
         log::info!("alignment: applied {} alignments", alignments.len());
         self.alignments.set_applied(alignments);
-        self.rebuild(comparison, engine);
+        self.rebuild(comparison, diffs, engine);
         Ok(true)
     }
 
-    /// Finds the functions, methods, types and blocks of the source documents and pairs them (see `Command::ProposeHeuristicAlignments`). Matches that collide with a mark the user made are left out with the matches inside them, and counted. Changes nothing.
     /// The fold ranges of each of `documents` the session has, in the order asked.
     pub fn fold_ranges(&self, language: &str, documents: &[Document]) -> Vec<(Document, Vec<Range<usize>>)> {
-        documents
-            .iter()
-            .filter_map(|document| {
-                let ranges = match document {
-                    Document::D => {
-                        let output = self.output.as_ref()?;
-                        folding::fold_ranges(language, &output.text, &text::split_lines(&output.text))
-                    }
-                    _ => {
-                        let source = self.sources.iter().find(|source| source.document == *document)?;
-                        folding::fold_ranges(language, &source.text.text, &source.text.lines)
-                    }
-                };
-                Some((document.clone(), ranges))
-            })
-            .collect()
+        run_sync(|job| self.fold_ranges_with_job(language, documents, job)).unwrap_or_default()
+    }
+
+
+    /// Like `fold_ranges`, checking `job` for cancellation and reporting progress per document.
+    pub fn fold_ranges_with_job(&self, language: &str, documents: &[Document], job: &Job<'_>) -> Result<Vec<(Document, Vec<Range<usize>>)>, CoreError> {
+        let total = documents.len() as u64;
+        let mut found = Vec::with_capacity(documents.len());
+        for (index, document) in documents.iter().enumerate() {
+            job.check_canceled()?;
+            let ranges = match document {
+                Document::D => self.output.as_ref().map(|output| folding::fold_ranges(language, &output.text, &text::split_lines(&output.text))),
+                _ => self
+                    .sources
+                    .iter()
+                    .find(|source| source.document == *document)
+                    .map(|source| folding::fold_ranges(language, &source.text.text, &source.text.lines)),
+            };
+            if let Some(ranges) = ranges {
+                found.push((document.clone(), ranges));
+            }
+            job.report((index + 1) as u64, total);
+        }
+        Ok(found)
     }
 
 
     /// The syntax highlight spans of each of `documents` the session has, in the order asked.
     pub fn syntax_highlights(&self, language: &str, documents: &[Document]) -> Vec<(Document, LineSyntaxSpans)> {
-        documents
-            .iter()
-            .filter_map(|document| {
-                let spans = match document {
-                    Document::D => {
-                        let output = self.output.as_ref()?;
-                        syntax::highlight(language, &output.text, &text::split_lines(&output.text))
-                    }
-                    _ => {
-                        let source = self.sources.iter().find(|source| source.document == *document)?;
-                        syntax::highlight(language, &source.text.text, &source.text.lines)
-                    }
-                };
-                Some((document.clone(), spans))
-            })
-            .collect()
+        run_sync(|job| self.syntax_highlights_with_job(language, documents, job)).unwrap_or_default()
     }
 
 
+    /// Like `syntax_highlights`, checking `job` for cancellation and reporting progress per document.
+    pub fn syntax_highlights_with_job(&self, language: &str, documents: &[Document], job: &Job<'_>) -> Result<Vec<(Document, LineSyntaxSpans)>, CoreError> {
+        let total = documents.len() as u64;
+        let mut found = Vec::with_capacity(documents.len());
+        for (index, document) in documents.iter().enumerate() {
+            job.check_canceled()?;
+            let spans = match document {
+                Document::D => self.output.as_ref().map(|output| syntax::highlight(language, &output.text, &text::split_lines(&output.text))),
+                _ => self
+                    .sources
+                    .iter()
+                    .find(|source| source.document == *document)
+                    .map(|source| syntax::highlight(language, &source.text.text, &source.text.lines)),
+            };
+            if let Some(spans) = spans {
+                found.push((document.clone(), spans));
+            }
+            job.report((index + 1) as u64, total);
+        }
+        Ok(found)
+    }
+
+
+    /// Finds the functions, methods, types and blocks of the source documents and pairs them (see `Command::ProposeHeuristicAlignments`). Matches that collide with a mark the user made are left out with the matches inside them, and counted. Changes nothing.
     pub fn propose_heuristic_alignments(&self, language: &str, options: &HeuristicOptions, within: Option<u32>) -> Result<HeuristicProposal, CoreError> {
+        run_sync(|job| self.propose_heuristic_alignments_with_job(language, options, within, job))
+    }
+
+
+    /// Like `propose_heuristic_alignments`, checking `job` for cancellation and reporting progress.
+    pub fn propose_heuristic_alignments_with_job(&self, language: &str, options: &HeuristicOptions, within: Option<u32>, job: &Job<'_>) -> Result<HeuristicProposal, CoreError> {
+        job.check_canceled()?;
+        job.report(0, 1);
         let scope = match within {
             Some(number) => Some(self.alignments.applied_parts(number, self.sources.len()).ok_or(CoreError::NotApplied { number })?),
             None => None,
@@ -430,6 +492,7 @@ impl Session {
             })
             .collect();
         let (proposed, found) = heuristics::propose(language, &documents, options, scope.as_deref())?;
+        job.check_canceled()?;
         let mut kept: Vec<Proposed> = Vec::with_capacity(proposed.len());
         let mut new_index: Vec<Option<usize>> = Vec::with_capacity(proposed.len());
         let mut blocked = 0;
@@ -464,6 +527,7 @@ impl Session {
                 moved: moved(number),
             })
             .collect();
+        job.report(1, 1);
         Ok(HeuristicProposal {
             cause: None,
             matches,
@@ -474,13 +538,19 @@ impl Session {
 
     /// Replaces the heuristic marks with `alignments`, or with `within` only the ones nested inside that alignment, and applies all marks (see `Command::ApplyHeuristicAlignments`). Returns whether the comparison changed; when it did not, the marks may still have. On failure the marks are unchanged.
     pub fn apply_heuristic_alignments(&mut self, alignments: &[Vec<Range<usize>>], within: Option<u32>, confirmed: bool, engine: &dyn ComparisonEngine) -> Result<bool, CoreError> {
+        run_sync(|job| self.apply_heuristic_alignments_with_job(alignments, within, confirmed, engine, job))
+    }
+
+    /// Like `apply_heuristic_alignments`, checking `job` for cancellation and reporting progress. On failure or cancellation the marks and session are unchanged.
+    pub fn apply_heuristic_alignments_with_job(&mut self, alignments: &[Vec<Range<usize>>], within: Option<u32>, confirmed: bool, engine: &dyn ComparisonEngine, job: &Job<'_>) -> Result<bool, CoreError> {
+        job.check_canceled()?;
         let saved = self.alignments.clone();
         let line_counts = self.line_counts();
         let replaced = match within {
             Some(number) => self.alignments.replace_heuristic_within(alignments, &line_counts, number),
             None => self.alignments.replace_heuristic(alignments, &line_counts),
         };
-        let result = replaced.and_then(|_| self.apply_alignments(confirmed, engine));
+        let result = replaced.and_then(|_| self.apply_alignments_with_job(confirmed, engine, job));
         if result.is_err() {
             self.alignments = saved;
         }
@@ -506,10 +576,10 @@ impl Session {
     }
 
     /// Takes a new comparison: D is rebuilt from its regions, its choices and edits are dropped and its undo history starts over.
-    fn rebuild(&mut self, comparison: Comparison, engine: &dyn ComparisonEngine) {
+    fn rebuild(&mut self, comparison: Comparison, char_diffs: Vec<LineCharRuns>, engine: &dyn ComparisonEngine) {
         self.engine = engine.capabilities();
         self.current = None;
-        self.char_diffs = char_diffs(&self.sources, &comparison, engine, &self.options);
+        self.char_diffs = char_diffs;
         match self.output.as_mut() {
             Some(output) => {
                 let (merge, text) = Merge::with_output(comparison.regions, &source_lines(&self.sources));
@@ -1009,8 +1079,16 @@ fn source_lines(sources: &[Source]) -> Vec<Vec<&str>> {
     sources.iter().map(Source::lines).collect()
 }
 
-/// Compares the source documents with `engine`. Runs to completion: cancelable worker jobs come later.
-fn compare(sources: &[Source], engine: &dyn ComparisonEngine, options: &ComparisonOptions, alignments: &[ManualAlignment]) -> Result<Comparison, CoreError> {
+fn run_sync<T>(work: impl FnOnce(&Job<'_>) -> T) -> T {
+    let cancel = AtomicBool::new(false);
+    let progress = |progress: Progress| log::debug!("compare: step {} of {}", progress.done, progress.total);
+    work(&Job::new(&cancel, &progress))
+}
+
+
+/// Compares the source documents with `engine`, passing `job` for cancellation and progress.
+fn compare(sources: &[Source], engine: &dyn ComparisonEngine, options: &ComparisonOptions, alignments: &[ManualAlignment], job: &Job<'_>) -> Result<Comparison, CoreError> {
+    job.check_canceled()?;
     let lines = source_lines(sources);
     let tokens = normalizer::tokenize(&lines);
     let input = CompareInput {
@@ -1018,15 +1096,15 @@ fn compare(sources: &[Source], engine: &dyn ComparisonEngine, options: &Comparis
         alignments,
         options,
     };
-    let cancel = AtomicBool::new(false);
-    let progress = |progress: Progress| log::debug!("compare: step {} of {}", progress.done, progress.total);
-    let comparison = run_comparison(engine, &input, &Job::new(&cancel, &progress))?;
+    let comparison = run_comparison(engine, &input, job)?;
     log::info!("compare: {} regions with {}", comparison.regions.len(), engine.capabilities().id);
     Ok(comparison)
 }
 
-/// The character-level diff of every row whose lines differ, keyed by source line. An engine without character-level diffs, or one that fails, leaves every line unmarked.
-fn char_diffs(sources: &[Source], comparison: &Comparison, engine: &dyn ComparisonEngine, options: &ComparisonOptions) -> Vec<LineCharRuns> {
+
+/// The character-level diff of every row whose lines differ, keyed by source line. An engine without character-level diffs, or one that fails, leaves every line unmarked. Cancellation propagates as `EngineError::Canceled`.
+fn char_diffs(sources: &[Source], comparison: &Comparison, engine: &dyn ComparisonEngine, options: &ComparisonOptions, job: &Job<'_>) -> Result<Vec<LineCharRuns>, CoreError> {
+    job.check_canceled()?;
     let lines = source_lines(sources);
     let unmarked = || -> Vec<LineCharRuns> {
         lines
@@ -1038,15 +1116,22 @@ fn char_diffs(sources: &[Source], comparison: &Comparison, engine: &dyn Comparis
     };
     let mut diffs = unmarked();
     if !engine.capabilities().char_diff {
-        return diffs;
+        return Ok(diffs);
     }
     if options.ignore_whitespace {
-        return whitespace_char_diffs(&lines, comparison, engine, options).unwrap_or_else(|error| {
-            log::warn!("char diff: {error}; lines are left unmarked");
-            unmarked()
-        });
+        return match whitespace_char_diffs(&lines, comparison, engine, options, job) {
+            Ok(diffs) => Ok(diffs),
+            Err(EngineError::Canceled) => Err(CoreError::Engine(EngineError::Canceled)),
+            Err(error) => {
+                log::warn!("char diff: {error}; lines are left unmarked");
+                Ok(unmarked())
+            }
+        };
     }
-    for row in comparison.regions.iter().flat_map(|region| region.rows.iter()) {
+    for (row_index, row) in comparison.regions.iter().flat_map(|region| region.rows.iter()).enumerate() {
+        if row_index % 64 == 0 {
+            job.check_canceled()?;
+        }
         let texts: Vec<Option<&str>> = row
             .lines
             .iter()
@@ -1059,14 +1144,15 @@ fn char_diffs(sources: &[Source], comparison: &Comparison, engine: &dyn Comparis
         }
         let diff = match engine.char_diff(&texts, options) {
             Ok(diff) => diff,
+            Err(EngineError::Canceled) => return Err(CoreError::Engine(EngineError::Canceled)),
             Err(error) => {
                 log::warn!("char diff: {error}; lines are left unmarked");
-                return unmarked();
+                return Ok(unmarked());
             }
         };
         if diff.runs.len() != texts.len() {
             log::warn!("char diff: {} lines for a row of {}; lines are left unmarked", diff.runs.len(), texts.len());
-            return unmarked();
+            return Ok(unmarked());
         }
         for (document, runs) in diff.runs.into_iter().enumerate() {
             let slot = row.lines[document].clone().and_then(|line| diffs.get_mut(document)?.lines.get_mut(line));
@@ -1075,11 +1161,12 @@ fn char_diffs(sources: &[Source], comparison: &Comparison, engine: &dyn Comparis
             }
         }
     }
-    diffs
+    Ok(diffs)
 }
 
+
 /// The character-level diffs with whitespace ignored: each region whose hunks differ is diffed as a whole, or row by row when it is longer than the char-diff line limit.
-fn whitespace_char_diffs(lines: &[Vec<&str>], comparison: &Comparison, engine: &dyn ComparisonEngine, options: &ComparisonOptions) -> Result<Vec<LineCharRuns>, EngineError> {
+fn whitespace_char_diffs(lines: &[Vec<&str>], comparison: &Comparison, engine: &dyn ComparisonEngine, options: &ComparisonOptions, job: &Job<'_>) -> Result<Vec<LineCharRuns>, EngineError> {
     let mut diffs: Vec<LineCharRuns> = lines
         .iter()
         .map(|lines| LineCharRuns {
@@ -1087,6 +1174,7 @@ fn whitespace_char_diffs(lines: &[Vec<&str>], comparison: &Comparison, engine: &
         })
         .collect();
     for region in &comparison.regions {
+        job.check_canceled()?;
         let hunks: Vec<Vec<(usize, &str)>> = region
             .hunks
             .iter()
@@ -1112,6 +1200,7 @@ fn whitespace_char_diffs(lines: &[Vec<&str>], comparison: &Comparison, engine: &
             vec![hunks]
         };
         for chunk in chunks {
+            job.check_canceled()?;
             let runs = whitespace_char_diff::chunk_runs(engine, &chunk.iter().map(|part| texts(part)).collect::<Vec<_>>(), options)?;
             for (document, (part, runs)) in chunk.iter().zip(runs).enumerate() {
                 for ((line, _), runs) in part.iter().zip(runs) {

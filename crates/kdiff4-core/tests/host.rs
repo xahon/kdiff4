@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use kdiff4_protocol::engine::{ComparisonOptions, MergeStatus, RegionStatus};
+use kdiff4_protocol::engine::{CharDiff, CompareInput, Comparison, ComparisonEngine, ComparisonOptions, EngineCapabilities, EngineError, Job, MergeStatus, RegionStatus, SourceLines};
 use kdiff4_protocol::{
-    Alignments, Change, Choice, Client, Command, CurrentRegion, Delta, Document, EolChoice, EolStyle, ErrorKind, Event, HostMessage, Labels, MarkStatus, Navigation, OpenFiles, OutputEdit, OutputReplacement, Response,
-    Revision, Snapshot, in_process,
+    Alignments, Change, Choice, Client, Command, CurrentRegion, Delta, Document, EolChoice, EolStyle, ErrorKind, Event, HostMessage, JobKind, Labels, MarkStatus, Navigation, OpenFiles, OutputEdit,
+    OutputReplacement, Response, Revision, Snapshot, in_process,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -28,7 +30,7 @@ fn start() -> (Client, JoinHandle<()>) {
     (client, host)
 }
 
-fn next_message(client: &Client) -> HostMessage {
+fn next_raw_message(client: &Client) -> HostMessage {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(message) = client.try_recv().unwrap() {
@@ -36,6 +38,16 @@ fn next_message(client: &Client) -> HostMessage {
         }
         assert!(Instant::now() < deadline, "no message from the host");
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+
+fn next_message(client: &Client) -> HostMessage {
+    loop {
+        match next_raw_message(client) {
+            HostMessage::Event(Event::Progress(_)) => continue,
+            other => return other,
+        }
     }
 }
 
@@ -856,4 +868,187 @@ fn syntax_highlights_are_found_for_every_document_asked_without_a_new_revision()
 
     drop(client);
     host.join().unwrap();
+}
+
+
+/// Comparison engine that delegates to `BuiltinEngine`, optionally blocking on `compare` until canceled after reporting progress.
+struct SlowEngine {
+    block_from_call: usize,
+    calls: AtomicUsize,
+    entered: Arc<AtomicBool>,
+}
+
+
+impl SlowEngine {
+    fn new(block_from_call: usize) -> (Self, Arc<AtomicBool>) {
+        let entered = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                block_from_call,
+                calls: AtomicUsize::new(0),
+                entered: entered.clone(),
+            },
+            entered,
+        )
+    }
+}
+
+
+impl ComparisonEngine for SlowEngine {
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            id: "slow-test".to_string(),
+            ..kdiff4_core::BuiltinEngine.capabilities()
+        }
+    }
+
+    fn compare(&self, input: &CompareInput<'_>, job: &Job<'_>) -> Result<Comparison, EngineError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call >= self.block_from_call {
+            self.entered.store(true, Ordering::Release);
+            job.report(1, 4);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                job.check_canceled()?;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return Err(EngineError::Failed("timed out waiting for cancel".to_string()));
+        }
+        kdiff4_core::BuiltinEngine.compare(input, job)
+    }
+
+    fn classify(&self, hunks: &[SourceLines<'_>]) -> Result<RegionStatus, EngineError> {
+        kdiff4_core::BuiltinEngine.classify(hunks)
+    }
+
+    fn char_diff(&self, row: &[Option<&str>], options: &ComparisonOptions) -> Result<CharDiff, EngineError> {
+        kdiff4_core::BuiltinEngine.char_diff(row, options)
+    }
+}
+
+
+#[test]
+fn slow_open_reports_progress_and_can_be_canceled() {
+    let dir = temp_dir("slow-open-cancel");
+    let a = write(&dir, "a.txt", "one\n");
+    let b = write(&dir, "b.txt", "two\n");
+    let (engine, _entered) = SlowEngine::new(0);
+    let registry = kdiff4_core::EngineRegistry::with_default(Box::new(engine));
+    let (mut client, endpoint) = in_process();
+    let host = kdiff4_core::spawn_host_with_registry(endpoint, registry).unwrap();
+
+    let open_id = client.send(Command::Open(OpenFiles { a, b, ..OpenFiles::default() })).unwrap();
+    let HostMessage::Event(Event::Progress(progress)) = next_raw_message(&client) else {
+        panic!("expected progress event from slow open");
+    };
+    assert_eq!(progress.cause, Some(open_id.clone()));
+    assert_eq!(progress.job, JobKind::Open);
+    assert_eq!((progress.done, progress.total), (1, 4));
+
+    let cancel_id = client.send(Command::Cancel).unwrap();
+    let mut saw_cancel_ok = false;
+    let mut saw_open_canceled = false;
+    while !saw_cancel_ok || !saw_open_canceled {
+        match next_raw_message(&client) {
+            HostMessage::Event(Event::Progress(_)) => {}
+            HostMessage::Response(Response { id, result }) if id == cancel_id => {
+                assert_eq!(result, Ok(()));
+                saw_cancel_ok = true;
+            }
+            HostMessage::Response(Response { id, result }) if id == open_id => {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Canceled);
+                saw_open_canceled = true;
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    drop(client);
+    host.join().unwrap();
+}
+
+
+#[test]
+fn canceled_reload_leaves_session_unchanged_and_runs_queued_commands_in_order() {
+    let dir = temp_dir("reload-cancel-queue");
+    let a = write(&dir, "a.txt", "original-a\n");
+    let b = write(&dir, "b.txt", "original-b\n");
+    let out = dir.join("out.txt");
+    let (engine, _entered) = SlowEngine::new(1);
+    let registry = kdiff4_core::EngineRegistry::with_default(Box::new(engine));
+    let (mut client, endpoint) = in_process();
+    let host = kdiff4_core::spawn_host_with_registry(endpoint, registry).unwrap();
+
+    let open_id = client
+        .send(Command::Open(OpenFiles {
+            a: a.clone(),
+            b,
+            output: Some(out),
+            ..OpenFiles::default()
+        }))
+        .unwrap();
+    let initial = expect_snapshot(&client);
+    expect_ok(&client, open_id);
+    assert_eq!(initial.documents[0].line(0), "original-a");
+
+    write(&dir, "a.txt", "updated-a\n");
+    let reload_id = client.send(Command::Reload { confirmed: true }).unwrap();
+    let HostMessage::Event(Event::Progress(progress)) = next_raw_message(&client) else {
+        panic!("expected progress event from slow reload");
+    };
+    assert_eq!(progress.cause, Some(reload_id.clone()));
+    assert_eq!(progress.job, JobKind::Reload);
+
+    let new_out = dir.join("renamed.txt");
+    let path_id = client.send(Command::SetOutputPath(Some(new_out.clone()))).unwrap();
+    let cancel_id = client.send(Command::Cancel).unwrap();
+
+    let mut events = Vec::new();
+    let mut responses = Vec::new();
+    while responses.len() < 3 {
+        match next_raw_message(&client) {
+            HostMessage::Event(Event::Progress(_)) => {}
+            HostMessage::Event(event) => events.push(event),
+            HostMessage::Response(response) => responses.push(response),
+        }
+    }
+    let cancel_resp = responses.iter().find(|r| r.id == cancel_id).unwrap();
+    assert_eq!(cancel_resp.result, Ok(()));
+    let reload_resp = responses.iter().find(|r| r.id == reload_id).unwrap();
+    assert_eq!(reload_resp.result.as_ref().unwrap_err().kind, ErrorKind::Canceled);
+    let path_resp = responses.iter().find(|r| r.id == path_id).unwrap();
+    assert_eq!(path_resp.result, Ok(()));
+    assert!(events.iter().any(|event| matches!(event, Event::Delta(Delta { change: Change::OutputPathChanged(Some(path)), .. }) if *path == new_out)));
+
+    let resync_id = client.send(Command::Resync).unwrap();
+    let snapshot = expect_snapshot(&client);
+    expect_ok(&client, resync_id);
+    assert_eq!(snapshot.documents[0].line(0), "original-a", "canceled reload must leave session text unchanged");
+    assert_eq!(snapshot.output.unwrap().path, Some(new_out));
+
+    drop(client);
+    host.join().unwrap();
+}
+
+
+#[test]
+fn client_disconnect_cancels_running_job_and_stops_host_cleanly() {
+    let dir = temp_dir("disconnect-cancel");
+    let a = write(&dir, "a.txt", "a\n");
+    let b = write(&dir, "b.txt", "b\n");
+    let (engine, entered) = SlowEngine::new(0);
+    let registry = kdiff4_core::EngineRegistry::with_default(Box::new(engine));
+    let (mut client, endpoint) = in_process();
+    let host = kdiff4_core::spawn_host_with_registry(endpoint, registry).unwrap();
+
+    let _ = client.send(Command::Open(OpenFiles { a, b, ..OpenFiles::default() })).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "slow engine never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let started = Instant::now();
+    drop(client);
+    host.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "host should cancel and join promptly on disconnect");
 }

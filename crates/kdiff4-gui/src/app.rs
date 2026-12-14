@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use eframe::egui_wgpu::wgpu::rwh::HasWindowHandle;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
-use kdiff4_protocol::{Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
+use kdiff4_protocol::{Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
 
 use crate::{HandoffDocument, HandoffState, HandoffTab, LaunchEvent, OpenCompletion, OpenDocument, OpenRequest, RestartRequest};
 use crate::bottom_controls::{bottom_switch, conflict_label, difference_label, SwitchPopup};
@@ -60,6 +60,7 @@ const ALIGNMENTS_CHANGED_HINT: &str = "Alignments changed: Apply Alignments (Ctr
 pub const WINDOW_TITLE: &str = "Kdiff4";
 pub const INITIAL_WINDOW_SIZE: [f32; 2] = [640.0, 190.0];
 const OPEN_DIALOG_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+const JOB_INDICATOR_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 const EMPTY_WORKSPACE_OPEN_LABEL: &str = "Open Files...";
 
 /// A save held back until the user chooses the output's line ending style.
@@ -104,6 +105,8 @@ enum Pending {
     FoldRanges,
     /// A request for the syntax highlight spans of the documents.
     SyntaxHighlights,
+    /// Cancels a running long host job.
+    Cancel,
 }
 
 /// A message under the panes: the differences found on open and reload, or the outcome of the last save, reload or path change.
@@ -207,6 +210,12 @@ struct DocumentTab {
     syntax_language: Option<String>,
     /// D changed since its syntax highlights were asked for.
     output_syntax_stale: bool,
+    /// Latest progress event for a running host job on this tab.
+    active_job: Option<JobProgress>,
+    /// Start times of in-flight long host jobs, so slow jobs without progress yet still show a cancelable indicator.
+    job_started: HashMap<RequestId, (JobKind, Instant)>,
+    /// True once the user requested cancellation for the running host job.
+    canceling_job: bool,
 }
 
 
@@ -311,6 +320,9 @@ impl DocumentTab {
             syntax_request: None,
             syntax_language: None,
             output_syntax_stale: false,
+            active_job: None,
+            job_started: HashMap::new(),
+            canceling_job: false,
         }
     }
 
@@ -1329,9 +1341,13 @@ Shortcut: {}", link.display()),
 
     /// Sends a command and remembers what it was for. Returns `None` if the engine is gone.
     fn send(&mut self, command: Command, kind: Pending) -> Option<RequestId> {
+        let tracked_job = command_job_kind(&command);
         match self.tab.client.send(command) {
             Ok(id) => {
                 self.tab.pending.insert(id.clone(), kind);
+                if let Some(job_kind) = tracked_job {
+                    self.tab.job_started.insert(id.clone(), (job_kind, Instant::now()));
+                }
                 Some(id)
             }
             Err(error) => {
@@ -1339,6 +1355,36 @@ Shortcut: {}", link.display()),
                 None
             }
         }
+    }
+
+    fn cancel_active_job(&mut self) {
+        if self.tab.canceling_job || self.tab.engine_stopped {
+            return;
+        }
+        if self.tab.active_job.is_none() && self.tab.job_started.is_empty() {
+            return;
+        }
+        self.tab.canceling_job = true;
+        self.send(Command::Cancel, Pending::Cancel);
+    }
+
+    fn visible_job(&self) -> Option<JobProgress> {
+        if let Some(progress) = &self.tab.active_job
+            && progress.cause.as_ref().is_none_or(|id| self.tab.pending.contains_key(id))
+        {
+            return Some(progress.clone());
+        }
+        self.tab
+            .job_started
+            .iter()
+            .filter(|(id, (_, started))| self.tab.pending.contains_key(id) && started.elapsed() >= JOB_INDICATOR_DELAY)
+            .min_by_key(|(id, _)| *id)
+            .map(|(id, (job, _))| JobProgress {
+                cause: Some(id.clone()),
+                job: job.clone(),
+                done: 0,
+                total: 0,
+            })
     }
 
     /// Adds a message of the active tab to the Messages window.
@@ -1392,6 +1438,9 @@ Shortcut: {}", link.display()),
                 Err(error) => {
                     self.tab.engine_stopped = true;
                     self.tab.pending.clear();
+                    self.tab.active_job = None;
+                    self.tab.job_started.clear();
+                    self.tab.canceling_job = false;
                     self.report_error(format!("The engine stopped: {error}"));
                 }
             }
@@ -1399,7 +1448,9 @@ Shortcut: {}", link.display()),
     }
 
     fn handle_message(&mut self, ctx: &egui::Context, message: HostMessage) {
-        self.tab.panes.find.stale = true;
+        if !matches!(message, HostMessage::Event(Event::Progress(_))) {
+            self.tab.panes.find.stale = true;
+        }
         match message {
             HostMessage::Event(Event::Snapshot(snapshot)) => {
                 let opening = self.is_opening();
@@ -1530,6 +1581,11 @@ Shortcut: {}", link.display()),
                 }
                 if let Some(mirror) = self.tab.mirror.as_mut() {
                     self.tab.output_syntax_stale |= mirror.set_syntax_highlights(found);
+                }
+            }
+            HostMessage::Event(Event::Progress(progress)) => {
+                if progress.cause.as_ref().is_none_or(|id| self.tab.pending.contains_key(id)) {
+                    self.tab.active_job = Some(progress);
                 }
             }
             HostMessage::Response(Response { id, result }) => self.handle_response(ctx, id, result),
@@ -1705,6 +1761,12 @@ Shortcut: {}", link.display()),
             Some(kind) => kind,
             None => return,
         };
+        let finished_tracked_job = self.tab.job_started.remove(&id).is_some();
+        let finished_active_job = self.tab.active_job.as_ref().is_some_and(|job| job.cause.as_ref() == Some(&id));
+        if finished_active_job || (finished_tracked_job && self.tab.job_started.is_empty()) {
+            self.tab.active_job = None;
+            self.tab.canceling_job = false;
+        }
         let error = match result {
             Ok(()) => {
                 if kind == Pending::Save && self.view().success_blink.enabled {
@@ -1721,7 +1783,7 @@ Shortcut: {}", link.display()),
                             is_error: false,
                         }
                     }),
-                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights => {
+                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights | Pending::Cancel => {
                         kept = true;
                         self.tab.status.take()
                     }
@@ -1758,7 +1820,31 @@ Shortcut: {}", link.display()),
             }
             Err(error) => error,
         };
+        if error.kind == ErrorKind::Canceled {
+            match kind {
+                Pending::Open => {
+                    self.tab.error = None;
+                    self.report_info("Canceled");
+                }
+                Pending::FoldRanges => {
+                    self.tab.fold_request = None;
+                    log::debug!("fold ranges canceled");
+                }
+                Pending::SyntaxHighlights => {
+                    self.tab.syntax_request = None;
+                    log::debug!("syntax highlights canceled");
+                }
+                Pending::HeuristicPropose => match self.tab.heuristics.as_mut() {
+                    Some(dialog) => dialog.set_error("Canceled".to_string()),
+                    None => self.report_info("Canceled"),
+                },
+                Pending::Cancel => {}
+                _ => self.report_info("Canceled"),
+            }
+            return;
+        }
         match kind {
+            Pending::Cancel => log::warn!("cannot cancel job: {}", error.message),
             Pending::Open => {
                 log::error!("{}", error.message);
                 self.log_message(&error.message, true);
@@ -3576,7 +3662,21 @@ Shortcut: {}", link.display()),
         let indentation = output.map(|output| (self.output_indentation(output.lines()), self.tab.indentation_override.is_some()));
         let conflicts = self.tab.mirror.as_ref().and_then(Mirror::conflict_counts);
         let differences = self.tab.mirror.as_ref().and_then(Mirror::difference_counts);
-        status_bar(ui, self.tab.status.as_ref(), self.messages.unseen_errors(), self.tab.language.current(), output.map(|output| &output.eol), indentation, conflicts, differences)
+        let job = self.visible_job();
+        if job.is_none() && !self.tab.job_started.is_empty() {
+            ui.ctx().request_repaint_after(JOB_INDICATOR_DELAY);
+        }
+        status_bar(
+            ui,
+            self.tab.status.as_ref(),
+            self.messages.unseen_errors(),
+            self.tab.language.current(),
+            output.map(|output| &output.eol),
+            indentation,
+            conflicts,
+            differences,
+            job.as_ref().map(|progress| (progress, self.tab.canceling_job)),
+        )
     }
 
 
@@ -3750,10 +3850,22 @@ Shortcut: {}", link.display()),
 
     fn show_tab_form(&mut self, ui: &mut egui::Ui) -> Option<FormAction> {
         if self.is_opening() {
+            let mut cancel_clicked = false;
             ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Opening files…");
+                if let Some(progress) = self.tab.active_job.as_ref().filter(|job| job.total > 0) {
+                    let fraction = (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(140.0));
+                } else {
+                    ui.spinner();
+                }
+                ui.label(if self.tab.canceling_job { "Canceling…" } else { "Opening files…" });
+                if ui.add_enabled(!self.tab.canceling_job, egui::Button::new("Cancel")).clicked() {
+                    cancel_clicked = true;
+                }
             });
+            if cancel_clicked || ui.ctx().input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.cancel_active_job();
+            }
             None
         } else {
             self.tab.form.show(ui, Some(self.tab.id), self.tab.error.as_deref(), false)
@@ -3863,6 +3975,7 @@ impl eframe::App for KdiffApp {
         let mut go_to_line_event = None;
         let mut eol_pick = None;
         let mut show_messages = false;
+        let mut cancel_job = false;
         let palette_top = ui.available_rect_before_wrap().center_top() + egui::vec2(0.0, FIND_BAR_MARGIN.y);
         match self.tab.mirror.as_ref() {
             None => {
@@ -3881,6 +3994,7 @@ impl eframe::App for KdiffApp {
                 }
                 eol_pick = picks.eol;
                 show_messages = picks.messages;
+                cancel_job = picks.cancel_job;
                 if let Some(indentation) = picks.indentation {
                     self.tab.indentation_override = indentation;
                 }
@@ -3907,6 +4021,9 @@ impl eframe::App for KdiffApp {
         }
         if let Some(event) = go_to_line_event {
             self.handle_go_to_line_event(&ctx, event);
+        }
+        if cancel_job {
+            self.cancel_active_job();
         }
         if show_messages {
             self.run_command(&ctx, UiCommand::Messages);
@@ -4012,11 +4129,50 @@ struct StatusPicks {
     indentation: Option<Option<Indentation>>,
     /// The message or the count of unseen errors was clicked.
     messages: bool,
+    /// The Cancel button of the active host job indicator was clicked.
+    cancel_job: bool,
 }
+
+
+fn command_job_kind(command: &Command) -> Option<JobKind> {
+    match command {
+        Command::Open(_) => Some(JobKind::Open),
+        Command::LoadSource { .. } | Command::Reload { .. } => Some(JobKind::Reload),
+        Command::SetComparisonOptions(_) | Command::ApplyAlignments { .. } | Command::ApplyHeuristicAlignments { .. } => Some(JobKind::Compare),
+        Command::ProposeHeuristicAlignments { .. } => Some(JobKind::Heuristics),
+        Command::FindFoldRanges { .. } => Some(JobKind::FoldRanges),
+        Command::FindSyntaxHighlights { .. } => Some(JobKind::SyntaxHighlights),
+        _ => None,
+    }
+}
+
+
+fn job_label(kind: JobKind, canceling: bool) -> &'static str {
+    if canceling {
+        return "Canceling…";
+    }
+    match kind {
+        JobKind::Open => "Opening…",
+        JobKind::Reload => "Reloading…",
+        JobKind::Compare => "Comparing…",
+        JobKind::Heuristics => "Analyzing…",
+        JobKind::FoldRanges => "Finding folds…",
+        JobKind::SyntaxHighlights => "Highlighting…",
+    }
+}
+
 
 /// The message at the left, after the count of errors not yet seen in the Messages window, and the Bottom Controls at the right. A click on the message or the count asks for the Messages window.
 fn status_bar(
-    ui: &mut egui::Ui, status: Option<&Status>, unseen_errors: usize, language: &Language, eol: Option<&EolChoice>, indentation: Option<(Indentation, bool)>, conflicts: Option<ConflictCounts>, differences: Option<DifferenceCounts>,
+    ui: &mut egui::Ui,
+    status: Option<&Status>,
+    unseen_errors: usize,
+    language: &Language,
+    eol: Option<&EolChoice>,
+    indentation: Option<(Indentation, bool)>,
+    conflicts: Option<ConflictCounts>,
+    differences: Option<DifferenceCounts>,
+    job: Option<(&JobProgress, bool)>,
 ) -> StatusPicks {
     let mut picks = StatusPicks::default();
     egui::Panel::bottom("status_bar").show(ui, |ui| {
@@ -4040,12 +4196,25 @@ fn status_bar(
                 difference_label(ui, differences);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                if let Some(badge) = messages::error_badge(unseen_errors) {
-                    let badge = egui::Label::new(RichText::new(badge).color(ui.visuals().error_fg_color).strong()).sense(egui::Sense::click());
-                    picks.messages |= ui.add(badge).on_hover_text(UNSEEN_ERRORS_HINT).clicked();
+                if let Some((progress, canceling)) = job {
+                    ui.label(RichText::new(job_label(progress.job, canceling)).color(theme::palette_of(ui).weak_text));
+                    if progress.total > 0 {
+                        let fraction = (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0);
+                        ui.add(egui::ProgressBar::new(fraction).desired_width(96.0).desired_height(12.0));
+                    } else {
+                        ui.spinner();
+                    }
+                    if ui.add_enabled(!canceling, egui::Button::new("Cancel").small()).clicked() {
+                        picks.cancel_job = true;
+                    }
+                } else {
+                    if let Some(badge) = messages::error_badge(unseen_errors) {
+                        let badge = egui::Label::new(RichText::new(badge).color(ui.visuals().error_fg_color).strong()).sense(egui::Sense::click());
+                        picks.messages |= ui.add(badge).on_hover_text(UNSEEN_ERRORS_HINT).clicked();
+                    }
+                    let message = egui::Label::new(RichText::new(text).color(color)).truncate().sense(egui::Sense::click());
+                    picks.messages |= ui.add(message).on_hover_text(MESSAGES_HINT).clicked();
                 }
-                let message = egui::Label::new(RichText::new(text).color(color)).truncate().sense(egui::Sense::click());
-                picks.messages |= ui.add(message).on_hover_text(MESSAGES_HINT).clicked();
             });
         });
     });
@@ -6940,7 +7109,7 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 200.0)).build_ui(move |ui| {
             egui_extras::install_image_loaders(ui.ctx());
             theme::apply_style(ui.ctx(), &config::ViewConfig::default());
-            status_bar(ui, status.as_ref(), 0, &Language::plain_text(), None, None, None, None);
+            status_bar(ui, status.as_ref(), 0, &Language::plain_text(), None, None, None, None, None);
         });
         harness.run();
         let selector = harness.get_by_label("Language of the documents").rect();
@@ -6998,7 +7167,7 @@ mod tests {
                 move |ui, clicked: &mut bool| {
                     egui_extras::install_image_loaders(ui.ctx());
                     let status = Status { text: "Saved".to_string(), is_error: false };
-                    *clicked |= status_bar(ui, Some(&status), unseen, &Language::plain_text(), None, None, None, None).messages;
+                    *clicked |= status_bar(ui, Some(&status), unseen, &Language::plain_text(), None, None, None, None, None).messages;
                 },
                 false,
             );
@@ -7028,7 +7197,7 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 200.0)).build_ui(move |ui| {
             egui_extras::install_image_loaders(ui.ctx());
             theme::apply_style(ui.ctx(), &config::ViewConfig::default());
-            status_bar(ui, None, 0, &Language::plain_text(), Some(&eol), None, None, None);
+            status_bar(ui, None, 0, &Language::plain_text(), Some(&eol), None, None, None, None);
         });
         harness.run();
         harness
@@ -7052,7 +7221,7 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 240.0))
             .with_context_setup(egui_extras::install_image_loaders)
             .build_ui_state(|ui, eol| {
-                let picks = status_bar(ui, None, 0, &Language::plain_text(), Some(eol), Some((Indentation { spaces: true, size: 4 }, false)), None, None);
+                let picks = status_bar(ui, None, 0, &Language::plain_text(), Some(eol), Some((Indentation { spaces: true, size: 4 }, false)), None, None, None);
                 if let Some(picked) = picks.eol {
                     *eol = EolChoice::Style(picked);
                 }
@@ -7169,7 +7338,7 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 200.0)).build_ui(|ui| {
             egui_extras::install_image_loaders(ui.ctx());
             theme::apply_style(ui.ctx(), &config::ViewConfig::default());
-            status_bar(ui, None, 0, &Language::plain_text(), None, None, None, None);
+            status_bar(ui, None, 0, &Language::plain_text(), None, None, None, None, None);
         });
         harness.run();
         assert!(harness.query_by_label(eol::SELECTOR_HINT).is_none());
@@ -7956,5 +8125,56 @@ mod tests {
 
         app.move_caret(Motion::Down, false);
         assert!(app.conflict_popup.is_none());
+    }
+
+
+    #[test]
+    fn status_bar_shows_job_progress_and_cancel_button_sends_cancel() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, host, ctx) = app_with_session();
+        let reload = app.send(Command::Reload { confirmed: true }, Pending::Reload).unwrap();
+        let _ = host.recv().unwrap();
+        app.handle_message(
+            &ctx,
+            HostMessage::Event(Event::Progress(JobProgress {
+                cause: Some(reload.clone()),
+                job: JobKind::Reload,
+                done: 1,
+                total: 4,
+            })),
+        );
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(600.0, 200.0)).build_ui_state(
+            |ui, app: &mut KdiffApp| {
+                egui_extras::install_image_loaders(ui.ctx());
+                theme::apply_style(ui.ctx(), &config::ViewConfig::default());
+                let picks = app.show_status(ui);
+                if picks.cancel_job {
+                    app.cancel_active_job();
+                }
+            },
+            app,
+        );
+        harness.run();
+        assert!(harness.query_by_label("Reloading…").is_some());
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(harness.state().tab.canceling_job);
+        assert_eq!(host.try_recv().unwrap().unwrap().command, Command::Cancel);
+
+        let app = harness.state_mut();
+        app.handle_message(
+            &ctx,
+            HostMessage::Response(Response {
+                id: reload,
+                result: Err(kdiff4_protocol::ProtocolError {
+                    kind: ErrorKind::Canceled,
+                    message: "comparison canceled".to_string(),
+                }),
+            }),
+        );
+        assert!(app.tab.active_job.is_none());
+        assert!(!app.tab.canceling_job);
+        assert_eq!(app.tab.status.as_ref().map(|status| (status.text.as_str(), status.is_error)), Some(("Canceled", false)));
     }
 }

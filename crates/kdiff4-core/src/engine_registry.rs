@@ -16,6 +16,15 @@ impl Default for EngineRegistry {
 }
 
 impl EngineRegistry {
+    /// Creates a registry whose default engine is `engine`, keeping the built-in engine available as well unless `engine` has the same id.
+    pub fn with_default(engine: Box<dyn ComparisonEngine>) -> EngineRegistry {
+        let mut registry = EngineRegistry { engines: vec![engine] };
+        if registry.default_engine().capabilities().id != crate::builtin_engine::BUILTIN_ENGINE_ID {
+            registry.engines.push(Box::new(BuiltinEngine));
+        }
+        registry
+    }
+
     /// Returns false, and keeps the registered engine, when an engine with the same id is already registered.
     pub fn register(&mut self, engine: Box<dyn ComparisonEngine>) -> bool {
         let id = engine.capabilities().id;

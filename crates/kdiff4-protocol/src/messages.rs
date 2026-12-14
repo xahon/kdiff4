@@ -164,6 +164,30 @@ pub enum Command {
         language: String,
         documents: Vec<Document>,
     },
+    /// Cancels the long-running host job currently executing, if any. The canceled request fails with `ErrorKind::Canceled`. Does nothing when no job is running.
+    Cancel,
+}
+
+
+/// What long-running host job a `JobProgress` event belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobKind {
+    Open,
+    Reload,
+    Compare,
+    Heuristics,
+    FoldRanges,
+    SyntaxHighlights,
+}
+
+
+/// Progress of a long-running host job. `total == 0` means the step count is not yet known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProgress {
+    pub cause: Option<RequestId>,
+    pub job: JobKind,
+    pub done: u64,
+    pub total: u64,
 }
 
 
@@ -401,6 +425,7 @@ pub enum Event {
     HeuristicProposal(HeuristicProposal),
     FoldRanges(FoldRanges),
     SyntaxHighlights(SyntaxHighlights),
+    Progress(JobProgress),
 }
 
 /// The current region changed by navigation. It does not change the revision: `revision` is the one `region` refers to. Changes of D also make their region current, without this event.
