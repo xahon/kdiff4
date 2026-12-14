@@ -670,7 +670,7 @@ The binary routes each override by its section to the engine (in the open comman
 - Missing file: defaults are used; the file is created on the first save from the settings dialog. The dialog's "Open in editor" button opens the file with the system's default handler, creating it first if it is missing.
 - Missing keys take their defaults, so files from older versions keep loading.
 - Unknown keys are logged at warn level and ignored, so files from newer versions load too; they are dropped on the next save.
-- A top-level `version` key allows migrations when the format changes: older versions are upgraded on load.
+- A top-level `version` key allows migrations when the format changes: older versions are upgraded on load and persisted on the next save, exit, or "Open in editor". `gui.toml` is currently `version = 2`; migrating from `version = 1` resets `view.restore_tabs` to `false` so pre-v0.25 configs do not carry over the old on-by-default value.
 - A file that fails to parse is logged and reported (a GUI notice, or stderr when headless), defaults are used for that run, and the file is left untouched. If the user then saves settings, the broken file is first renamed to `<name>.bak`.
 - Writes are atomic (temp file + rename), like saving D.
 

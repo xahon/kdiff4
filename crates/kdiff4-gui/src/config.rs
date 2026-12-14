@@ -5,7 +5,7 @@ use kdiff4_protocol::{Extractor, HeuristicOptions, OpenFiles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 pub const MIN_FONT_SIZE: f32 = 6.0;
 pub const MAX_FONT_SIZE: f32 = 48.0;
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -93,8 +93,13 @@ pub struct TabsConfig {
 
 /// Whether there are saved tabs to reopen on an argument-free launch (`view.restore_tabs` is on, or `force` is set for legacy v0.25.x update restarts).
 pub fn has_tabs_to_restore(force: bool) -> bool {
-    default_config_path()
-        .and_then(|path| load(&path).ok())
+    default_config_path().is_some_and(|path| has_tabs_to_restore_at(&path, force))
+}
+
+
+fn has_tabs_to_restore_at(path: &Path, force: bool) -> bool {
+    load(path)
+        .ok()
         .is_some_and(|config| (force || config.view.restore_tabs) && !config.tabs.open.is_empty())
 }
 
@@ -370,16 +375,44 @@ pub fn default_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("kdiff4").join("gui.toml"))
 }
 
-/// A missing file gives the defaults.
-pub fn load(path: &Path) -> Result<GuiConfig, ConfigError> {
+/// Result of loading `gui.toml`, including whether an older schema version was migrated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedConfig {
+    pub config: GuiConfig,
+    pub migrated: bool,
+}
+
+
+fn migrate(config: &mut GuiConfig) -> bool {
+    if config.version >= CONFIG_VERSION {
+        return false;
+    }
+    if config.version < 2 {
+        // Kdiff4 <= v0.24 wrote `restore_tabs = true` as the version 1 default; version 2 defaults it to off.
+        config.view.restore_tabs = false;
+    }
+    config.version = CONFIG_VERSION;
+    true
+}
+
+
+/// A missing file gives the defaults. Older schema versions are upgraded in memory and reported via `migrated`.
+pub fn load_with_status(path: &Path) -> Result<LoadedConfig, ConfigError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(GuiConfig::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LoadedConfig { config: GuiConfig::default(), migrated: false }),
         Err(source) => return Err(ConfigError::Read { path: path.to_path_buf(), source }),
     };
     let mut config: GuiConfig = toml::from_str(&text).map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })?;
+    let migrated = migrate(&mut config);
     config.view = config.view.sanitized();
-    Ok(config)
+    Ok(LoadedConfig { config, migrated })
+}
+
+
+/// A missing file gives the defaults.
+pub fn load(path: &Path) -> Result<GuiConfig, ConfigError> {
+    load_with_status(path).map(|loaded| loaded.config)
 }
 
 /// Renames a file that failed to parse to `<name>.bak`, so saving settings doesn't destroy it.
@@ -499,6 +532,43 @@ mod tests {
         let loaded = load(&path).unwrap();
         assert!(!loaded.view.restore_tabs);
         assert!(!loaded.view.stop_at_tab_ends);
+    }
+
+
+    #[test]
+    fn version_1_config_migrates_restore_tabs_to_off_while_version_2_preserves_it() {
+        let dir = temp_dir("migrate-v1-restore-tabs");
+        let path = dir.join("gui.toml");
+        let mut v1 = GuiConfig::default();
+        v1.version = 1;
+        v1.view.restore_tabs = true;
+        v1.view.stop_at_tab_ends = false;
+        v1.tabs.open = vec![OpenFiles {
+            a: "a.txt".into(),
+            b: "b.txt".into(),
+            c: None,
+            output: None,
+            labels: kdiff4_protocol::Labels::default(),
+            allow_missing: Vec::new(),
+        }];
+        save(&path, &v1).unwrap();
+        let loaded = load_with_status(&path).unwrap();
+        assert!(loaded.migrated);
+        assert_eq!(loaded.config.version, CONFIG_VERSION);
+        assert!(!loaded.config.view.restore_tabs, "stale v1 default must be reset to off");
+        assert!(!loaded.config.view.stop_at_tab_ends, "unrelated settings must be kept");
+        assert_eq!(loaded.config.tabs.open.len(), 1, "saved tabs stay readable for legacy forced update restarts");
+        assert!(!has_tabs_to_restore_at(&path, false), "normal launch must not restore migrated v1 tabs");
+        assert!(has_tabs_to_restore_at(&path, true), "legacy v0.25.x forced update restart still works");
+
+        let mut v2 = loaded.config;
+        v2.view.restore_tabs = true;
+        save(&path, &v2).unwrap();
+        let reloaded = load_with_status(&path).unwrap();
+        assert!(!reloaded.migrated);
+        assert_eq!(reloaded.config.version, CONFIG_VERSION);
+        assert!(reloaded.config.view.restore_tabs, "explicit v2 opt-in must be preserved");
+        assert!(has_tabs_to_restore_at(&path, false));
     }
 
     #[test]

@@ -238,6 +238,8 @@ pub struct KdiffApp {
     config: GuiConfig,
     /// False when the config file failed to load, so the broken file is not overwritten.
     config_writable: bool,
+    /// True when an older `gui.toml` schema version was migrated in memory and has not been written back yet.
+    config_migrated: bool,
     window_enlarged: bool,
     /// Whether the window was told to leave its starting size and has not been seen doing so yet.
     window_settling: bool,
@@ -389,17 +391,17 @@ impl KdiffApp {
     pub fn new(ctx: &egui::Context, client: Client, new_client: impl Fn() -> std::io::Result<Client> + 'static) -> KdiffApp {
         egui_extras::install_image_loaders(ctx);
         let config_path = config::default_config_path();
-        let (config, config_writable) = match config_path.as_deref() {
-            Some(path) => match config::load(path) {
-                Ok(config) => (config, true),
+        let (config, config_writable, config_migrated) = match config_path.as_deref() {
+            Some(path) => match config::load_with_status(path) {
+                Ok(loaded) => (loaded.config, true, loaded.migrated),
                 Err(error) => {
                     log::error!("{error}");
-                    (GuiConfig::default(), false)
+                    (GuiConfig::default(), false, false)
                 }
             },
             None => {
                 log::warn!("no per-user config directory; GUI settings won't be saved");
-                (GuiConfig::default(), false)
+                (GuiConfig::default(), false, false)
             }
         };
         let view = config.view.clone();
@@ -427,6 +429,7 @@ impl KdiffApp {
             config_path,
             config,
             config_writable,
+            config_migrated,
             window_enlarged: false,
             window_settling: false,
             restore_window_state: false,
@@ -662,7 +665,7 @@ impl KdiffApp {
         };
         let tabs_changed = tabs != self.config.tabs;
         self.config.tabs = tabs;
-        if self.window_placement_changed || tabs_changed {
+        if self.window_placement_changed || tabs_changed || self.config_migrated {
             self.save_config(false);
         }
         self.tab.finish();
@@ -1277,7 +1280,10 @@ Shortcut: {}", link.display()),
                 return;
             }
         };
-        if !path.exists() {
+        if !path.exists() || self.config_migrated {
+            if !self.config.view.restore_tabs {
+                self.config.tabs = TabsConfig::default();
+            }
             self.save_config(false);
         }
         if let Err(error) = config::open_command(&path).spawn() {
@@ -1301,9 +1307,12 @@ Shortcut: {}", link.display()),
             }
             self.config_writable = true;
         }
-        if let Err(error) = config::save(path, &self.config) {
-            log::error!("{error}");
-            self.messages.push(Instant::now(), WINDOW_TITLE, &error.to_string(), true);
+        match config::save(path, &self.config) {
+            Ok(()) => self.config_migrated = false,
+            Err(error) => {
+                log::error!("{error}");
+                self.messages.push(Instant::now(), WINDOW_TITLE, &error.to_string(), true);
+            }
         }
     }
 
@@ -4673,6 +4682,32 @@ mod tests {
         app.close_settings(&ctx, SettingsAction::Ok);
         assert!(!app.config.view.restore_tabs);
         assert_eq!(app.config.tabs, TabsConfig::default());
+    }
+
+
+    #[test]
+    fn exit_persists_migrated_config_so_stale_v1_restore_tabs_is_written_as_off() {
+        let dir = std::env::temp_dir().join(format!("kdiff4-app-migrate-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui.toml");
+        std::fs::write(&path, "version = 1\n[view]\nrestore_tabs = true\n").unwrap();
+
+        let loaded = config::load_with_status(&path).unwrap();
+        assert!(loaded.migrated);
+        let (mut app, _launch, _hosts, ctx) = app_taking_launches();
+        app.config = loaded.config;
+        app.config_migrated = loaded.migrated;
+        app.config_path = Some(path.clone());
+        app.config_writable = true;
+
+        app.exit(&ctx, true);
+        assert!(!app.config_migrated);
+        let reloaded = config::load_with_status(&path).unwrap();
+        assert!(!reloaded.migrated);
+        assert_eq!(reloaded.config.version, config::CONFIG_VERSION);
+        assert!(!reloaded.config.view.restore_tabs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
