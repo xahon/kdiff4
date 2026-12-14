@@ -1,5 +1,6 @@
+use std::any::Any;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,9 +9,9 @@ use std::time::Instant;
 
 use eframe::egui_wgpu::wgpu::rwh::HasWindowHandle;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
-use kdiff4_protocol::{Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, MarkStatus, Navigation, OpenFiles, RequestId, Response};
+use kdiff4_protocol::{Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
 
-use crate::{OpenCompletion, OpenDocument, OpenRequest};
+use crate::{HandoffDocument, HandoffState, HandoffTab, LaunchEvent, OpenCompletion, OpenDocument, OpenRequest, RestartRequest};
 use crate::bottom_controls::{bottom_switch, conflict_label, difference_label, SwitchPopup};
 use crate::command_palette::{self, PaletteEntry, PaletteEvent, PaletteState};
 use crate::config::{self, GuiConfig, TabIndentation, TabsConfig, ViewConfig};
@@ -119,12 +120,13 @@ enum CloseConfirmation {
 
 /// Reports the tab outcome back to a waiting CLI launcher, either for one tab or once every tab of a multi-file launch has closed.
 enum TabCompletion {
-    Single(Sender<bool>),
+    Single { request_id: String, sender: Sender<bool> },
     Batch(Arc<Mutex<BatchCompletion>>),
 }
 
 
 struct BatchCompletion {
+    request_id: String,
     remaining: usize,
     all_ok: bool,
     sender: Option<Sender<bool>>,
@@ -132,9 +134,23 @@ struct BatchCompletion {
 
 
 impl TabCompletion {
+    fn request_id(&self) -> String {
+        match self {
+            Self::Single { request_id, .. } => request_id.clone(),
+            Self::Batch(batch) => batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).request_id.clone(),
+        }
+    }
+
+    fn batch_failed(&self) -> bool {
+        match self {
+            Self::Single { .. } => false,
+            Self::Batch(batch) => !batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).all_ok,
+        }
+    }
+
     fn finish(self, success: bool) {
         match self {
-            Self::Single(sender) => {
+            Self::Single { sender, .. } => {
                 let _ = sender.send(success);
             }
             Self::Batch(batch) => {
@@ -201,7 +217,7 @@ pub struct KdiffApp {
     tab_drag: Option<document_tabs::TabDrag>,
     next_tab_id: usize,
     new_client: Box<dyn Fn() -> std::io::Result<Client>>,
-    incoming: Option<Receiver<OpenRequest>>,
+    incoming: Option<Receiver<LaunchEvent>>,
     waiting_launches: VecDeque<OpenRequest>,
     /// The owned Open dialog window, while it is open.
     open_dialog: Option<OpenForm>,
@@ -211,7 +227,7 @@ pub struct KdiffApp {
     open_dialog_wait_since: Option<Instant>,
     /// Whether the main window is waiting for a pending `Maximized(true)` command to take effect before centering a startup Open dialog.
     expect_maximized: bool,
-    restart_sender: Option<Sender<PathBuf>>,
+    restart_sender: Option<Sender<RestartRequest>>,
     restart: Option<PathBuf>,
     close_tab_requested: bool,
     close_confirmation: Option<CloseConfirmation>,
@@ -346,6 +362,20 @@ impl DocumentTab {
         })
     }
 
+    fn handoff_document(&self) -> Option<HandoffDocument> {
+        if let Some(files) = self.reopen_files() {
+            return Some(HandoffDocument::Open(files));
+        }
+        if self.is_blank() {
+            return None;
+        }
+        if let Some(files) = self.form.files() {
+            return Some(HandoffDocument::Open(files));
+        }
+        let (paths, labels) = self.form.prefill();
+        (!paths.is_empty() || labels != Labels::default()).then_some(HandoffDocument::Prefill(paths, labels))
+    }
+
     fn title_path(&self) -> Option<PathBuf> {
         self.mirror.as_ref().and_then(|mirror| {
             mirror.output().and_then(|output| output.path.clone())
@@ -449,7 +479,7 @@ impl KdiffApp {
     }
 
 
-    pub fn connect_launches(&mut self, incoming: Receiver<OpenRequest>, restart: Sender<PathBuf>) {
+    pub fn connect_launches(&mut self, incoming: Receiver<LaunchEvent>, restart: Sender<RestartRequest>) {
         self.incoming = Some(incoming);
         self.restart_sender = Some(restart);
     }
@@ -617,8 +647,8 @@ impl KdiffApp {
             return;
         }
         self.exiting = true;
-        // Saved tabs are only kept across an in-place update restart; normal exits clear them.
-        let tabs = if self.restart.is_some() { self.remembered_tabs() } else { TabsConfig::default() };
+        let restart = self.restart.take().map(|exe| self.build_restart_request(exe));
+        let tabs = TabsConfig::default();
         let tabs_changed = tabs != self.config.tabs;
         self.config.tabs = tabs;
         if self.window_placement_changed || tabs_changed {
@@ -628,8 +658,8 @@ impl KdiffApp {
         for tab in &mut self.background {
             tab.finish();
         }
-        if let Some(exe) = self.restart.take() && let Some(sender) = &self.restart_sender {
-            let _ = sender.send(exe);
+        if let Some(restart) = restart && let Some(sender) = &self.restart_sender {
+            let _ = sender.send(restart);
         }
         if discard || !ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -678,14 +708,22 @@ impl KdiffApp {
 
 
     fn receive_launches(&mut self, ctx: &egui::Context, starting: bool) {
-        let requests: Vec<_> = self.incoming.as_ref().map(|incoming| incoming.try_iter().collect()).unwrap_or_default();
-        for request in requests {
-            self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore | OpenDocument::OpenDialog);
-            if request.document == OpenDocument::OpenDialog {
-                self.handle_open_dialog_launch(request.completion);
-                continue;
+        let events: Vec<_> = self.incoming.as_ref().map(|incoming| incoming.try_iter().collect()).unwrap_or_default();
+        for event in events {
+            match event {
+                LaunchEvent::Handoff(state) => {
+                    self.activate_window = true;
+                    self.restore_handoff(ctx, state);
+                }
+                LaunchEvent::Request(request) => {
+                    self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore | OpenDocument::OpenDialog);
+                    if request.document == OpenDocument::OpenDialog {
+                        self.handle_open_dialog_launch(request.completion);
+                        continue;
+                    }
+                    self.waiting_launches.push_back(request);
+                }
             }
-            self.waiting_launches.push_back(request);
         }
         while !self.tab_switch_blocked() {
             let Some(request) = self.waiting_launches.pop_front() else {
@@ -695,24 +733,24 @@ impl KdiffApp {
                 continue;
             }
             let (on_close, canceled, on_dispatch) = match request.completion {
-                OpenCompletion::TabClosed { result, canceled } => (Some(result), Some(canceled), None),
+                OpenCompletion::TabClosed { request_id, result, canceled } => (Some((request_id, result)), Some(canceled), None),
                 OpenCompletion::Dispatched { result } => (None, None, Some(result)),
             };
             if request.document == OpenDocument::Restore {
                 let restored = self.restore_tabs(ctx);
-                if let Some(completion) = on_close.or(on_dispatch) {
+                if let Some(completion) = on_close.map(|(_, result)| result).or(on_dispatch) {
                     let _ = completion.send(restored);
                 }
                 continue;
             }
             if let OpenDocument::OpenMany(list) = request.document {
                 if list.is_empty() {
-                    if let Some(completion) = on_close.or(on_dispatch) {
+                    if let Some(completion) = on_close.map(|(_, result)| result).or(on_dispatch) {
                         let _ = completion.send(true);
                     }
                     continue;
                 }
-                let batch = on_close.map(|sender| Arc::new(Mutex::new(BatchCompletion { remaining: 0, all_ok: true, sender: Some(sender) })));
+                let batch = on_close.map(|(request_id, sender)| Arc::new(Mutex::new(BatchCompletion { request_id, remaining: 0, all_ok: true, sender: Some(sender) })));
                 let mut first_id = None;
                 let mut opened = 0usize;
                 for files in list {
@@ -756,12 +794,12 @@ impl KdiffApp {
                 continue;
             }
             if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
-                if let Some(completion) = on_close.or(on_dispatch) {
+                if let Some(completion) = on_close.map(|(_, result)| result).or(on_dispatch) {
                     let _ = completion.send(false);
                 }
                 continue;
             }
-            self.tab.completion = on_close.map(TabCompletion::Single);
+            self.tab.completion = on_close.map(|(request_id, sender)| TabCompletion::Single { request_id, sender });
             self.tab.canceled = canceled;
             let dispatched = match request.document {
                 OpenDocument::Open(files) => {
@@ -786,6 +824,141 @@ impl KdiffApp {
             }
             self.reveal_tab = true;
         }
+    }
+
+
+    /// Collects all non-canceled open tabs (both app-opened and CLI-launched) so the updated executable can reopen them and stay connected to any waiting CLI launchers.
+    fn build_restart_request(&mut self, exe: PathBuf) -> RestartRequest {
+        let mut tabs = Vec::new();
+        let mut active = 0usize;
+        let mut failed_set = HashSet::new();
+        let mut failed_requests = Vec::new();
+        let mut keep_alive: Vec<Box<dyn Any + Send>> = Vec::new();
+        let active_id = self.tab.id;
+        let ids: Vec<usize> = self.tab_order.open_ids().collect();
+        for id in ids {
+            let tab = if id == active_id { Some(&mut self.tab) } else { self.background.iter_mut().find(|tab| tab.id == id) };
+            let Some(tab) = tab else { continue };
+            if tab.is_canceled() {
+                tab.completion = None;
+                continue;
+            }
+            let Some(document) = tab.handoff_document() else { continue };
+            let completion = tab.completion.take();
+            let request_id = completion.as_ref().map(TabCompletion::request_id);
+            if let Some(id_str) = &request_id
+                && completion.as_ref().is_some_and(TabCompletion::batch_failed)
+                && failed_set.insert(id_str.clone())
+            {
+                failed_requests.push(id_str.clone());
+            }
+            if let Some(completion) = completion {
+                keep_alive.push(Box::new(completion));
+            }
+            if id == active_id {
+                active = tabs.len();
+            }
+            tabs.push(HandoffTab {
+                document,
+                required_output: tab.required_output.clone(),
+                request_id,
+            });
+        }
+        // Keep unread incoming and queued requests alive until `Server::hand_off` re-queues them for the updated window.
+        if let Some(incoming) = self.incoming.take() {
+            keep_alive.push(Box::new(incoming));
+        }
+        let queued = std::mem::take(&mut self.waiting_launches);
+        if !queued.is_empty() {
+            keep_alive.push(Box::new(queued));
+        }
+        RestartRequest::new(exe, tabs, active, failed_requests, keep_alive)
+    }
+
+
+    /// Reopens the tabs handed off from the previous window after an update restart and re-attaches waiting CLI launchers.
+    fn restore_handoff(&mut self, ctx: &egui::Context, state: HandoffState) {
+        enum GroupHandle {
+            Single { request_id: String, sender: Option<Sender<bool>>, canceled: Arc<AtomicBool> },
+            Batch { batch: Arc<Mutex<BatchCompletion>>, canceled: Arc<AtomicBool> },
+        }
+        let mut group_counts = vec![0usize; state.completions.len()];
+        for tab in &state.tabs {
+            if let Some(group) = tab.completion_group && let Some(count) = group_counts.get_mut(group) {
+                *count += 1;
+            }
+        }
+        let mut groups: Vec<GroupHandle> = state.completions
+            .into_iter()
+            .enumerate()
+            .map(|(index, completion)| {
+                if group_counts[index] > 1 || !completion.initial_ok {
+                    let batch = Arc::new(Mutex::new(BatchCompletion {
+                        request_id: completion.request_id,
+                        remaining: 0,
+                        all_ok: completion.initial_ok,
+                        sender: Some(completion.result),
+                    }));
+                    GroupHandle::Batch { batch, canceled: completion.canceled }
+                } else {
+                    GroupHandle::Single {
+                        request_id: completion.request_id,
+                        sender: Some(completion.result),
+                        canceled: completion.canceled,
+                    }
+                }
+            })
+            .collect();
+        let mut opened = Vec::new();
+        for restored in state.tabs {
+            if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
+                if let Some(group) = restored.completion_group && let Some(GroupHandle::Batch { batch, .. }) = groups.get(group) {
+                    let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.all_ok = false;
+                }
+                continue;
+            }
+            if let Some(group) = restored.completion_group && let Some(handle) = groups.get_mut(group) {
+                match handle {
+                    GroupHandle::Single { request_id, sender, canceled } => {
+                        self.tab.completion = sender.take().map(|sender| TabCompletion::Single { request_id: request_id.clone(), sender });
+                        self.tab.canceled = Some(canceled.clone());
+                    }
+                    GroupHandle::Batch { batch, canceled } => {
+                        let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.remaining += 1;
+                        self.tab.completion = Some(TabCompletion::Batch(batch.clone()));
+                        self.tab.canceled = Some(canceled.clone());
+                    }
+                }
+            }
+            self.tab.required_output = restored.required_output;
+            match restored.document {
+                HandoffDocument::Open(files) => {
+                    self.tab.form.set_files(&files);
+                    self.open_files(files);
+                }
+                HandoffDocument::Prefill(paths, labels) => {
+                    for (document, path) in paths {
+                        self.tab.form.set_path(document, &path);
+                    }
+                    self.tab.form.set_labels(labels);
+                }
+            }
+            opened.push(self.tab.id);
+        }
+        for handle in groups {
+            if let GroupHandle::Batch { batch, .. } = handle {
+                let mut guard = batch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.remaining == 0 && let Some(sender) = guard.sender.take() {
+                    let _ = sender.send(false);
+                }
+            }
+        }
+        if let Some(&id) = opened.get(state.active).or_else(|| opened.first()) && self.tab.id != id {
+            self.activate_tab(ctx, id);
+        }
+        self.reveal_tab = true;
     }
 
 
@@ -860,6 +1033,7 @@ impl KdiffApp {
 
 
     /// The tabs to open again on the next start, in the order of the tab strip, and which of them is active: those that have files and no command line waiting for them. A path that is not Unicode can't be saved, so its tab is left out.
+    #[cfg(test)]
     fn remembered_tabs(&self) -> TabsConfig {
         let mut tabs = TabsConfig::default();
         for id in self.tab_order.open_ids() {
@@ -893,6 +1067,7 @@ impl KdiffApp {
             if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
                 break;
             }
+            self.tab.required_output = files.output.clone();
             self.tab.form.set_files(&files);
             self.open_files(files);
             opened.push(self.tab.id);
@@ -4199,7 +4374,7 @@ mod tests {
         let (launches, incoming) = std::sync::mpsc::channel();
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
         let (first_completion, first_result) = std::sync::mpsc::channel();
-        app.tab.completion = Some(TabCompletion::Single(first_completion));
+        app.tab.completion = Some(TabCompletion::Single { request_id: "open-first".to_string(), sender: first_completion });
         let (completion, result) = std::sync::mpsc::channel();
         let files = OpenFiles {
             a: "second-base.txt".into(),
@@ -4207,7 +4382,10 @@ mod tests {
             output: Some("second.txt".into()),
             ..OpenFiles::default()
         };
-        launches.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
+        launches.send(LaunchEvent::Request(OpenRequest {
+            document: OpenDocument::Open(files.clone()),
+            completion: OpenCompletion::TabClosed { request_id: "open-second".to_string(), result: completion, canceled: Arc::default() },
+        })).unwrap();
         app.receive_launches(&ctx, false);
 
         assert_eq!(app.tab_ids(), [0, 1]);
@@ -4236,7 +4414,7 @@ mod tests {
         let (mut app, _host, ctx) = app_with_session();
         let (completion, result) = std::sync::mpsc::channel();
         let output = PathBuf::from("merged.txt");
-        app.tab.completion = Some(TabCompletion::Single(completion));
+        app.tab.completion = Some(TabCompletion::Single { request_id: "open-save".to_string(), sender: completion });
         app.tab.required_output = Some(output.clone());
         apply_change(&mut app, Change::OutputSaved(output));
         let save = RequestId(10);
@@ -4312,7 +4490,19 @@ mod tests {
 
 
     /// An app whose new tabs get clients of hosts that are kept, with the launch channel.
-    fn app_taking_launches() -> (KdiffApp, std::sync::mpsc::Sender<OpenRequest>, std::rc::Rc<std::cell::RefCell<Vec<kdiff4_protocol::HostEndpoint>>>, egui::Context) {
+    fn app_taking_launches() -> (KdiffApp, std::sync::mpsc::Sender<LaunchEvent>, std::rc::Rc<std::cell::RefCell<Vec<kdiff4_protocol::HostEndpoint>>>, egui::Context) {
+        let (app, launch, _restarted, hosts, ctx) = app_taking_launches_with_restart();
+        (app, launch, hosts, ctx)
+    }
+
+
+    fn app_taking_launches_with_restart() -> (
+        KdiffApp,
+        std::sync::mpsc::Sender<LaunchEvent>,
+        std::sync::mpsc::Receiver<RestartRequest>,
+        std::rc::Rc<std::cell::RefCell<Vec<kdiff4_protocol::HostEndpoint>>>,
+        egui::Context,
+    ) {
         let (client, host) = kdiff4_protocol::in_process();
         let ctx = egui::Context::default();
         let hosts = std::rc::Rc::new(std::cell::RefCell::new(vec![host]));
@@ -4325,22 +4515,47 @@ mod tests {
         app.config = GuiConfig::default();
         app.config_path = None;
         let (launch, incoming) = std::sync::mpsc::channel();
-        app.connect_launches(incoming, std::sync::mpsc::channel().0);
-        (app, launch, hosts, ctx)
+        let (restart, restarted) = std::sync::mpsc::channel();
+        app.connect_launches(incoming, restart);
+        (app, launch, restarted, hosts, ctx)
     }
 
     fn files_named(a: &str, b: &str) -> OpenFiles {
         OpenFiles { a: a.into(), b: b.into(), ..OpenFiles::default() }
     }
 
-    fn restore_request() -> (OpenRequest, std::sync::mpsc::Receiver<bool>) {
-        let (result, restored) = std::sync::mpsc::channel();
-        (OpenRequest { document: OpenDocument::Restore, completion: OpenCompletion::Dispatched { result } }, restored)
+    fn merge_files_named(a: &str, b: &str, c: &str, output: &str) -> OpenFiles {
+        OpenFiles {
+            a: a.into(),
+            b: b.into(),
+            c: Some(c.into()),
+            output: Some(output.into()),
+            labels: Labels { a: Some("Base".into()), b: Some("Local".into()), c: Some("Remote".into()) },
+            allow_missing: Vec::new(),
+        }
     }
 
-    fn open_dialog_request() -> (OpenRequest, std::sync::mpsc::Receiver<bool>) {
-        let (result, opened) = std::sync::mpsc::channel();
-        (OpenRequest { document: OpenDocument::OpenDialog, completion: OpenCompletion::Dispatched { result } }, opened)
+    fn cli_launch(request_id: &str, document: OpenDocument) -> (LaunchEvent, std::sync::mpsc::Receiver<bool>, Arc<AtomicBool>) {
+        let (result, done) = std::sync::mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        let event = LaunchEvent::Request(OpenRequest {
+            document,
+            completion: OpenCompletion::TabClosed { request_id: request_id.to_string(), result, canceled: canceled.clone() },
+        });
+        (event, done, canceled)
+    }
+
+    fn dispatched_launch(document: OpenDocument) -> (LaunchEvent, std::sync::mpsc::Receiver<bool>) {
+        let (result, done) = std::sync::mpsc::channel();
+        (LaunchEvent::Request(OpenRequest { document, completion: OpenCompletion::Dispatched { result } }), done)
+    }
+
+    fn restore_request() -> (LaunchEvent, std::sync::mpsc::Receiver<bool>) {
+        dispatched_launch(OpenDocument::Restore)
+    }
+
+    fn open_dialog_request() -> (LaunchEvent, std::sync::mpsc::Receiver<bool>) {
+        dispatched_launch(OpenDocument::OpenDialog)
     }
 
     #[test]
@@ -4372,39 +4587,176 @@ mod tests {
     }
 
     #[test]
-    fn tabs_are_saved_only_when_restarting_for_an_update_and_not_on_normal_exit() {
-        let setup = || {
-            let (mut app, launch, _hosts, ctx) = app_taking_launches();
-            let (result, _dispatched) = std::sync::mpsc::channel();
-            launch.send(OpenRequest { document: OpenDocument::Open(files_named("a1", "b1")), completion: OpenCompletion::Dispatched { result } }).unwrap();
-            let (completion, _closed) = std::sync::mpsc::channel();
-            launch.send(OpenRequest { document: OpenDocument::Open(files_named("git-a", "git-b")), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
-            let (result, _dispatched) = std::sync::mpsc::channel();
-            launch.send(OpenRequest { document: OpenDocument::Open(files_named("a3", "b3")), completion: OpenCompletion::Dispatched { result } }).unwrap();
-            app.receive_launches(&ctx, false);
-            (app, ctx)
-        };
-        let expected = TabsConfig { open: vec![files_named("a1", "b1"), files_named("a3", "b3")], active: 1 };
+    fn normal_exit_clears_saved_tabs_and_update_restart_hands_off_all_open_tabs() {
+        let (mut app, launch, restarted, _hosts, ctx) = app_taking_launches_with_restart();
+        let app_merge = merge_files_named("app-base", "app-local", "app-remote", "app-out");
+        let git_merge = merge_files_named("git-base", "git-local", "git-remote", "git-out");
+        let app_diff = files_named("a3", "b3");
 
-        // Normal exit never saves tabs and clears any stale ones.
-        let (mut app, ctx) = setup();
+        let (first, _d1) = dispatched_launch(OpenDocument::Open(app_merge.clone()));
+        let (second, git_done, _git_canceled) = cli_launch("open-git-merge", OpenDocument::Open(git_merge.clone()));
+        let (third, _d3) = dispatched_launch(OpenDocument::Open(app_diff.clone()));
+        launch.send(first).unwrap();
+        launch.send(second).unwrap();
+        launch.send(third).unwrap();
+        app.receive_launches(&ctx, false);
+
         assert_eq!(app.tab_ids().len(), 3);
-        assert_eq!(app.remembered_tabs(), expected);
-        app.switch_tab(&ctx, false);
-        assert_eq!(app.remembered_tabs().active, 0, "the active tab is the command line's, which is not remembered");
-        app.switch_tab(&ctx, false);
-        assert_eq!(app.remembered_tabs().active, 0);
-        app.config.tabs = expected.clone();
-        app.exit(&ctx, true);
-        assert_eq!(app.config.tabs, TabsConfig::default());
+        let expected_app_only = TabsConfig { open: vec![app_merge.clone(), app_diff.clone()], active: 1 };
+        assert_eq!(app.remembered_tabs(), expected_app_only);
 
-        // An update restart saves the app-opened tabs (excluding CLI tabs) so the relaunched executable can restore them.
-        let (mut app, ctx) = setup();
+        // Activate the CLI merge tab and exit for an in-place update restart.
         app.switch_tab(&ctx, false);
-        app.switch_tab(&ctx, false);
+        assert_eq!(app.tab.form.files(), Some(git_merge.clone()));
+        assert_eq!(app.remembered_tabs().active, 0, "remembered_tabs still excludes CLI tabs");
         app.restart = Some(PathBuf::from("kdiff4-updated.exe"));
         app.exit(&ctx, true);
-        assert_eq!(app.config.tabs, TabsConfig { open: expected.open, active: 0 });
+
+        let restart = restarted.try_recv().unwrap();
+        assert_eq!(restart.exe, PathBuf::from("kdiff4-updated.exe"));
+        assert_eq!(restart.active, 1, "active CLI merge tab stays active across update restart");
+        assert_eq!(restart.tabs, [
+            HandoffTab { document: HandoffDocument::Open(app_merge), required_output: Some("app-out".into()), request_id: None },
+            HandoffTab { document: HandoffDocument::Open(git_merge), required_output: Some("git-out".into()), request_id: Some("open-git-merge".into()) },
+            HandoffTab { document: HandoffDocument::Open(app_diff), required_output: None, request_id: None },
+        ]);
+        assert_eq!(git_done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty), "waiting CLI launcher is not finished during update handoff");
+        assert_eq!(app.config.tabs, TabsConfig::default());
+
+        // Normal exit clears any stale saved tabs and reports failure to unfinished CLI callers.
+        let (mut app, launch, _restarted, _hosts, ctx) = app_taking_launches_with_restart();
+        let (event, normal_done, _canceled) = cli_launch("open-normal", OpenDocument::Open(files_named("n-a", "n-b")));
+        launch.send(event).unwrap();
+        app.receive_launches(&ctx, false);
+        app.config.tabs = expected_app_only;
+        app.exit(&ctx, true);
+        assert_eq!(app.config.tabs, TabsConfig::default());
+        assert_eq!(normal_done.try_recv(), Ok(false));
+    }
+
+
+    #[test]
+    fn update_restart_hands_off_partial_batch_prefill_and_skips_canceled_tabs() {
+        let (mut app, launch, restarted, _hosts, ctx) = app_taking_launches_with_restart();
+        let batch_pairs = vec![files_named("left/1.rs", "right/1.rs"), files_named("left/2.rs", "right/2.rs")];
+        let (batch_event, batch_done, _batch_canceled) = cli_launch("open-batch", OpenDocument::OpenMany(batch_pairs.clone()));
+        let (prefill_event, prefill_done, _prefill_canceled) = cli_launch(
+            "open-prefill",
+            OpenDocument::Prefill(vec![(Document::A, "only-a.rs".into()), (Document::D, "out.rs".into())], Labels { a: Some("Left".into()), b: None, c: None }),
+        );
+        let (canceled_event, _canceled_done, canceled_flag) = cli_launch("open-canceled", OpenDocument::Open(files_named("gone-a", "gone-b")));
+        launch.send(batch_event).unwrap();
+        launch.send(prefill_event).unwrap();
+        launch.send(canceled_event).unwrap();
+        app.receive_launches(&ctx, false);
+
+        // Close the first tab of the batch without a mirror so the batch records a failure before restarting.
+        app.close_tab(&ctx, 0, true);
+        assert_eq!(batch_done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        canceled_flag.store(true, Ordering::Release);
+
+        app.restart = Some(PathBuf::from("kdiff4-updated.exe"));
+        app.exit(&ctx, true);
+        let restart = restarted.try_recv().unwrap();
+        assert_eq!(restart.tabs.len(), 2, "closed batch sibling and canceled tab are excluded");
+        assert_eq!(restart.tabs[0], HandoffTab {
+            document: HandoffDocument::Open(batch_pairs[1].clone()),
+            required_output: None,
+            request_id: Some("open-batch".into()),
+        });
+        assert_eq!(restart.tabs[1], HandoffTab {
+            document: HandoffDocument::Prefill(
+                vec![(Document::A, "only-a.rs".into()), (Document::D, "out.rs".into())],
+                Labels { a: Some("Left".into()), b: None, c: None },
+            ),
+            required_output: Some("out.rs".into()),
+            request_id: Some("open-prefill".into()),
+        });
+        assert_eq!(restart.failed_requests, ["open-batch"]);
+        assert_eq!(batch_done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert_eq!(prefill_done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    }
+
+
+    #[test]
+    fn restore_handoff_reopens_merge_and_batch_tabs_and_reattaches_waiters() {
+        let (mut app, launch, hosts, ctx) = app_taking_launches();
+        let app_merge = merge_files_named("a-base", "a-local", "a-remote", "a-out");
+        let git_merge = merge_files_named("g-base", "g-local", "g-remote", "g-out");
+        let batch_1 = files_named("dir/1-a.rs", "dir/1-b.rs");
+        let batch_2 = files_named("dir/2-a.rs", "dir/2-b.rs");
+
+        let (git_tx, git_rx) = std::sync::mpsc::channel();
+        let (batch_tx, batch_rx) = std::sync::mpsc::channel();
+        let batch_canceled = Arc::new(AtomicBool::new(false));
+        let state = HandoffState {
+            tabs: vec![
+                crate::RestoredTab { document: HandoffDocument::Open(app_merge.clone()), required_output: Some("a-out".into()), completion_group: None },
+                crate::RestoredTab { document: HandoffDocument::Open(git_merge.clone()), required_output: Some("g-out".into()), completion_group: Some(0) },
+                crate::RestoredTab { document: HandoffDocument::Open(batch_1.clone()), required_output: None, completion_group: Some(1) },
+                crate::RestoredTab { document: HandoffDocument::Open(batch_2.clone()), required_output: None, completion_group: Some(1) },
+            ],
+            active: 1,
+            completions: vec![
+                crate::RestoredCompletion { request_id: "open-git".into(), result: git_tx, canceled: Arc::default(), initial_ok: true },
+                crate::RestoredCompletion { request_id: "open-batch".into(), result: batch_tx, canceled: batch_canceled.clone(), initial_ok: true },
+            ],
+        };
+        launch.send(LaunchEvent::Handoff(state)).unwrap();
+        app.receive_startup_launches(&ctx);
+
+        assert_eq!(app.tab_ids(), [0, 1, 2, 3]);
+        assert_eq!(app.tab.id, 1, "active CLI merge tab is restored active");
+        assert_eq!(app.tab.form.files(), Some(git_merge.clone()));
+        assert_eq!(app.tab.required_output, Some(PathBuf::from("g-out")));
+        let commands: Vec<Command> = hosts.borrow().iter().map(|host| host.recv().unwrap().command).collect();
+        assert_eq!(commands, [app_merge, git_merge, batch_1, batch_2].map(Command::Open));
+
+        // Saving and closing the re-attached CLI merge tab reports success back to its launcher.
+        app.tab.mirror = Some(Mirror::from_snapshot(resolved_snapshot(), false));
+        apply_change(&mut app, Change::OutputSaved(PathBuf::from("g-out")));
+        let save = RequestId(42);
+        app.tab.pending.insert(save.clone(), Pending::Save);
+        app.handle_response(&ctx, save, Ok(()));
+        app.close_tab(&ctx, 1, false);
+        assert_eq!(git_rx.try_recv(), Ok(true));
+
+        // Canceling the re-attached batch closes only both batch tabs and leaves the app merge tab open.
+        batch_canceled.store(true, Ordering::Release);
+        app.close_canceled_tabs(&ctx);
+        assert_eq!(app.tab_ids(), [0]);
+        assert_eq!(app.tab.id, 0);
+        assert!(matches!(batch_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+
+
+    #[test]
+    fn restore_handoff_preserves_batch_failure_for_a_single_remaining_tab() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (batch_tx, batch_rx) = std::sync::mpsc::channel();
+        let state = HandoffState {
+            tabs: vec![crate::RestoredTab {
+                document: HandoffDocument::Open(files_named("a.rs", "b.rs")),
+                required_output: None,
+                completion_group: Some(0),
+            }],
+            active: 0,
+            completions: vec![crate::RestoredCompletion {
+                request_id: "open-batch".into(),
+                result: batch_tx,
+                canceled: Arc::default(),
+                initial_ok: false,
+            }],
+        };
+        launch.send(LaunchEvent::Handoff(state)).unwrap();
+        app.receive_startup_launches(&ctx);
+
+        let mut diff_snapshot = resolved_snapshot();
+        diff_snapshot.output = None;
+        diff_snapshot.merge.clear();
+        app.tab.mirror = Some(Mirror::from_snapshot(diff_snapshot, false));
+        app.exit(&ctx, false);
+        assert_eq!(batch_rx.try_recv(), Ok(false), "prior sibling failure is preserved across handoff");
     }
 
 
@@ -4412,8 +4764,8 @@ mod tests {
     fn a_batch_launch_opens_every_pair_focuses_the_first_tab_and_waits_for_all_to_close() {
         let (mut app, launch, hosts, ctx) = app_taking_launches();
         let pairs = vec![files_named("left/a.rs", "right/a.rs"), files_named("left/b.rs", "right/b.rs"), files_named("left/c.rs", "right/c.rs")];
-        let (completion, result) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::OpenMany(pairs.clone()), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
+        let (event, result, _canceled) = cli_launch("open-batch", OpenDocument::OpenMany(pairs.clone()));
+        launch.send(event).unwrap();
         app.receive_startup_launches(&ctx);
 
         assert_eq!(app.tab_ids(), [0, 1, 2]);
@@ -4445,18 +4797,14 @@ mod tests {
     #[test]
     fn a_batch_launch_into_an_existing_window_focuses_the_first_new_tab_and_cancels_as_a_group() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
-        let (existing_done, _) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result: existing_done } }).unwrap();
+        let (existing, _existing_done) = dispatched_launch(OpenDocument::Open(files_named("keep-a", "keep-b")));
+        launch.send(existing).unwrap();
         app.receive_launches(&ctx, false);
         assert_eq!(app.tab_ids(), [0]);
 
-        let canceled = Arc::new(AtomicBool::new(false));
-        let (completion, result) = std::sync::mpsc::channel();
         let pairs = vec![files_named("left/1.rs", "right/1.rs"), files_named("left/2.rs", "right/2.rs")];
-        launch.send(OpenRequest {
-            document: OpenDocument::OpenMany(pairs.clone()),
-            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
-        }).unwrap();
+        let (batch_event, result, canceled) = cli_launch("open-batch", OpenDocument::OpenMany(pairs.clone()));
+        launch.send(batch_event).unwrap();
         app.receive_launches(&ctx, false);
 
         assert_eq!(app.tab_ids(), [0, 1, 2]);
@@ -4489,9 +4837,8 @@ mod tests {
         let (launch, incoming) = std::sync::mpsc::channel();
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
         let files = OpenFiles { a: "another-a.txt".into(), b: "another-b.txt".into(), ..OpenFiles::default() };
-        let (result, dispatched) = std::sync::mpsc::channel();
-        let completion = OpenCompletion::Dispatched { result };
-        launch.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion }).unwrap();
+        let (event, dispatched) = dispatched_launch(OpenDocument::Open(files.clone()));
+        launch.send(event).unwrap();
         app.receive_launches(&ctx, false);
 
         assert!(dispatched.try_recv().unwrap());
@@ -4678,9 +5025,9 @@ mod tests {
         app.tab.mirror = None;
         let (launch, incoming) = std::sync::mpsc::channel();
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
-        let (completion, _result) = std::sync::mpsc::channel();
         let files = OpenFiles { a: "base.txt".into(), b: "left.txt".into(), ..OpenFiles::default() };
-        launch.send(OpenRequest { document: OpenDocument::Open(files.clone()), completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() } }).unwrap();
+        let (event, _result, _canceled) = cli_launch("open-cli", OpenDocument::Open(files.clone()));
+        launch.send(event).unwrap();
         app.receive_launches(&ctx, true);
         assert!(!app.activate_window);
         let harness = egui_kittest::Harness::builder().build_ui_state(|ui, app| {
@@ -4738,12 +5085,9 @@ mod tests {
         app.tab.mirror = None;
         let (launch, incoming) = std::sync::mpsc::channel();
         app.connect_launches(incoming, std::sync::mpsc::channel().0);
-        let (completion, _result) = std::sync::mpsc::channel();
         let path = PathBuf::from("base.txt");
-        launch.send(OpenRequest {
-            document: OpenDocument::Prefill(vec![(Document::A, path.clone())], Default::default()),
-            completion: OpenCompletion::TabClosed { result: completion, canceled: Arc::default() },
-        }).unwrap();
+        let (event, _result, _canceled) = cli_launch("open-prefill", OpenDocument::Prefill(vec![(Document::A, path.clone())], Default::default()));
+        launch.send(event).unwrap();
         let mut frame = eframe::Frame::_new_kittest();
         for (minimized, expected) in [(true, egui::ViewportCommand::Minimized(false)), (false, egui::ViewportCommand::Focus)] {
             let mut input = egui::RawInput::default();
@@ -4759,14 +5103,10 @@ mod tests {
     #[test]
     fn canceling_a_cli_tab_closes_only_that_tab_without_confirmation() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
-        let (result, _dispatched) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result } }).unwrap();
-        let (completion, _closed) = std::sync::mpsc::channel();
-        let canceled = Arc::new(AtomicBool::new(false));
-        launch.send(OpenRequest {
-            document: OpenDocument::Open(files_named("cli-a", "cli-b")),
-            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
-        }).unwrap();
+        let (keep, _dispatched) = dispatched_launch(OpenDocument::Open(files_named("keep-a", "keep-b")));
+        launch.send(keep).unwrap();
+        let (cli_event, _closed, canceled) = cli_launch("open-cli", OpenDocument::Open(files_named("cli-a", "cli-b")));
+        launch.send(cli_event).unwrap();
         app.receive_launches(&ctx, false);
         assert_eq!(app.tab_ids(), [0, 1]);
         assert_eq!(app.tab.id, 1);
@@ -4788,12 +5128,8 @@ mod tests {
     #[test]
     fn canceling_the_only_cli_tab_exits_the_window_without_confirmation() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
-        let (completion, _closed) = std::sync::mpsc::channel();
-        let canceled = Arc::new(AtomicBool::new(false));
-        launch.send(OpenRequest {
-            document: OpenDocument::Open(files_named("cli-a", "cli-b")),
-            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
-        }).unwrap();
+        let (cli_event, _closed, canceled) = cli_launch("open-cli", OpenDocument::Open(files_named("cli-a", "cli-b")));
+        launch.send(cli_event).unwrap();
         app.receive_launches(&ctx, false);
         assert_eq!(app.tab_ids(), [0]);
         let mut snapshot = resolved_snapshot();
@@ -4812,17 +5148,13 @@ mod tests {
     #[test]
     fn canceling_a_queued_cli_launch_drops_it_before_opening() {
         let (mut app, launch, _hosts, ctx) = app_taking_launches();
-        let (result, _dispatched) = std::sync::mpsc::channel();
-        launch.send(OpenRequest { document: OpenDocument::Open(files_named("keep-a", "keep-b")), completion: OpenCompletion::Dispatched { result } }).unwrap();
+        let (keep, _dispatched) = dispatched_launch(OpenDocument::Open(files_named("keep-a", "keep-b")));
+        launch.send(keep).unwrap();
         app.receive_launches(&ctx, false);
         app.close_confirmation = Some(CloseConfirmation::Window);
 
-        let (completion, _closed) = std::sync::mpsc::channel();
-        let canceled = Arc::new(AtomicBool::new(false));
-        launch.send(OpenRequest {
-            document: OpenDocument::Open(files_named("cli-a", "cli-b")),
-            completion: OpenCompletion::TabClosed { result: completion, canceled: canceled.clone() },
-        }).unwrap();
+        let (cli_event, _closed, canceled) = cli_launch("open-cli", OpenDocument::Open(files_named("cli-a", "cli-b")));
+        launch.send(cli_event).unwrap();
         app.receive_launches(&ctx, false);
         assert_eq!(app.waiting_launches.len(), 1);
         assert_eq!(app.tab_ids(), [0]);

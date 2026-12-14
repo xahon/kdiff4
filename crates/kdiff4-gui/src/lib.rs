@@ -41,6 +41,7 @@ mod updater;
 mod window_frame;
 mod window_placement;
 
+use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +59,8 @@ pub enum GuiError {
     Eframe(String),
 }
 
-/// Files to open in one or more tabs, paths to prefill when the invocation supplied fewer than two inputs, the tabs to restore across an update restart, or a request to show the Open dialog.
+
+/// Files to open in one or more tabs, paths to prefill when the invocation supplied fewer than two inputs, the tabs to restore on launch, or a request to show the Open dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenDocument {
     Open(OpenFiles),
@@ -69,6 +71,74 @@ pub enum OpenDocument {
 }
 
 
+/// One tab's document handed off across an in-place update restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffDocument {
+    Open(OpenFiles),
+    Prefill(Vec<(Document, PathBuf)>, Labels),
+}
+
+
+/// One open tab handed off from the closing window to the updated executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffTab {
+    pub document: HandoffDocument,
+    pub required_output: Option<PathBuf>,
+    /// Instance request directory name when a CLI launcher is waiting for this tab.
+    pub request_id: Option<String>,
+}
+
+
+/// What the GUI returns when exiting for an in-place update restart so the updated executable takes over its tabs and waiting CLI launchers.
+pub struct RestartRequest {
+    pub exe: PathBuf,
+    pub tabs: Vec<HandoffTab>,
+    pub active: usize,
+    /// Request IDs whose batch already recorded a failed sibling tab before the restart.
+    pub failed_requests: Vec<String>,
+    /// Keeps handed-off completion channels and unread launch requests alive until the launch server hands them off.
+    _keep_alive: Vec<Box<dyn Any + Send>>,
+}
+
+
+impl RestartRequest {
+    pub(crate) fn new(
+        exe: PathBuf,
+        tabs: Vec<HandoffTab>,
+        active: usize,
+        failed_requests: Vec<String>,
+        keep_alive: Vec<Box<dyn Any + Send>>,
+    ) -> Self {
+        Self { exe, tabs, active, failed_requests, _keep_alive: keep_alive }
+    }
+}
+
+
+/// One tab restored in the restarted window after an update, with an optional index into `HandoffState::completions`.
+pub struct RestoredTab {
+    pub document: HandoffDocument,
+    pub required_output: Option<PathBuf>,
+    pub completion_group: Option<usize>,
+}
+
+
+/// A waiting CLI launcher re-attached to one or more restored tabs after an update restart.
+pub struct RestoredCompletion {
+    pub request_id: String,
+    pub result: Sender<bool>,
+    pub canceled: Arc<AtomicBool>,
+    pub initial_ok: bool,
+}
+
+
+/// Tabs and waiting CLI launchers handed off from the previous window across an update restart.
+pub struct HandoffState {
+    pub tabs: Vec<RestoredTab>,
+    pub active: usize,
+    pub completions: Vec<RestoredCompletion>,
+}
+
+
 pub struct OpenRequest {
     pub document: OpenDocument,
     pub completion: OpenCompletion,
@@ -76,7 +146,7 @@ pub struct OpenRequest {
 
 
 pub enum OpenCompletion {
-    TabClosed { result: Sender<bool>, canceled: Arc<AtomicBool> },
+    TabClosed { request_id: String, result: Sender<bool>, canceled: Arc<AtomicBool> },
     Dispatched { result: Sender<bool> },
 }
 
@@ -91,13 +161,19 @@ impl OpenCompletion {
 }
 
 
+pub enum LaunchEvent {
+    Request(OpenRequest),
+    Handoff(HandoffState),
+}
+
+
 /// Runs the window on the calling thread until the user closes it.
 pub fn run(
     client: Client,
     new_client: impl Fn() -> std::io::Result<Client> + 'static,
-    incoming: Receiver<OpenRequest>,
+    incoming: Receiver<LaunchEvent>,
     set_waker: impl FnOnce(Box<dyn Fn() + Send + Sync>),
-) -> Result<Option<PathBuf>, GuiError> {
+) -> Result<Option<RestartRequest>, GuiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title(app::WINDOW_TITLE).with_inner_size(app::INITIAL_WINDOW_SIZE).with_icon(icons::application()),
         ..Default::default()

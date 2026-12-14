@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
@@ -9,7 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use kdiff4_gui::{OpenCompletion, OpenDocument, OpenRequest};
+use kdiff4_gui::{
+    HandoffDocument, HandoffState, LaunchEvent, OpenCompletion, OpenDocument, OpenRequest, RestartRequest, RestoredCompletion, RestoredTab,
+};
 use kdiff4_protocol::{Document, Labels, OpenFiles};
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +21,11 @@ use crate::interrupt;
 pub const SERVER_ENV: &str = "KDIFF4_WINDOW_DIRECTORY";
 pub const RESTORE_TABS_ENV: &str = "KDIFF4_RESTORE_TABS";
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+const LIVE: &str = "live";
+const LIVE_HANDOFF: &str = "live-handoff";
+const HANDOFF: &str = "handoff.json";
 const REQUEST: &str = "request.json";
 const CLAIMED: &str = "claimed.json";
 const RESULT: &str = "result";
@@ -59,6 +66,17 @@ impl LaunchOpenFiles {
             labels: files.labels,
             allow_missing: files.allow_missing,
         })
+    }
+
+    fn from_open_files(files: OpenFiles) -> Self {
+        Self {
+            a: files.a.into_os_string(),
+            b: files.b.into_os_string(),
+            c: files.c.map(PathBuf::into_os_string),
+            output: files.output.map(PathBuf::into_os_string),
+            labels: files.labels,
+            allow_missing: files.allow_missing,
+        }
     }
 
     fn into_open_files(self) -> OpenFiles {
@@ -117,6 +135,64 @@ impl LaunchFiles {
             Self::Prefill(paths, labels) => OpenDocument::Prefill(paths.into_iter().map(|(document, path)| (document, path.into())).collect(), labels),
             Self::Restore => OpenDocument::Restore,
             Self::OpenDialog => OpenDocument::OpenDialog,
+        }
+    }
+}
+
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredHandoff {
+    tabs: Vec<StoredHandoffTab>,
+    active: usize,
+    #[serde(default)]
+    failed_requests: Vec<String>,
+}
+
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredHandoffTab {
+    document: StoredHandoffDocument,
+    required_output: Option<OsString>,
+    request_id: Option<String>,
+}
+
+
+#[derive(Debug, Serialize, Deserialize)]
+enum StoredHandoffDocument {
+    Open(LaunchOpenFiles),
+    Prefill(Vec<(Document, OsString)>, Labels),
+}
+
+
+impl StoredHandoff {
+    fn from_restart(restart: &RestartRequest) -> Self {
+        let tabs = restart.tabs
+            .iter()
+            .map(|tab| StoredHandoffTab {
+                document: match &tab.document {
+                    HandoffDocument::Open(files) => StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(files.clone())),
+                    HandoffDocument::Prefill(paths, labels) => StoredHandoffDocument::Prefill(
+                        paths.iter().map(|(document, path)| (document.clone(), path.clone().into_os_string())).collect(),
+                        labels.clone(),
+                    ),
+                },
+                required_output: tab.required_output.clone().map(PathBuf::into_os_string),
+                request_id: tab.request_id.clone(),
+            })
+            .collect();
+        Self { tabs, active: restart.active, failed_requests: restart.failed_requests.clone() }
+    }
+}
+
+
+impl StoredHandoffDocument {
+    fn into_document(self) -> HandoffDocument {
+        match self {
+            Self::Open(files) => HandoffDocument::Open(files.into_open_files()),
+            Self::Prefill(paths, labels) => HandoffDocument::Prefill(
+                paths.into_iter().map(|(document, path)| (document, path.into())).collect(),
+                labels,
+            ),
         }
     }
 }
@@ -199,8 +275,8 @@ fn lock_file(path: &Path) -> io::Result<File> {
 }
 
 
-fn live(window: &Path) -> io::Result<bool> {
-    let lock = match File::options().read(true).write(true).open(window.join("live")) {
+fn file_locked(path: &Path) -> io::Result<bool> {
+    let lock = match File::options().read(true).write(true).open(path) {
         Ok(lock) => lock,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -210,6 +286,17 @@ fn live(window: &Path) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(error)) => Err(error),
     }
+}
+
+
+/// Checks `live`, then `live-handoff`, then `live` again so an OS preemption during update handoff never falsely reports the window dead.
+fn live(window: &Path) -> io::Result<bool> {
+    Ok(file_locked(&window.join(LIVE))? || file_locked(&window.join(LIVE_HANDOFF))? || file_locked(&window.join(LIVE))?)
+}
+
+
+fn is_valid_request_id(id: &str) -> bool {
+    id.strip_prefix("open-").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'))
 }
 
 
@@ -281,7 +368,7 @@ fn start_window(root: &Path, json: &[u8], watch_caller: bool) -> anyhow::Result<
         Ok((pending, guard))
     })();
     if started.is_err() {
-        let _ = fs::remove_file(window.join("live"));
+        let _ = fs::remove_file(window.join(LIVE));
         let _ = fs::remove_dir(&window);
     }
     let (pending, guard) = started?;
@@ -347,7 +434,10 @@ impl PendingRequest {
                     None => Err(io::Error::other("the window stopped before the tab finished")),
                 };
             }
-            if !self.path.join(REQUEST).try_exists()? && !self.path.join(CLAIMED).try_exists()? {
+            if !self.path.join(REQUEST).try_exists()?
+                && !self.path.join(CLAIMED).try_exists()?
+                && !self.path.join(REQUEST).try_exists()?
+            {
                 return self.result()?.map(Some).ok_or_else(|| io::Error::other("the tab result was lost"));
             }
             thread::sleep(POLL_INTERVAL);
@@ -376,53 +466,188 @@ impl Drop for PendingRequest {
 
 
 struct PendingLaunch {
+    request_id: String,
     path: PathBuf,
     completion: mpsc::Receiver<bool>,
     canceled: Option<Arc<AtomicBool>>,
 }
 
 
+pub enum ServerStart {
+    Started {
+        server: Server,
+        incoming: mpsc::Receiver<LaunchEvent>,
+        waker: Waker,
+    },
+    /// Every handed-off tab belonged to a CLI launcher that died during the restart and no new requests arrived.
+    AllCanceled,
+}
+
+
 /// Watches the launch inbox and writes per-tab results off the UI thread.
 pub struct Server {
-    stop: mpsc::Sender<()>,
-    worker: Option<JoinHandle<()>>,
+    window: PathBuf,
+    stop: mpsc::Sender<bool>,
+    worker: Option<JoinHandle<Option<(File, Vec<PendingLaunch>)>>>,
 }
 
 
 impl Server {
-    pub fn start(window: PathBuf) -> io::Result<(Self, mpsc::Receiver<OpenRequest>, Waker)> {
+    pub fn start(window: PathBuf) -> io::Result<ServerStart> {
         let (stop, stopped) = mpsc::channel();
         let (incoming, requests) = mpsc::channel();
         let waker: Waker = Arc::default();
         let wake = waker.clone();
-        let lock = lock_file(&window.join("live"))?;
-        lock.lock()?;
-        // The first request is published before the process starts, so the GUI can open it before drawing.
+        let handoff_path = window.join(HANDOFF);
+        let (lock, handoff) = if handoff_path.try_exists()? {
+            let handoff_lock = lock_file(&window.join(LIVE_HANDOFF))?;
+            handoff_lock.lock()?;
+            let live_lock = lock_file(&window.join(LIVE))?;
+            live_lock.lock()?;
+            drop(handoff_lock);
+            let payload = read_handoff(&handoff_path);
+            let _ = fs::remove_file(&handoff_path);
+            (live_lock, Some(payload))
+        } else {
+            let live_lock = lock_file(&window.join(LIVE))?;
+            live_lock.lock()?;
+            (live_lock, None)
+        };
+        // Startup requests and update handoffs are read before the GUI draws.
         let mut pending = Vec::new();
-        read_requests(&window, &incoming, &wake, &mut pending)?;
+        let all_canceled = match handoff {
+            Some(Ok(stored)) => apply_handoff(&window, stored, &incoming, &mut pending)?,
+            Some(Err(error)) => {
+                log::error!("cannot read update handoff state: {error:#}");
+                let (result, _) = mpsc::channel();
+                let _ = incoming.send(LaunchEvent::Request(OpenRequest {
+                    document: OpenDocument::OpenDialog,
+                    completion: OpenCompletion::Dispatched { result },
+                }));
+                false
+            }
+            None => false,
+        };
+        let new_requests = read_requests(&window, &incoming, &wake, &mut pending)?;
+        if all_canceled && new_requests == 0 {
+            drop(lock);
+            let _ = fs::remove_file(window.join(LIVE));
+            let _ = fs::remove_file(window.join(LIVE_HANDOFF));
+            let _ = fs::remove_dir(&window);
+            return Ok(ServerStart::AllCanceled);
+        }
+        let worker_window = window.clone();
         let worker = thread::Builder::new().name("kdiff4-launches".to_string()).spawn(move || {
+            let mut handoff = false;
             loop {
-                if let Err(error) = read_requests(&window, &incoming, &wake, &mut pending) {
+                if let Err(error) = read_requests(&worker_window, &incoming, &wake, &mut pending) {
                     log::error!("cannot read launch requests: {error}");
                 }
                 write_results(&mut pending, &wake);
-                if stopped.recv_timeout(POLL_INTERVAL) != Err(mpsc::RecvTimeoutError::Timeout) {
-                    break;
+                match stopped.recv_timeout(POLL_INTERVAL) {
+                    Ok(is_handoff) => {
+                        handoff = is_handoff;
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+            }
+            if handoff {
+                return Some((lock, pending));
             }
             write_results(&mut pending, &wake);
             drop(lock);
-            let _ = fs::remove_file(window.join("live"));
-            let _ = fs::remove_dir(window);
+            let _ = fs::remove_file(worker_window.join(LIVE));
+            let _ = fs::remove_file(worker_window.join(LIVE_HANDOFF));
+            let _ = fs::remove_file(worker_window.join(HANDOFF));
+            let _ = fs::remove_dir(worker_window);
+            None
         })?;
-        Ok((Self { stop, worker: Some(worker) }, requests, waker))
+        Ok(ServerStart::Started {
+            server: Self { window, stop, worker: Some(worker) },
+            incoming: requests,
+            waker,
+        })
+    }
+
+    /// Hands this window directory, its open tabs and any waiting CLI launchers over to the updated executable with no gap in window liveness.
+    pub fn hand_off(mut self, restart: RestartRequest) -> anyhow::Result<()> {
+        let _ = self.stop.send(true);
+        let Some(worker) = self.worker.take() else {
+            anyhow::bail!("launch worker already stopped");
+        };
+        let Some((lock, pending)) = worker.join().map_err(|_| anyhow::anyhow!("launch worker panicked"))? else {
+            anyhow::bail!("launch worker exited before update handoff");
+        };
+        let handed_off_ids: HashSet<&str> = restart.tabs
+            .iter()
+            .filter_map(|tab| tab.request_id.as_deref())
+            .collect();
+        let mut kept_pending = Vec::new();
+        for launch in pending {
+            if handed_off_ids.contains(launch.request_id.as_str()) {
+                kept_pending.push(launch);
+                continue;
+            }
+            match launch.completion.try_recv() {
+                Ok(success) => write_tab_result(&launch.path, success),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if launch.path.join(CLAIMED).try_exists().unwrap_or(false) {
+                        if launch.canceled.is_some() && matches!(caller_alive(&launch.path), Ok(false)) {
+                            remove_request_files(&launch.path);
+                        } else if fs::rename(launch.path.join(CLAIMED), launch.path.join(REQUEST)).is_ok() {
+                            kept_pending.push(launch);
+                        } else {
+                            write_tab_result(&launch.path, false);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => write_tab_result(&launch.path, false),
+            }
+        }
+        let stored = StoredHandoff::from_restart(&restart);
+        let handed_off: anyhow::Result<()> = (|| {
+            let json = serde_json::to_vec(&stored).context("cannot encode update handoff state")?;
+            let writing = self.window.join("handoff.writing");
+            fs::write(&writing, json).context("cannot write update handoff state")?;
+            fs::rename(&writing, self.window.join(HANDOFF)).context("cannot publish update handoff state")?;
+            let mut command = process::Command::new(&restart.exe);
+            command
+                .env(SERVER_ENV, &self.window)
+                .env_remove(RESTORE_TABS_ENV)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            detach_child(&mut command);
+            let mut child = command.spawn().with_context(|| format!("cannot restart {}", restart.exe.display()))?;
+            await_handoff(&self.window, &mut child)?;
+            Ok(())
+        })();
+        if let Err(error) = handed_off {
+            let _ = fs::remove_file(self.window.join("handoff.writing"));
+            let _ = fs::remove_file(self.window.join(HANDOFF));
+            for launch in &kept_pending {
+                if !launch.path.join(RESULT).exists() {
+                    write_tab_result(&launch.path, false);
+                }
+            }
+            drop(lock);
+            let _ = fs::remove_file(self.window.join(LIVE));
+            let _ = fs::remove_file(self.window.join(LIVE_HANDOFF));
+            let _ = fs::remove_dir(&self.window);
+            return Err(error);
+        }
+        drop(lock);
+        drop(restart);
+        Ok(())
     }
 }
 
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.stop.send(false);
         if let Some(worker) = self.worker.take() && worker.join().is_err() {
             log::error!("launch worker panicked");
         }
@@ -430,16 +655,120 @@ impl Drop for Server {
 }
 
 
+fn await_handoff(window: &Path, child: &mut Child) -> anyhow::Result<()> {
+    let start = Instant::now();
+    let handoff_lock = window.join(LIVE_HANDOFF);
+    while !file_locked(&handoff_lock)? {
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("the updated window process exited during startup ({status})");
+        }
+        anyhow::ensure!(start.elapsed() < START_TIMEOUT, "the updated window process did not take over in time");
+        thread::sleep(HANDOFF_POLL_INTERVAL);
+    }
+    Ok(())
+}
+
+
+fn read_handoff(path: &Path) -> anyhow::Result<StoredHandoff> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+
+/// Re-attaches waiting CLI callers from `stored` and queues `LaunchEvent::Handoff` (or `OpenDialog` when the previous window had no open tabs). Returns `true` when every handed-off tab had a CLI caller that already died.
+fn apply_handoff(
+    window: &Path,
+    stored: StoredHandoff,
+    incoming: &mpsc::Sender<LaunchEvent>,
+    pending: &mut Vec<PendingLaunch>,
+) -> io::Result<bool> {
+    if stored.tabs.is_empty() {
+        let (result, _) = mpsc::channel();
+        let _ = incoming.send(LaunchEvent::Request(OpenRequest {
+            document: OpenDocument::OpenDialog,
+            completion: OpenCompletion::Dispatched { result },
+        }));
+        return Ok(false);
+    }
+    let failed_set: HashSet<&str> = stored.failed_requests.iter().map(String::as_str).collect();
+    let mut request_groups: HashMap<String, Option<usize>> = HashMap::new();
+    let mut completions = Vec::new();
+    let mut restored_tabs = Vec::new();
+    let mut new_active = 0usize;
+    for (index, tab) in stored.tabs.into_iter().enumerate() {
+        let completion_group = match tab.request_id {
+            Some(request_id) => {
+                let entry = if let Some(existing) = request_groups.get(&request_id) {
+                    existing.clone()
+                } else {
+                    let group = if is_valid_request_id(&request_id) {
+                        let path = window.join(&request_id);
+                        if path.join(CLAIMED).try_exists()? && caller_alive(&path)? {
+                            let (result, completed) = mpsc::channel();
+                            let canceled = Arc::new(AtomicBool::new(false));
+                            pending.push(PendingLaunch {
+                                request_id: request_id.clone(),
+                                path,
+                                completion: completed,
+                                canceled: Some(canceled.clone()),
+                            });
+                            let group_index = completions.len();
+                            completions.push(RestoredCompletion {
+                                request_id: request_id.clone(),
+                                result,
+                                canceled,
+                                initial_ok: !failed_set.contains(request_id.as_str()),
+                            });
+                            Some(group_index)
+                        } else {
+                            remove_request_files(&path);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    request_groups.insert(request_id, group.clone());
+                    group
+                };
+                if entry.is_none() {
+                    continue;
+                }
+                entry
+            }
+            None => None,
+        };
+        if index == stored.active {
+            new_active = restored_tabs.len();
+        }
+        restored_tabs.push(RestoredTab {
+            document: tab.document.into_document(),
+            required_output: tab.required_output.map(PathBuf::from),
+            completion_group,
+        });
+    }
+    if restored_tabs.is_empty() {
+        return Ok(true);
+    }
+    let _ = incoming.send(LaunchEvent::Handoff(HandoffState {
+        tabs: restored_tabs,
+        active: new_active,
+        completions,
+    }));
+    Ok(false)
+}
+
+
 fn read_requests(
     window: &Path,
-    incoming: &mpsc::Sender<OpenRequest>,
+    incoming: &mpsc::Sender<LaunchEvent>,
     wake: &Waker,
     pending: &mut Vec<PendingLaunch>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut requests = fs::read_dir(window)?.collect::<io::Result<Vec<_>>>()?;
     requests.sort_by_key(|entry| entry.file_name());
+    let mut accepted = 0usize;
     for entry in requests {
-        if !entry.file_name().to_string_lossy().starts_with("open-") {
+        let request_id = entry.file_name().to_string_lossy().into_owned();
+        if !request_id.starts_with("open-") {
             continue;
         }
         let path = entry.path();
@@ -464,26 +793,36 @@ fn read_requests(
                 } else {
                     let flag = Arc::new(AtomicBool::new(false));
                     canceled = Some(flag.clone());
-                    OpenCompletion::TabClosed { result: completion, canceled: flag }
+                    OpenCompletion::TabClosed { request_id: request_id.clone(), result: completion, canceled: flag }
                 };
-                if incoming.send(OpenRequest { document, completion }).is_err() {
+                if incoming.send(LaunchEvent::Request(OpenRequest { document, completion })).is_err() {
                     fs::rename(claimed, path.join(REQUEST))?;
                     break;
                 }
+                accepted += 1;
                 if let Some(wake) = wake.get() {
                     wake();
                 }
             }
             Err(error) => log::error!("cannot open launch request: {error:#}"),
         }
-        pending.push(PendingLaunch { path, completion: completed, canceled });
+        pending.push(PendingLaunch { request_id, path, completion: completed, canceled });
     }
-    Ok(())
+    Ok(accepted)
 }
 
 
 fn read_invocation(path: &Path) -> anyhow::Result<Invocation> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+
+fn write_tab_result(path: &Path, success: bool) {
+    let writing = path.join("writing");
+    if let Err(error) = fs::write(&writing, if success { b"1" } else { b"0" }).and_then(|()| fs::rename(&writing, path.join(RESULT))) {
+        log::error!("cannot write the tab result: {error}");
+        let _ = fs::remove_file(path.join(CLAIMED));
+    }
 }
 
 
@@ -495,11 +834,7 @@ fn write_results(pending: &mut Vec<PendingLaunch>, wake: &Waker) {
             Err(mpsc::TryRecvError::Empty) => None,
         };
         if let Some(success) = success {
-            let writing = launch.path.join("writing");
-            if let Err(error) = fs::write(&writing, if success { b"1" } else { b"0" }).and_then(|()| fs::rename(&writing, launch.path.join(RESULT))) {
-                log::error!("cannot write the tab result: {error}");
-                let _ = fs::remove_file(launch.path.join(CLAIMED));
-            }
+            write_tab_result(&launch.path, success);
             return false;
         }
         if let Some(canceled) = &launch.canceled && matches!(caller_alive(&launch.path), Ok(false)) {
@@ -600,20 +935,34 @@ mod tests {
         assert_eq!(decoded.document(), OpenDocument::Prefill(vec![(Document::A, path)], Labels::default()));
     }
 
+    fn start_server(window: &Path) -> (Server, mpsc::Receiver<LaunchEvent>, Waker) {
+        match Server::start(window.to_path_buf()).unwrap() {
+            ServerStart::Started { server, incoming, waker } => (server, incoming, waker),
+            ServerStart::AllCanceled => panic!("expected server to start"),
+        }
+    }
+
+    fn expect_request(event: LaunchEvent) -> OpenRequest {
+        match event {
+            LaunchEvent::Request(request) => request,
+            LaunchEvent::Handoff(_) => panic!("expected OpenRequest, got Handoff"),
+        }
+    }
+
     #[test]
     fn running_window_receives_both_launches_and_reports_their_results_independently() {
         let root = TestDirectory::new();
         let name = unique_name("window");
         let window = root.0.join(&name);
         fs::create_dir(&window).unwrap();
-        let (server, incoming, _) = Server::start(window.clone()).unwrap();
+        let (server, incoming, _) = start_server(&window);
         fs::write(root.0.join("current"), name).unwrap();
         assert_eq!(current_window(&root.0).unwrap(), Some(window.clone()));
 
         let first = PendingRequest::publish(&window, &serde_json::to_vec(&merge_request("first.txt")).unwrap(), true).unwrap();
         let second = PendingRequest::publish(&window, &serde_json::to_vec(&merge_request("second.txt")).unwrap(), true).unwrap();
         for _ in 0..2 {
-            let OpenRequest { document, completion } = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+            let OpenRequest { document, completion } = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
             let OpenDocument::Open(files) = document else { panic!("expected merge request") };
             let OpenCompletion::TabClosed { result, .. } = completion else { panic!("expected a tab result") };
             result.send(files.output.unwrap().ends_with("second.txt")).unwrap();
@@ -630,8 +979,8 @@ mod tests {
         let window = TestDirectory::new();
         let launch = merge_request("first.txt");
         let _pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap(), true).unwrap();
-        let (_server, incoming, _) = Server::start(window.0.clone()).unwrap();
-        let request = incoming.try_recv().unwrap();
+        let (_server, incoming, _) = start_server(&window.0);
+        let request = expect_request(incoming.try_recv().unwrap());
         assert_eq!(request.document, launch.document.document());
         assert!(matches!(request.completion, OpenCompletion::TabClosed { .. }));
     }
@@ -639,10 +988,10 @@ mod tests {
     #[test]
     fn dispatched_launch_request_is_acknowledged_without_waiting_for_the_tab_to_close() {
         let window = TestDirectory::new();
-        let (server, incoming, _) = Server::start(window.0.clone()).unwrap();
+        let (server, incoming, _) = start_server(&window.0);
         let launch = Invocation { document: LaunchFiles::new(OpenDocument::OpenDialog).unwrap(), dispatched: true };
         let pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&launch).unwrap(), false).unwrap();
-        let request = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
         assert_eq!(request.document, OpenDocument::OpenDialog);
         let OpenCompletion::Dispatched { result } = request.completion else { panic!("expected a dispatch result") };
         result.send(true).unwrap();
@@ -660,14 +1009,14 @@ mod tests {
     #[test]
     fn losing_a_waiting_caller_cancels_its_tab_and_wakes_the_window() {
         let window = TestDirectory::new();
-        let (server, incoming, waker) = Server::start(window.0.clone()).unwrap();
+        let (server, incoming, waker) = start_server(&window.0);
         let woke = Arc::new(AtomicBool::new(false));
         let woke_flag = woke.clone();
         let _ = waker.set(Box::new(move || woke_flag.store(true, Ordering::Release)));
         let mut pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("canceled.txt")).unwrap(), true).unwrap();
         let request_dir = pending.path.clone();
-        let OpenRequest { completion, .. } = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
-        let OpenCompletion::TabClosed { result: _result, canceled } = completion else { panic!("expected a tab result") };
+        let OpenRequest { completion, .. } = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
+        let OpenCompletion::TabClosed { result: _result, canceled, .. } = completion else { panic!("expected a tab result") };
         assert!(!canceled.load(Ordering::Acquire));
         let initial_wake_deadline = Instant::now() + Duration::from_secs(5);
         while !woke.load(Ordering::Acquire) {
@@ -697,8 +1046,162 @@ mod tests {
         let mut pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("abandoned.txt")).unwrap(), true).unwrap();
         let request_dir = pending.path.clone();
         drop(pending.caller.take());
-        let (_server, incoming, _) = Server::start(window.0.clone()).unwrap();
+        let (_server, incoming, _) = start_server(&window.0);
         assert!(incoming.try_recv().is_err());
         assert!(!request_dir.exists());
+    }
+
+
+    #[test]
+    fn update_handoff_transfers_live_lock_reopens_merge_and_app_tabs_and_keeps_waiter_alive() {
+        let window = TestDirectory::new();
+        let (mut server1, incoming1, _) = start_server(&window.0);
+
+        let pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("handoff-out.txt")).unwrap(), true).unwrap();
+        let OpenRequest { document, completion } = expect_request(incoming1.recv_timeout(Duration::from_secs(5)).unwrap());
+        let OpenDocument::Open(cli_files) = document else { panic!("expected merge request") };
+        let OpenCompletion::TabClosed { request_id, result: cli_tx, .. } = completion else { panic!("expected TabClosed") };
+
+        // Start a real waiter thread polling PendingRequest::wait across the entire double-lock handoff.
+        let waiter_window = window.0.clone();
+        let waiter = thread::spawn(move || pending.wait(&waiter_window));
+
+        // Stop server1's worker for handoff while keeping `live` held and `cli_tx` alive.
+        let _ = server1.stop.send(true);
+        let (live_lock, _pending1) = server1.worker.take().unwrap().join().unwrap().unwrap();
+        let app_files = OpenFiles {
+            a: PathBuf::from("app-a.txt"),
+            b: PathBuf::from("app-b.txt"),
+            c: Some(PathBuf::from("app-c.txt")),
+            output: Some(PathBuf::from("app-out.txt")),
+            labels: Labels::default(),
+            allow_missing: Vec::new(),
+        };
+        let stored = StoredHandoff {
+            tabs: vec![
+                StoredHandoffTab {
+                    document: StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(app_files.clone())),
+                    required_output: Some(OsString::from("app-out.txt")),
+                    request_id: None,
+                },
+                StoredHandoffTab {
+                    document: StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(cli_files.clone())),
+                    required_output: cli_files.output.clone().map(PathBuf::into_os_string),
+                    request_id: Some(request_id.clone()),
+                },
+            ],
+            active: 1,
+            failed_requests: Vec::new(),
+        };
+        fs::write(window.0.join(HANDOFF), serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        // Start server2 on another thread: it acquires `live-handoff` and waits on `live`.
+        let server2_window = window.0.clone();
+        let server2_thread = thread::spawn(move || start_server(&server2_window));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !file_locked(&window.0.join(LIVE_HANDOFF)).unwrap() {
+            assert!(Instant::now() < deadline, "server2 did not acquire live-handoff");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Window stays live continuously while server1 drops `live` and server2 takes over.
+        assert!(live(&window.0).unwrap());
+        drop(live_lock);
+        drop(cli_tx);
+
+        let (server2, incoming2, _) = server2_thread.join().unwrap();
+        assert!(live(&window.0).unwrap());
+        assert!(!window.0.join(HANDOFF).exists());
+        let LaunchEvent::Handoff(state) = incoming2.try_recv().unwrap() else { panic!("expected Handoff event") };
+        assert_eq!(state.active, 1);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.tabs[0].document, HandoffDocument::Open(app_files));
+        assert_eq!(state.tabs[0].completion_group, None);
+        assert_eq!(state.tabs[1].document, HandoffDocument::Open(cli_files));
+        assert_eq!(state.tabs[1].completion_group, Some(0));
+        assert_eq!(state.completions.len(), 1);
+        assert_eq!(state.completions[0].request_id, request_id);
+        assert!(state.completions[0].initial_ok);
+
+        // Complete the re-attached merge tab in server2 and confirm the waiting launcher receives success.
+        state.completions[0].result.send(true).unwrap();
+        assert_eq!(waiter.join().unwrap().unwrap(), Some(true));
+        drop(server2);
+    }
+
+
+    #[test]
+    fn update_handoff_skips_dead_cli_caller_and_reports_all_canceled_when_none_survive() {
+        let window = TestDirectory::new();
+        let mut pending = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("dead.txt")).unwrap(), true).unwrap();
+        let request_id = pending.path.file_name().unwrap().to_string_lossy().into_owned();
+        fs::rename(pending.path.join(REQUEST), pending.path.join(CLAIMED)).unwrap();
+        drop(pending.caller.take());
+
+        let stored = StoredHandoff {
+            tabs: vec![StoredHandoffTab {
+                document: StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(OpenFiles { a: "a".into(), b: "b".into(), ..OpenFiles::default() })),
+                required_output: None,
+                request_id: Some(request_id),
+            }],
+            active: 0,
+            failed_requests: Vec::new(),
+        };
+        fs::write(window.0.join(HANDOFF), serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert!(matches!(Server::start(window.0.clone()).unwrap(), ServerStart::AllCanceled));
+        assert!(!pending.path.exists());
+    }
+
+
+    #[test]
+    fn update_handoff_with_no_tabs_requests_the_open_dialog() {
+        let window = TestDirectory::new();
+        let stored = StoredHandoff { tabs: Vec::new(), active: 0, failed_requests: Vec::new() };
+        fs::write(window.0.join(HANDOFF), serde_json::to_vec(&stored).unwrap()).unwrap();
+        let (_server, incoming, _) = start_server(&window.0);
+        let request = expect_request(incoming.try_recv().unwrap());
+        assert_eq!(request.document, OpenDocument::OpenDialog);
+    }
+
+
+    #[test]
+    fn update_handoff_requeues_unread_cli_request_and_handles_post_restart_cancellation() {
+        let window = TestDirectory::new();
+        let mut live_caller = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("live.txt")).unwrap(), true).unwrap();
+        let live_id = live_caller.path.file_name().unwrap().to_string_lossy().into_owned();
+        fs::rename(live_caller.path.join(REQUEST), live_caller.path.join(CLAIMED)).unwrap();
+
+        let unread = PendingRequest::publish(&window.0, &serde_json::to_vec(&merge_request("unread.txt")).unwrap(), true).unwrap();
+        let stored = StoredHandoff {
+            tabs: vec![StoredHandoffTab {
+                document: StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(OpenFiles { a: "a".into(), b: "b".into(), ..OpenFiles::default() })),
+                required_output: Some(OsString::from("live.txt")),
+                request_id: Some(live_id),
+            }],
+            active: 0,
+            failed_requests: Vec::new(),
+        };
+        fs::write(window.0.join(HANDOFF), serde_json::to_vec(&stored).unwrap()).unwrap();
+        let (server, incoming, waker) = start_server(&window.0);
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = woke.clone();
+        let _ = waker.set(Box::new(move || woke_flag.store(true, Ordering::Release)));
+
+        let LaunchEvent::Handoff(state) = incoming.try_recv().unwrap() else { panic!("expected Handoff") };
+        let OpenRequest { completion: unread_completion, .. } = expect_request(incoming.try_recv().unwrap());
+        let OpenCompletion::TabClosed { result: unread_tx, .. } = unread_completion else { panic!("expected unread TabClosed") };
+        unread_tx.send(true).unwrap();
+
+        // Drop the re-attached caller lock after restart and verify server2 cancels its tab and cleans up.
+        let canceled = state.completions[0].canceled.clone();
+        let live_dir = live_caller.path.clone();
+        drop(live_caller.caller.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !canceled.load(Ordering::Acquire) || !woke.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "restarted server did not cancel the re-attached tab");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!live_dir.exists());
+        drop(server);
+        assert_eq!(unread.wait(&window.0).unwrap(), Some(true));
     }
 }

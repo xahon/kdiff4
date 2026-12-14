@@ -100,14 +100,21 @@ fn start_client() -> std::io::Result<Client> {
 fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
     let logger = logging::init();
     let result = (|| {
+        let (server, incoming, waker) = match instance::Server::start(directory).context("cannot receive launch requests")? {
+            instance::ServerStart::Started { server, incoming, waker } => (server, incoming, waker),
+            instance::ServerStart::AllCanceled => return Ok(true),
+        };
         let client = start_client().context("cannot start the engine host")?;
-        let (server, incoming, waker) = instance::Server::start(directory).context("cannot receive launch requests")?;
         let restart = kdiff4_gui::run(client, start_client, incoming, move |wake| {
             let _ = waker.set(wake);
         }).context("GUI failed");
-        drop(server);
-        if let Some(exe) = restart? {
-            restart_updated_executable(&exe)?;
+        match restart {
+            Ok(Some(restart)) => server.hand_off(restart)?,
+            Ok(None) => drop(server),
+            Err(error) => {
+                drop(server);
+                return Err(error);
+            }
         }
         Ok(true)
     })();
@@ -120,18 +127,8 @@ fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
 }
 
 
-fn restart_updated_executable(exe: &std::path::Path) -> anyhow::Result<()> {
-    std::process::Command::new(exe)
-        .env_remove(instance::SERVER_ENV)
-        .env(instance::RESTORE_TABS_ENV, "1")
-        .spawn()
-        .with_context(|| format!("cannot restart {}", exe.display()))?;
-    Ok(())
-}
-
-
 fn launch_without_files() -> anyhow::Result<bool> {
-    // Saved tabs are only for restoring open comparisons across an in-place update restart.
+    // Support legacy KDIFF4_RESTORE_TABS=1 restarts when upgrading from v0.25.x.
     let restore_after_update = std::env::var_os(instance::RESTORE_TABS_ENV).is_some();
     if restore_after_update
         && !instance::has_window().unwrap_or(false)

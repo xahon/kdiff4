@@ -39,6 +39,15 @@ impl OpenForm {
         self.labels = labels;
     }
 
+    /// Any non-empty paths currently in the form, together with its labels.
+    pub fn prefill(&self) -> (Vec<(Document, PathBuf)>, Labels) {
+        let paths = Document::ALL
+            .into_iter()
+            .filter_map(|document| self.path(document).map(|path| (document, path)))
+            .collect();
+        (paths, self.labels.clone())
+    }
+
     pub fn set_files(&mut self, files: &OpenFiles) {
         *self = Self::default();
         for (document, path) in [(Document::A, Some(files.a.as_path())), (Document::B, Some(files.b.as_path())),
