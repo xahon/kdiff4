@@ -36,10 +36,11 @@ use crate::scroll::ScrollMotion;
 use crate::settings_dialog::{self, SettingsAction, SettingsDialog};
 use crate::messages::{self, Messages, MessagesEvent};
 use crate::shortcuts_dialog::{self, ShortcutsDialog};
+use crate::source_header::{self, FileKind};
 use crate::start_menu::{ShortcutError, ShortcutInstall};
 use crate::text_view::{self, Caret};
 use crate::theme;
-use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, NEXT_CONFLICT_ALL_TABS_SHORTCUT, PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
+use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SWITCH_SOURCE_HEADER_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, NEXT_CONFLICT_ALL_TABS_SHORTCUT, PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
 use crate::heuristics_dialog::{self, HeuristicsAction, HeuristicsDialog};
 use crate::inset_dialog::{self, InsetAnswer};
 use crate::updater::{UpdateWindow, Updater};
@@ -407,6 +408,22 @@ impl DocumentTab {
                 .or_else(|| mirror.document(Document::A).map(|text| text.path.clone()))
         }).or_else(|| self.form.path(Document::D).or_else(|| self.form.path(Document::A)))
     }
+
+    fn comparison_paths(&self) -> Vec<PathBuf> {
+        if let Some(mirror) = &self.mirror {
+            let mut paths = Vec::with_capacity(4);
+            if let Some(output) = mirror.output().and_then(|output| output.path.clone()) {
+                paths.push(output);
+            }
+            for document in [Document::A, Document::B, Document::C] {
+                if let Some(source) = mirror.document(document) {
+                    paths.push(source.path.clone());
+                }
+            }
+            return paths;
+        }
+        self.form.files().map(|files| source_header::open_files_paths(&files)).unwrap_or_default()
+    }
 }
 
 
@@ -597,6 +614,30 @@ impl KdiffApp {
         ctx.request_repaint();
     }
 
+    fn related_source_header_tab(&self, id: usize) -> Option<(usize, FileKind)> {
+        let tabs: Vec<(usize, Vec<PathBuf>)> = self
+            .tab_order
+            .open_ids()
+            .filter_map(|tab_id| self.tab_by_id(tab_id).map(|tab| (tab_id, tab.comparison_paths())))
+            .collect();
+        source_header::find_partner(&tabs, id)
+    }
+
+    fn switch_source_header(&mut self, ctx: &egui::Context) {
+        if let Some((partner, _)) = self.related_source_header_tab(self.tab.id) {
+            self.activate_tab(ctx, partner);
+        }
+    }
+
+    fn place_tab_beside_related(&mut self, id: usize) {
+        if let Some((partner, kind)) = self.related_source_header_tab(id) {
+            let before = kind == FileKind::Source;
+            if self.tab_order.move_beside(id, partner, before) {
+                self.reveal_tab = true;
+            }
+        }
+    }
+
     fn close_tab(&mut self, ctx: &egui::Context, id: usize, discard: bool) {
         if self.background.is_empty() {
             return;
@@ -780,16 +821,17 @@ impl KdiffApp {
                 }
                 continue;
             }
-            if let OpenDocument::OpenMany(list) = request.document {
+            if let OpenDocument::OpenMany(mut list) = request.document {
                 if list.is_empty() {
                     if let Some(completion) = on_close.map(|(_, result)| result).or(on_dispatch) {
                         let _ = completion.send(true);
                     }
                     continue;
                 }
+                source_header::order_open_files(&mut list);
                 let batch = on_close.map(|(request_id, sender)| Arc::new(Mutex::new(BatchCompletion { request_id, remaining: 0, all_ok: true, sender: Some(sender) })));
                 let mut first_id = None;
-                let mut opened = 0usize;
+                let mut opened_ids = Vec::with_capacity(list.len());
                 for files in list {
                     if !self.tab.is_blank() && !self.activate_new_tab(ctx) {
                         if let Some(batch) = &batch {
@@ -808,7 +850,11 @@ impl KdiffApp {
                     self.tab.form.set_files(&files);
                     self.open_files(files);
                     first_id.get_or_insert(self.tab.id);
-                    opened += 1;
+                    opened_ids.push(self.tab.id);
+                }
+                let opened = opened_ids.len();
+                for id in opened_ids {
+                    self.place_tab_beside_related(id);
                 }
                 if opened == 0
                     && let Some(batch) = batch
@@ -842,7 +888,9 @@ impl KdiffApp {
                 OpenDocument::Open(files) => {
                     self.tab.required_output = files.output.clone();
                     self.tab.form.set_files(&files);
-                    self.open_files(files)
+                    let dispatched = self.open_files(files);
+                    self.place_tab_beside_related(self.tab.id);
+                    dispatched
                 }
                 OpenDocument::Prefill(paths, labels) => {
                     for (document, path) in paths {
@@ -1923,6 +1971,7 @@ Shortcut: {}", link.display()),
             FormAction::Run => {
                 if let Some(files) = self.tab.form.confirmed_files() {
                     self.open_files(files);
+                    self.place_tab_beside_related(self.tab.id);
                 }
             }
             FormAction::Cancel => {}
@@ -1944,6 +1993,7 @@ Shortcut: {}", link.display()),
         self.tab.required_output = files.output.clone();
         self.tab.form.set_files(&files);
         let dispatched = self.open_files(files);
+        self.place_tab_beside_related(self.tab.id);
         self.reveal_tab = true;
         dispatched
     }
@@ -3314,6 +3364,9 @@ Shortcut: {}", link.display()),
             UiCommand::KeyboardShortcuts | UiCommand::Messages => state.enabled = !self.tab_switch_blocked(),
             UiCommand::CommandPalette => state.enabled = self.palette.is_some() || !self.tab_switch_blocked(),
             UiCommand::PreviousTab | UiCommand::NextTab | UiCommand::MoveTabLeft | UiCommand::MoveTabRight => state.enabled = !self.background.is_empty() && !self.tab_switch_blocked() && self.tab_drag.is_none(),
+            UiCommand::SwitchSourceHeader => {
+                state.enabled = !self.tab_switch_blocked() && self.tab_drag.is_none() && self.related_source_header_tab(self.tab.id).is_some();
+            }
         }
         state
     }
@@ -3388,6 +3441,7 @@ Shortcut: {}", link.display()),
             UiCommand::NextTab => self.switch_tab(ctx, true),
             UiCommand::MoveTabLeft => self.move_active_tab(ctx, false),
             UiCommand::MoveTabRight => self.move_active_tab(ctx, true),
+            UiCommand::SwitchSourceHeader => self.switch_source_header(ctx),
         }
     }
 
@@ -3907,6 +3961,10 @@ Shortcut: {}", link.display()),
             self.switch_tab(ctx, false);
         } else if consume(&NEXT_TAB_SHORTCUT) || consume(&RIGHT_TAB_SHORTCUT) {
             self.switch_tab(ctx, true);
+        } else if consume(&SWITCH_SOURCE_HEADER_SHORTCUT) {
+            // On macOS, Option+O also queues a Text event ("ø"); drop it so switching or noop never types into D or a focused field.
+            ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Text(_))));
+            self.switch_source_header(ctx);
         }
         if consume(&REOPEN_TAB_SHORTCUT) {
             self.reopen_tab(ctx);
@@ -4599,6 +4657,186 @@ mod tests {
         assert_eq!(app.tab.id, 2);
         press(&mut app, &ctx, Key::Tab, Modifiers::CTRL);
         assert_eq!(app.tab.id, 0);
+    }
+
+
+    #[test]
+    fn source_and_header_tabs_are_placed_beside_each_other_and_switch_with_alt_o() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let header = files_named("include/widget.h", "other/include/widget.h");
+        let notes = files_named("docs/notes.txt", "other/docs/notes.txt");
+        let source = files_named("src/widget.cpp", "other/src/widget.cpp");
+        let (first, _d1) = dispatched_launch(OpenDocument::Open(header));
+        let (second, _d2) = dispatched_launch(OpenDocument::Open(notes));
+        let (third, _d3) = dispatched_launch(OpenDocument::Open(source));
+        launch.send(first).unwrap();
+        launch.send(second).unwrap();
+        launch.send(third).unwrap();
+        app.receive_launches(&ctx, false);
+
+        assert_eq!(app.tab_ids(), [2, 0, 1], "cpp is placed immediately before its header");
+        assert_eq!(app.tab.id, 2);
+        assert!(app.command_state(UiCommand::SwitchSourceHeader).enabled);
+
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 0);
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 2);
+
+        // Extra modifiers do not trigger switching.
+        press(&mut app, &ctx, Key::O, Modifiers::ALT.plus(Modifiers::SHIFT));
+        assert_eq!(app.tab.id, 2);
+        // Test Ctrl+Alt+O directly against handle_tab_shortcuts because egui's consume_shortcut for OPEN_SHORTCUT (Ctrl+O) ignores extra Alt.
+        ctx.run_pass(egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(Modifiers::ALT.plus(Modifiers::COMMAND)),
+                egui::Event::Key {
+                    key: Key::O,
+                    physical_key: Some(Key::O),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::ALT.plus(Modifiers::COMMAND),
+                },
+            ],
+            ..Default::default()
+        }, |ctx| {
+            app.handle_tab_shortcuts(ctx);
+        })
+            .drop_without_applying_deltas();
+        assert_eq!(app.tab.id, 2);
+        assert!(app.open_dialog.is_none());
+
+        // Unrelated tabs treat Alt+O as a noop and drop macOS Option+O text events.
+        app.activate_tab(&ctx, 1);
+        assert!(!app.command_state(UiCommand::SwitchSourceHeader).enabled);
+        let events = vec![
+            egui::Event::ModifiersChanged(Modifiers::ALT),
+            egui::Event::Key {
+                key: Key::O,
+                physical_key: Some(Key::O),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            },
+            egui::Event::Text("ø".to_string()),
+        ];
+        let mut remaining_text = Vec::new();
+        ctx.run_pass(egui::RawInput { events, ..Default::default() }, |ctx| {
+            app.handle_tab_shortcuts(ctx);
+            remaining_text = ctx.input(|input| {
+                input.events.iter().filter_map(|event| match event {
+                    egui::Event::Text(text) => Some(text.clone()),
+                    _ => None,
+                }).collect()
+            });
+        })
+            .drop_without_applying_deltas();
+        assert_eq!(app.tab.id, 1);
+        assert!(remaining_text.is_empty());
+
+        // Closing the partner disables Alt+O; reopening restores it in place and re-enables switching.
+        app.close_tab(&ctx, 0, false);
+        app.activate_tab(&ctx, 2);
+        assert!(!app.command_state(UiCommand::SwitchSourceHeader).enabled);
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 2);
+        app.reopen_tab(&ctx);
+        assert_eq!(app.tab.id, 0);
+        assert_eq!(app.tab_ids(), [2, 0, 1]);
+        assert!(app.command_state(UiCommand::SwitchSourceHeader).enabled);
+        app.run_command(&ctx, UiCommand::SwitchSourceHeader);
+        assert_eq!(app.tab.id, 2);
+    }
+
+
+    #[test]
+    fn opening_header_after_source_via_open_in_tab_places_header_right_after_source() {
+        let (mut app, _launch, _hosts, ctx) = app_taking_launches();
+        assert!(app.open_in_tab(&ctx, files_named("src/engine.cpp", "b/src/engine.cpp")));
+        assert!(app.open_in_tab(&ctx, files_named("README.md", "b/README.md")));
+        assert!(app.open_in_tab(&ctx, files_named("include/engine.h", "b/include/engine.h")));
+        assert_eq!(app.tab_ids(), [0, 2, 1]);
+        assert_eq!(app.tab.id, 2);
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 0);
+    }
+
+
+    #[test]
+    fn batch_launch_pairs_source_and_header_within_batch_and_against_existing_tabs() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (existing, _d) = dispatched_launch(OpenDocument::Open(files_named("src/existing.cpp", "b/src/existing.cpp")));
+        launch.send(existing).unwrap();
+        app.receive_launches(&ctx, false);
+
+        let batch = vec![
+            files_named("include/existing.h", "b/include/existing.h"),
+            files_named("include/widget.h", "b/include/widget.h"),
+            files_named("notes.txt", "b/notes.txt"),
+            files_named("src/widget.cpp", "b/src/widget.cpp"),
+        ];
+        let (batch_event, _done, _canceled) = cli_launch("open-batch", OpenDocument::OpenMany(batch));
+        launch.send(batch_event).unwrap();
+        app.receive_launches(&ctx, false);
+
+        // existing.h (tab 1) moves right after existing.cpp (tab 0); widget.cpp (tab 3) precedes widget.h (tab 4); notes.txt (tab 2) stays separate.
+        assert_eq!(app.tab_ids(), [0, 1, 2, 3, 4]);
+        assert_eq!(app.tab.id, 1, "first tab opened in batch stays focused");
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 0);
+        app.activate_tab(&ctx, 3);
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 4);
+    }
+
+
+    #[test]
+    fn multi_module_tabs_only_pair_with_their_matching_module_header() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        for pair in [
+            files_named("mod_a/widget.cpp", "b/mod_a/widget.cpp"),
+            files_named("mod_a/widget.h", "b/mod_a/widget.h"),
+            files_named("mod_b/widget.cpp", "b/mod_b/widget.cpp"),
+        ] {
+            let (event, _d) = dispatched_launch(OpenDocument::Open(pair));
+            launch.send(event).unwrap();
+        }
+        app.receive_launches(&ctx, false);
+        assert_eq!(app.tab_ids(), [0, 1, 2]);
+        assert_eq!(app.tab.id, 2);
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 2, "unpaired duplicate-stem cpp is a noop");
+        app.activate_tab(&ctx, 0);
+        press(&mut app, &ctx, Key::O, Modifiers::ALT);
+        assert_eq!(app.tab.id, 1);
+    }
+
+
+    #[test]
+    fn restore_tabs_and_handoff_preserve_manual_header_before_source_order() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        app.config.view.restore_tabs = true;
+        let header = files_named("dir/widget.h", "b/dir/widget.h");
+        let source = files_named("dir/widget.cpp", "b/dir/widget.cpp");
+        app.config.tabs = TabsConfig { open: vec![header.clone(), source.clone()], active: 0 };
+        let (request, _restored) = restore_request(false);
+        launch.send(request).unwrap();
+        app.receive_startup_launches(&ctx);
+        assert_eq!(app.tab_ids(), [0, 1]);
+        assert_eq!(app.tab.form.files(), Some(header.clone()));
+
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        launch.send(LaunchEvent::Handoff(HandoffState {
+            tabs: vec![
+                crate::RestoredTab { document: HandoffDocument::Open(header.clone()), required_output: None, completion_group: None },
+                crate::RestoredTab { document: HandoffDocument::Open(source), required_output: None, completion_group: None },
+            ],
+            active: 0,
+            completions: Vec::new(),
+        })).unwrap();
+        app.receive_startup_launches(&ctx);
+        assert_eq!(app.tab_ids(), [0, 1]);
+        assert_eq!(app.tab.form.files(), Some(header));
     }
 
 

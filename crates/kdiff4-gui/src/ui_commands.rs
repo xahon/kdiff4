@@ -22,6 +22,7 @@ pub const LEFT_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers:
 pub const RIGHT_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight);
 pub const MOVE_TAB_LEFT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::SHIFT), Key::ArrowLeft);
 pub const MOVE_TAB_RIGHT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT.plus(Modifiers::SHIFT), Key::ArrowRight);
+pub const SWITCH_SOURCE_HEADER_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::O);
 pub const NEXT_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::Tab);
 pub const PREVIOUS_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Tab);
 pub const SETTINGS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
@@ -188,6 +189,7 @@ pub enum UiCommand {
     NextTab,
     MoveTabLeft,
     MoveTabRight,
+    SwitchSourceHeader,
 }
 
 
@@ -277,6 +279,8 @@ impl UiCommand {
             UiCommand::NextTab => CommandInfo::new(Group::Tabs, "Next Tab", &[RIGHT_TAB_SHORTCUT, NEXT_TAB_SHORTCUT]),
             UiCommand::MoveTabLeft => CommandInfo::new(Group::Tabs, "Move Tab Left", &[MOVE_TAB_LEFT_SHORTCUT]),
             UiCommand::MoveTabRight => CommandInfo::new(Group::Tabs, "Move Tab Right", &[MOVE_TAB_RIGHT_SHORTCUT]),
+            UiCommand::SwitchSourceHeader => CommandInfo::new(Group::Tabs, "Switch Source / Header", &[SWITCH_SOURCE_HEADER_SHORTCUT])
+                .hint("Switch between a C/C++ source file and its related header tab"),
         }
     }
 }
@@ -395,7 +399,7 @@ pub fn all(has_start_menu: bool) -> Vec<UiCommand> {
             commands.push(UiCommand::ToggleOverviewStrip);
         }
     }
-    commands.extend([UiCommand::PreviousTab, UiCommand::NextTab, UiCommand::MoveTabLeft, UiCommand::MoveTabRight]);
+    commands.extend([UiCommand::PreviousTab, UiCommand::NextTab, UiCommand::MoveTabLeft, UiCommand::MoveTabRight, UiCommand::SwitchSourceHeader]);
     commands
 }
 
@@ -448,9 +452,10 @@ mod tests {
             assert!(!label.is_empty());
             assert!(commands[..index].iter().all(|other| other.info().label != label), "{label} names two commands");
         }
-        for command in [UiCommand::SwapSides, UiCommand::CopyPath, UiCommand::CopyFileName, UiCommand::RevealFile, UiCommand::ToggleOverviewStrip, UiCommand::NextTab, UiCommand::ChooseEverywhere(Document::C), UiCommand::AddToStartMenu, UiCommand::CommandPalette] {
+        for command in [UiCommand::SwapSides, UiCommand::CopyPath, UiCommand::CopyFileName, UiCommand::RevealFile, UiCommand::ToggleOverviewStrip, UiCommand::NextTab, UiCommand::SwitchSourceHeader, UiCommand::ChooseEverywhere(Document::C), UiCommand::AddToStartMenu, UiCommand::CommandPalette] {
             assert!(commands.contains(&command), "{command:?}");
         }
+        assert_eq!(UiCommand::SwitchSourceHeader.info().shortcuts, [KeyboardShortcut::new(Modifiers::ALT, Key::O)]);
         assert!(!all(false).contains(&UiCommand::AddToStartMenu));
     }
 

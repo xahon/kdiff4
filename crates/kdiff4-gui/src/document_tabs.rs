@@ -76,6 +76,31 @@ impl TabOrder {
         }
     }
 
+    pub fn move_beside(&mut self, id: usize, partner: usize, before: bool) -> bool {
+        if id == partner {
+            return false;
+        }
+        let Some(from) = self.slots.iter().position(|&(slot_id, closed)| slot_id == id && closed.is_none()) else {
+            return false;
+        };
+        let Some(target) = self.slots.iter().position(|&(slot_id, closed)| slot_id == partner && closed.is_none()) else {
+            return false;
+        };
+        if (before && from + 1 == target) || (!before && target + 1 == from) {
+            return false;
+        }
+        let entry = self.slots.remove(from);
+        let partner_index = self
+            .slots
+            .iter()
+            .position(|&(slot_id, closed)| slot_id == partner && closed.is_none())
+            .expect("Tabs: partner slot disappeared");
+        let destination = if before { partner_index } else { partner_index + 1 };
+        self.slots.insert(destination, entry);
+        self.positions.clear();
+        true
+    }
+
     pub fn is_sliding(&self, ctx: &egui::Context) -> bool {
         let now = ctx.input(|input| input.time);
         self.slots.iter().rev().skip_while(|(_, closed)| closed.is_some())
@@ -504,5 +529,32 @@ mod tests {
     fn tab_scrollbar_fits_inside_bottom_title_padding() {
         assert!(SCROLL_BAR_FLOATING_WIDTH <= SCROLL_BAR_WIDTH);
         assert!(SCROLL_BAR_WIDTH < TITLE_PADDING.y);
+    }
+
+
+    #[test]
+    fn move_beside_places_tabs_adjacent_and_keeps_closed_slots_out_of_pairs() {
+        let mut order = TabOrder::new(0);
+        order.push(1);
+        order.push(2);
+        order.push(3);
+        assert!(order.move_beside(3, 1, true));
+        assert_eq!(order.open_ids().collect::<Vec<_>>(), [0, 3, 1, 2]);
+        assert!(!order.move_beside(3, 1, true), "already adjacent before partner");
+        assert!(order.move_beside(3, 1, false));
+        assert_eq!(order.open_ids().collect::<Vec<_>>(), [0, 1, 3, 2]);
+        assert!(!order.move_beside(3, 1, false), "already adjacent after partner");
+        assert!(!order.move_beside(1, 1, true));
+        assert!(!order.move_beside(99, 1, true));
+
+        let ctx = egui::Context::default();
+        let mut with_closed = TabOrder::new(0);
+        with_closed.push(1);
+        with_closed.push(2);
+        with_closed.close(&ctx, 1);
+        assert!(with_closed.move_beside(2, 0, true));
+        assert_eq!(with_closed.open_ids().collect::<Vec<_>>(), [2, 0]);
+        with_closed.reopen(1);
+        assert_eq!(with_closed.open_ids().collect::<Vec<_>>(), [2, 0, 1], "closed slot no longer sits between paired tabs");
     }
 }

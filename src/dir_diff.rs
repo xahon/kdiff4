@@ -11,7 +11,7 @@ const COMPARE_CHUNK_SIZE: usize = 64 * 1024;
 const MISSING_LABEL: &str = "Missing";
 
 
-/// Walks `left` and `right`, pairs files by relative path, skips identical pairs, and returns every changed, added or deleted file in deterministic relative-path order.
+/// Walks `left` and `right`, pairs files by relative path, skips identical pairs, and returns every changed, added or deleted file in deterministic relative-path order with related C/C++ source/header pairs placed beside each other (source first, header second).
 pub fn collect_pairs(left: &Path, right: &Path, labels: &Labels) -> Result<Vec<OpenFiles>, String> {
     let mut left_files = BTreeMap::new();
     let mut right_files = BTreeMap::new();
@@ -74,6 +74,7 @@ pub fn collect_pairs(left: &Path, right: &Path, labels: &Labels) -> Result<Vec<O
             (None, None) => {}
         }
     }
+    kdiff4_gui::order_open_files(&mut pairs);
     Ok(pairs)
 }
 
@@ -312,5 +313,47 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].a, left.join("a.txt"));
         assert_eq!(pairs[0].b, link);
+    }
+
+
+    #[test]
+    fn orders_related_source_and_header_pairs_beside_each_other_with_source_first() {
+        let dir = TempDir::new("source_header_order");
+        let left = dir.0.join("left");
+        let right = dir.0.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+
+        for rel in [
+            "a.c",
+            "a.cmake",
+            "a.h",
+            "b.h",
+            "b.mm",
+            "include/header_only.h",
+            "include/widget.h",
+            "src/main.cpp",
+            "src/widget.cpp",
+        ] {
+            dir.write(&format!("left/{rel}"), b"old\n");
+            dir.write(&format!("right/{rel}"), b"new\n");
+        }
+
+        let pairs = collect_pairs(&left, &right, &Labels::default()).unwrap();
+        let relative: Vec<String> = pairs
+            .iter()
+            .map(|pair| pair.a.strip_prefix(&left).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(relative, [
+            "a.c",
+            "a.h",
+            "a.cmake",
+            "b.mm",
+            "b.h",
+            "include/header_only.h",
+            "src/main.cpp",
+            "src/widget.cpp",
+            "include/widget.h",
+        ]);
     }
 }

@@ -31,6 +31,7 @@ mod scroll;
 mod self_update;
 mod settings_dialog;
 mod shortcuts_dialog;
+mod source_header;
 mod start_menu;
 mod text_view;
 mod theme;
@@ -52,6 +53,7 @@ use thiserror::Error;
 
 pub use config::has_tabs_to_restore;
 pub use paths::{clean_path, clean_path_text};
+pub use source_header::order_open_files;
 
 #[derive(Debug, Error)]
 pub enum GuiError {
