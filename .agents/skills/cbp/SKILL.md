@@ -48,14 +48,14 @@ Lands verified work on `master`, bumps the workspace version, tags the release, 
    - Verify the tag reached `origin` (`git ls-remote --tags origin vX.Y.Z`).
 
 6. **Watch release CI and fix all issues `gh` reports**
-   - Always monitor the triggered `Release` workflow after pushing — do not consider `/cbp` done until CI is green and the release assets are published.
-   - Locate the triggered run for `vX.Y.Z` with `gh run list --workflow release.yml --limit 5`.
-   - Watch the run to completion with `gh run watch <run-id>` (or check status with `gh run view <run-id>`) until all platform jobs (`Build kdiff4-windows-x86_64.exe`, `Build kdiff4-linux-x86_64`, `Build kdiff4-macos-aarch64`) and `Release` complete.
+   - Always monitor the triggered `Release` workflow after pushing — never stop early or declare `/cbp` done while the run is still `queued`, `in_progress`, or `waiting`. Wait until the GitHub Actions release build is **fully landed** with zero compiler errors, test failures, or packaging errors across all three platform jobs (`Build kdiff4-windows-x86_64.exe`, `Build kdiff4-linux-x86_64`, `Build kdiff4-macos-aarch64`) and the final `Release` job completes with `conclusion: success`.
+   - Locate the triggered run for `vX.Y.Z` with `gh run list --workflow release.yml --limit 5`. If the newly pushed tag's run has not appeared yet, wait briefly (for example with a short timer) and re-check until it appears.
+   - Watch the run to completion with `gh run watch <run-id> --exit-status` (in the background when supported, waiting for completion rather than busy-polling or exiting while still running). Inspect the final job statuses with `gh run view <run-id>`.
    - If any job fails, inspect the full failure output with `gh run view <run-id> --log-failed` (or `gh run view --job <job-id> --log` for individual jobs).
-   - If a job failed strictly due to transient GitHub runner acquisition or infrastructure issues (no build/test step failed), rerun only the failed jobs with `gh run rerun <run-id> --failed` and watch again.
-   - For any real compile, test, installer, or packaging issue reported by `gh` on any platform (Windows, Linux, or macOS):
+   - If a job failed strictly due to transient GitHub runner acquisition or infrastructure issues (no build/test step failed), rerun only the failed jobs with `gh run rerun <run-id> --failed` and watch again to completion.
+   - For any real compile, link, test, installer, or packaging issue reported by `gh` on any platform (Windows, Linux, or macOS):
      - Diagnose the failure from the `gh` logs and fix it on a feature branch.
      - Re-run `cargo build --workspace` (zero new warnings) and `cargo test --workspace --locked` locally (and in WSL when available for Unix issues).
      - Repeat `/cbp` from Step 1 with a patch bump (`X.Y.(Z+1)`) so the fix is committed, fast-forward merged to `master`, tagged, pushed, and verified by CI.
      - Repeat until **every** platform job and the `Release` job succeed cleanly.
-   - Confirm the published GitHub release and all 3 platform assets with `gh release view vX.Y.Z`.
+   - Only finish after `gh release view vX.Y.Z` confirms the release exists and contains all 3 expected platform assets (`kdiff4-windows-x86_64.exe`, `kdiff4-linux-x86_64`, `kdiff4-macos-aarch64`).
