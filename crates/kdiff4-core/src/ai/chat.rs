@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::AiError;
-use super::runtime::loopback_agent;
+use super::server::loopback_agent;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHAT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -157,7 +157,7 @@ fn server_error(error: &Value) -> AiError {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
     use std::time::Instant;
 
     use super::*;
@@ -176,6 +176,9 @@ mod tests {
             let _ = connection.read(&mut buffer);
             let _ = connection.write_all(response.as_bytes());
             thread::sleep(hold);
+            let _ = connection.shutdown(Shutdown::Write);
+            let _ = connection.set_read_timeout(Some(Duration::from_secs(2)));
+            while connection.read(&mut buffer).is_ok_and(|read| read > 0) {}
         });
         url
     }

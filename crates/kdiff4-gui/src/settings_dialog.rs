@@ -694,7 +694,7 @@ impl SettingsDialog {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Runs 100% locally via Kdiff4's managed loopback runtime (downloaded on first load). Use the AI toggle in the top-right corner of the menu bar to load or unload VRAM, or press Ctrl+4 to resolve the current conflict.",
+                    "The AI runs on this computer only. Kdiff4 asks before it downloads a model for the first time. Load or unload the model with the AI button in the top-right corner of the menu bar, and press Ctrl+4 to resolve the current conflict.",
                 )
                 .weak(),
             );

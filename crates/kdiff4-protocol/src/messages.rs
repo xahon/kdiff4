@@ -171,9 +171,10 @@ pub enum Command {
         language: String,
         documents: Vec<Document>,
     },
-    /// Starts loading `model` into VRAM on the shared local AI runtime. Non-blocking; progress and final state arrive via `Event::AiStatus`.
+    /// Starts loading `model` into memory on the shared local AI runtime. Non-blocking; progress and final state arrive via `Event::AiStatus`. If files are missing and `download` is `false`, nothing happens and the request fails with `ErrorKind::NeedsConfirmation`, whose message says what has to be downloaded; the commands that load the model by themselves fail the same way.
     LoadAi {
         model: AiModel,
+        download: bool,
     },
     /// Cancels any active local AI download/load and stops the managed local server to free VRAM.
     UnloadAi,
@@ -233,8 +234,8 @@ impl AiModel {
 
     pub fn download_url(&self) -> &'static str {
         match self {
-            AiModel::Qwen7B => "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
-            AiModel::Qwen14B => "https://huggingface.co/Qwen/Qwen2.5-Coder-14B-Instruct-GGUF/resolve/main/qwen2.5-coder-14b-instruct-q4_k_m.gguf",
+            AiModel::Qwen7B => "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/13fb94bfda8c8cf22497dc57b78f391a9acb426a/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+            AiModel::Qwen14B => "https://huggingface.co/Qwen/Qwen2.5-Coder-14B-Instruct-GGUF/resolve/d0a692ef765eefbf2fabb130b3cb2e8917e3d225/qwen2.5-coder-14b-instruct-q4_k_m.gguf",
         }
     }
 
@@ -244,6 +245,26 @@ impl AiModel {
             AiModel::Qwen14B => 8_988_110_272,
         }
     }
+
+    pub fn sha256(&self) -> &'static str {
+        match self {
+            AiModel::Qwen7B => "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
+            AiModel::Qwen14B => "c1e659736d89ac1065fb495330fb824d94001974a4bfa78e7270e43476a8d940",
+        }
+    }
+}
+
+
+/// Where the loaded model runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiDevice {
+    Gpu,
+    /// Only some of the layers fit into VRAM; the CPU does the rest, which is slower.
+    Split {
+        gpu_layers: u32,
+        total_layers: u32,
+    },
+    Cpu,
 }
 
 
@@ -260,6 +281,8 @@ pub enum AiState {
     },
     Loaded {
         model: AiModel,
+        /// `None` if the runtime didn't say.
+        device: Option<AiDevice>,
     },
 }
 

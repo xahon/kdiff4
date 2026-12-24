@@ -239,8 +239,9 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                                 disconnected = true;
                                 break;
                             }
-                        } else if control_ai(&ai, &request.command, &sender) {
-                            if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
+                        } else if let Some(result) = control_ai(&ai, &request.command, &sender) {
+                            log_result(&request.id, &result);
+                            if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
                                 disconnected = true;
                                 break;
                             }
@@ -354,8 +355,9 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             }
             continue;
         }
-        if control_ai(&ai, &request.command, &sender) {
-            if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
+        if let Some(result) = control_ai(&ai, &request.command, &sender) {
+            log_result(&request.id, &result);
+            if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
                 cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                 break;
             }
@@ -520,17 +522,17 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
 }
 
 
-/// Handles the commands that switch the AI model on and off, which don't touch the session. Returns `false` for any other command.
-fn control_ai(ai: &AiService, command: &Command, sender: &HostSender) -> bool {
+/// Handles the commands that switch the AI model on and off, which don't touch the session. Returns `None` for any other command.
+fn control_ai(ai: &AiService, command: &Command, sender: &HostSender) -> Option<Result<(), ProtocolError>> {
     match command {
-        Command::LoadAi { model } => ai.start_load(model.clone()),
+        Command::LoadAi { model, download } => return Some(ai.start_load(*model, *download).map_err(|error| CoreError::from(error).into())),
         Command::UnloadAi => ai.unload(),
         Command::QueryAiStatus => {
             let _ = sender.send(HostMessage::Event(Event::AiStatus(ai.status())));
         }
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(Ok(()))
 }
 
 

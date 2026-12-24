@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use raw_window_handle::HasWindowHandle;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
-use kdiff4_protocol::{AiModel, AiState, AiStatus, Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
+use kdiff4_protocol::{AiDevice, AiModel, AiState, AiStatus, Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
 
 use crate::{HandoffDocument, HandoffState, HandoffTab, LaunchEvent, OpenCompletion, OpenDocument, OpenRequest, RestartRequest};
 use crate::bottom_controls::{bottom_switch, conflict_label, difference_label, SwitchPopup};
@@ -2174,6 +2174,16 @@ Shortcut: {}", link.display()),
                 }
             }
             Pending::HeuristicApply(..) => self.report_error(format!("Cannot apply the heuristic alignments: {}", error.message)),
+            Pending::AiResolve(region) if error.kind == ErrorKind::NeedsConfirmation => {
+                if open_dialog::confirm_ai_download(&error.message) {
+                    self.download_ai_and_resolve(region);
+                }
+            }
+            Pending::AiControl if error.kind == ErrorKind::NeedsConfirmation => {
+                if open_dialog::confirm_ai_download(&error.message) {
+                    self.download_ai();
+                }
+            }
             Pending::AiResolve(_) => self.report_error(format!("AI resolution failed: {}", error.message)),
             Pending::AiControl => self.report_error(format!("Local AI error: {}", error.message)),
         }
@@ -3273,11 +3283,28 @@ Shortcut: {}", link.display()),
         match self.ai_status.state {
             AiState::Unloaded => {
                 let model = self.view().ai_model;
-                self.send(Command::LoadAi { model }, Pending::AiControl);
+                self.send(Command::LoadAi { model, download: false }, Pending::AiControl);
             }
             AiState::Loading { .. } | AiState::Loaded { .. } => {
                 self.send(Command::UnloadAi, Pending::AiControl);
             }
+        }
+    }
+
+
+    /// Loads the selected model and downloads what is missing, which the user has agreed to.
+    fn download_ai(&mut self) {
+        let model = self.view().ai_model;
+        self.send(Command::LoadAi { model, download: true }, Pending::AiControl);
+    }
+
+
+    /// Resolving waits until the model is downloaded and loaded.
+    fn download_ai_and_resolve(&mut self, region: Option<usize>) {
+        self.download_ai();
+        match region {
+            Some(region) => self.resolve_region_with_ai(region),
+            None => self.resolve_all_conflicts_with_ai(),
         }
     }
 
@@ -3292,7 +3319,7 @@ Shortcut: {}", link.display()),
         }
         self.save_config(false);
         if matches!(self.ai_status.state, AiState::Loading { .. } | AiState::Loaded { .. }) {
-            self.send(Command::LoadAi { model }, Pending::AiControl);
+            self.send(Command::LoadAi { model, download: false }, Pending::AiControl);
         }
     }
 
@@ -4598,15 +4625,23 @@ fn ai_indicator_color(state: &AiState, dark: bool) -> egui::Color32 {
 fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
     match &status.state {
         AiState::Unloaded => match status.error.as_deref() {
-            Some(error) => format!("Local AI unloaded ({error}). Click to retry loading {} into VRAM. Right-click to switch model.", model.short_label()),
-            None => format!("Local AI unloaded. Click to load {} into VRAM. Right-click to switch model.", model.short_label()),
+            Some(error) => format!("Local AI is off ({error}). Click to retry loading {}. Right-click to switch model.", model.short_label()),
+            None => format!("Local AI is off. Click to load {} into VRAM. Right-click to switch model.", model.short_label()),
         },
         AiState::Loading { model: loading, phase, done, total } if *total > 0 => {
             let pct = (*done as f64 * 100.0 / *total as f64).clamp(0.0, 100.0);
             format!("{phase} ({:.0}%, {}) — click to cancel", pct, loading.short_label())
         }
         AiState::Loading { model: loading, phase, .. } => format!("{phase} ({}) — click to cancel", loading.short_label()),
-        AiState::Loaded { model: loaded } => format!("Local AI loaded in VRAM ({}). Click to unload. Right-click to switch model.", loaded.short_label()),
+        AiState::Loaded { model: loaded, device } => {
+            let place = match device {
+                Some(AiDevice::Gpu) => " in VRAM".to_string(),
+                Some(AiDevice::Split { gpu_layers, total_layers }) => format!(", but only {gpu_layers} of its {total_layers} layers fit into VRAM, so it is slower"),
+                Some(AiDevice::Cpu) => " on the CPU, which is slow: no usable GPU was found".to_string(),
+                None => String::new(),
+            };
+            format!("Local AI {} is loaded{place}. Click to unload. Right-click to switch model.", loaded.short_label())
+        }
     }
 }
 
@@ -7359,6 +7394,28 @@ mod tests {
             })
             .collect();
         assert_eq!(stops, [true, false]);
+    }
+
+    #[test]
+    fn agreeing_to_the_download_loads_the_model_and_repeats_what_needed_it() {
+        let (mut app, host, _ctx) = app_with_session();
+        app.toggle_ai();
+        app.download_ai_and_resolve(Some(0));
+        let model = AiModel::default();
+        let commands = sent(app, host);
+        assert_eq!(commands[0], Command::LoadAi { model, download: false });
+        assert_eq!(commands[1], Command::LoadAi { model, download: true });
+        assert!(matches!(commands[2], Command::ResolveConflictWithAi { region: 0, .. }));
+        assert_eq!(commands.len(), 3);
+    }
+
+    #[test]
+    fn the_ai_tooltip_says_where_the_model_runs() {
+        let tooltip = |device| ai_status_tooltip(AiModel::Qwen7B, &AiStatus { state: AiState::Loaded { model: AiModel::Qwen7B, device }, error: None });
+        assert!(tooltip(Some(AiDevice::Gpu)).contains("is loaded in VRAM."));
+        assert!(tooltip(Some(AiDevice::Split { gpu_layers: 20, total_layers: 29 })).contains("only 20 of its 29 layers fit into VRAM"));
+        assert!(tooltip(Some(AiDevice::Cpu)).contains("on the CPU, which is slow"));
+        assert!(!tooltip(None).contains("VRAM"));
     }
 
     #[test]

@@ -187,6 +187,18 @@ pub fn confirm_apply_alignments() -> bool {
     proceeded(&answer)
 }
 
+/// Asks with a native message box before the local AI downloads its files; anything but Download means no. `message` names the files, their size and where they come from.
+pub fn confirm_ai_download(message: &str) -> bool {
+    const DOWNLOAD_LABEL: &str = "Download";
+    let answer = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title("Download the local AI?")
+        .set_description(format!("{message}\n\nAfter that the AI works without a network connection, and your files never leave this computer."))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(DOWNLOAD_LABEL.to_string(), "Cancel".to_string()))
+        .show();
+    matches!(&answer, rfd::MessageDialogResult::Ok) || answer == rfd::MessageDialogResult::Custom(DOWNLOAD_LABEL.to_string())
+}
+
 /// Asks with a native message box before swapping the sides discards the choices and edits in D; anything but Proceed means no.
 pub fn confirm_swap_sides() -> bool {
     let answer = rfd::MessageDialog::new()

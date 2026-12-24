@@ -52,6 +52,8 @@ pub enum CoreError {
     #[error("region {region} is not a conflict")]
     NotAConflict { region: usize },
     #[error("{0}")]
+    AiDownloadNeeded(String),
+    #[error("{0}")]
     Ai(String),
 }
 
@@ -60,6 +62,7 @@ impl From<AiError> for CoreError {
     fn from(error: AiError) -> Self {
         match error {
             AiError::Canceled => CoreError::Engine(EngineError::Canceled),
+            AiError::DownloadNeeded(message) => CoreError::AiDownloadNeeded(message),
             AiError::Unavailable(message) | AiError::BadAnswer(message) => CoreError::Ai(message),
         }
     }
@@ -89,7 +92,7 @@ impl From<CoreError> for ProtocolError {
             | CoreError::InvalidEditTarget { .. }
             | CoreError::UnresolvedConflicts { .. }
             | CoreError::InvalidMark { .. } => ErrorKind::InvalidRequest,
-            CoreError::NeedsConfirmation => ErrorKind::NeedsConfirmation,
+            CoreError::NeedsConfirmation | CoreError::AiDownloadNeeded(_) => ErrorKind::NeedsConfirmation,
             CoreError::EolConflict => ErrorKind::EolConflict,
             CoreError::Engine(_) | CoreError::Ai(_) => ErrorKind::Engine,
         };

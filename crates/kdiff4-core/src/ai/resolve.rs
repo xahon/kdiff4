@@ -105,7 +105,7 @@ pub(crate) fn run(ai: &AiService, endpoint: &str, work: &AiResolveWork, job: &Jo
                 log::warn!("ai resolve: region {} stays unresolved: {reason}", target.index);
                 outcome.failures.push(reason);
             }
-            Err(AiError::Unavailable(reason)) => {
+            Err(AiError::Unavailable(reason) | AiError::DownloadNeeded(reason)) => {
                 log::error!("ai resolve: stopped at region {}: {reason}", target.index);
                 outcome.failures.extend(work.targets[position..].iter().map(|_| reason.clone()));
                 break;
