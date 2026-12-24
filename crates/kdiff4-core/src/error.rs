@@ -47,6 +47,8 @@ pub enum CoreError {
     UnsupportedLanguage { language: String },
     #[error("applying the alignments compares everything again and discards the choices and edits in D")]
     NeedsConfirmation,
+    #[error("AI error: {0}")]
+    Ai(String),
 }
 
 impl From<CoreError> for ProtocolError {
@@ -73,7 +75,7 @@ impl From<CoreError> for ProtocolError {
             | CoreError::InvalidMark { .. } => ErrorKind::InvalidRequest,
             CoreError::NeedsConfirmation => ErrorKind::NeedsConfirmation,
             CoreError::EolConflict => ErrorKind::EolConflict,
-            CoreError::Engine(_) => ErrorKind::Engine,
+            CoreError::Engine(_) | CoreError::Ai(_) => ErrorKind::Engine,
         };
         ProtocolError { kind, message: error.to_string() }
     }

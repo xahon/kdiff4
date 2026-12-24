@@ -208,6 +208,10 @@ impl<'a> Job<'a> {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        self.cancel
+    }
+
     pub fn check_canceled(&self) -> Result<(), EngineError> {
         if self.is_canceled() {
             return Err(EngineError::Canceled);

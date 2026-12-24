@@ -1,6 +1,6 @@
 //! Heuristics Alignment: finds the functions, methods, types and blocks of the source documents and pairs them across the documents, so they can be aligned as manual alignments.
 
-mod extract;
+pub(crate) mod extract;
 mod matching;
 
 use std::ops::Range;
@@ -46,6 +46,19 @@ pub(crate) fn propose_with_trees(
     options: &HeuristicOptions,
     within: Option<&[Range<usize>]>,
 ) -> Result<(Vec<Proposed>, Vec<usize>), CoreError> {
+    propose_with_trees_and_ai(language, documents, trees, options, within, None)
+}
+
+
+/// Like `propose_with_trees`, optionally calling `ai_pair` on entities left unmatched after the deterministic stages.
+pub(crate) fn propose_with_trees_and_ai(
+    language: &str,
+    documents: &[DocumentLines<'_>],
+    trees: &[Option<ParsedTree>],
+    options: &HeuristicOptions,
+    within: Option<&[Range<usize>]>,
+    ai_pair: Option<&matching::AiPairer<'_>>,
+) -> Result<(Vec<Proposed>, Vec<usize>), CoreError> {
     if !extract::supports(options.extractor.clone(), language) {
         return Err(CoreError::UnsupportedLanguage { language: language.to_string() });
     }
@@ -75,7 +88,7 @@ pub(crate) fn propose_with_trees(
         entities = scoped(entities, parts);
     }
     let found = entities.iter().map(|entities| count(entities)).collect();
-    let proposed = matching::align(&entities, options)
+    let proposed = matching::align_with_ai(&entities, options, ai_pair)
         .into_iter()
         .map(|aligned| Proposed {
             kind: aligned.kind,

@@ -1,5 +1,5 @@
 use egui::{Align, Button, Checkbox, Color32, ComboBox, DragValue, Label, Layout, RichText, ScrollArea, TextEdit, Theme, Ui, vec2};
-use kdiff4_protocol::{Document, Extractor};
+use kdiff4_protocol::{AiModel, Document, Extractor};
 use kdiff4_protocol::engine::{ComparisonOptions, DiffAlgorithm};
 
 use crate::config::{
@@ -35,7 +35,8 @@ const SUCCESS_BLINK: Section = Section { id: "success_blink_appearance", title: 
 const HEURISTICS: Section = Section { id: "comparison_heuristics", title: "Heuristics Alignment", words: "extractor tree-sitter functions entities" };
 const ALGORITHM: Section = Section { id: "comparison_algorithm", title: "Comparison: Algorithm", words: "algorithm diff myers patience histogram try hard pair similar changed lines" };
 const CHAR_DIFF: Section = Section { id: "comparison_char_diff", title: "Comparison: Character diff", words: "line limit characters" };
-const SECTIONS: [&Section; 15] = [&PANES_TEXT, &OUTPUT_INDENTATION, &PANES_CONTENT, &PANES_SCROLLING, &REGION_BOXES, &JUMPED_TO_REGION, &ALIGNMENTS, &DOCUMENT_COLORS, &WINDOW_APPEARANCE, &WINDOW_TABS, &BOTTOM_CONTROLS, &SUCCESS_BLINK, &HEURISTICS, &ALGORITHM, &CHAR_DIFF];
+const AI_MODEL: Section = Section { id: "ai_model", title: "Local AI: Model", words: "ai local model 7b 14b qwen vram conflict resolve heuristics llama" };
+const SECTIONS: [&Section; 16] = [&PANES_TEXT, &OUTPUT_INDENTATION, &PANES_CONTENT, &PANES_SCROLLING, &REGION_BOXES, &JUMPED_TO_REGION, &ALIGNMENTS, &DOCUMENT_COLORS, &WINDOW_APPEARANCE, &WINDOW_TABS, &BOTTOM_CONTROLS, &SUCCESS_BLINK, &HEURISTICS, &ALGORITHM, &CHAR_DIFF, &AI_MODEL];
 
 
 /// A titled group of settings. `words` are the lowercase words of its settings the search finds it by, besides its title.
@@ -91,6 +92,7 @@ enum Tab {
     Panes,
     Appearance,
     Comparison,
+    Ai,
 }
 
 /// Edits a draft of the view settings and, while a session is open, of its comparison options. The app previews the view draft live and keeps or reverts it on close; comparison options are applied on OK only, since they rebuild D.
@@ -194,6 +196,7 @@ impl SettingsDialog {
                 ui.selectable_value(&mut self.tab, Tab::Panes, "Panes");
                 ui.selectable_value(&mut self.tab, Tab::Appearance, "Appearance");
                 ui.selectable_value(&mut self.tab, Tab::Comparison, "Comparison");
+                ui.selectable_value(&mut self.tab, Tab::Ai, "AI");
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let field = ui.add(TextEdit::singleline(&mut self.search).hint_text("Search settings").desired_width(SEARCH_WIDTH));
@@ -239,6 +242,7 @@ impl SettingsDialog {
                 Tab::Panes => self.panes_tab(ui, families, filter),
                 Tab::Appearance => self.appearance_tab(ui, filter),
                 Tab::Comparison => self.comparison_tab(ui, filter),
+                Tab::Ai => self.ai_tab(ui, filter),
             }
             return;
         }
@@ -250,6 +254,7 @@ impl SettingsDialog {
         self.panes_tab(ui, families, filter);
         self.appearance_tab(ui, filter);
         self.comparison_tab(ui, filter);
+        self.ai_tab(ui, filter);
     }
 
     /// How the panes draw text and regions.
@@ -671,6 +676,28 @@ impl SettingsDialog {
         });
         ui.add_space(4.0);
         ui.label(RichText::new("Applied on OK. The files are compared again and D is rebuilt: its choices, edits and undo history are dropped.").weak());
+    }
+
+    fn ai_tab(&mut self, ui: &mut Ui, filter: &Filter) {
+        section(ui, filter, &AI_MODEL, |ui| {
+            ui.label("Model:");
+            ui.vertical(|ui| {
+                for model in AiModel::ALL {
+                    let suffix = if model == AiModel::Qwen14B { " (default, ~9.0 GB)" } else { " (~4.7 GB)" };
+                    ui.radio_value(&mut self.draft.ai_model, model, format!("{}{suffix}", model.display_name()));
+                }
+            });
+            ui.end_row();
+        });
+        if filter.matches(&AI_MODEL) {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Runs 100% locally via Kdiff4's managed loopback runtime (downloaded on first load). Use the AI toggle in the top-right corner of the menu bar to load or unload VRAM, or press Ctrl+4 to resolve the current conflict.",
+                )
+                .weak(),
+            );
+        }
     }
 
     fn font_family_combo(&mut self, ui: &mut Ui, families: Option<&[MonospaceFamily]>) {

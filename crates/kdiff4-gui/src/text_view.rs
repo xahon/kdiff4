@@ -92,7 +92,7 @@ impl MarginGlyphs {
             Mark::Source(Document::A) => 0,
             Mark::Source(Document::B) => 1,
             Mark::Source(Document::C) => 2,
-            Mark::Source(Document::D) | Mark::Modified => 3,
+            Mark::Source(Document::D) | Mark::Modified | Mark::Ai => 3,
         };
         self.marks[index].clone()
     }
@@ -536,6 +536,8 @@ pub enum MenuAction {
     Redo,
     /// Toggle the document in this region.
     Choose(usize, Document),
+    /// Resolve this region using the local AI model.
+    ResolveWithAi(usize),
     /// Mark the selection of the caret for alignment.
     MarkSelection,
     /// Mark an anchor before this line, one past the last for the end of the text.
@@ -1381,6 +1383,17 @@ fn show_choose_menu(ui: &mut Ui, merge: MergeView<'_>, region: Option<usize>) ->
             ui.close();
         }
     }
+    let ai_info = UiCommand::ResolveWithAi.info();
+    let ai_button = egui::Button::new(ai_info.label.as_str()).shortcut_text(crate::ui_commands::shortcut_text(ui.ctx(), &ai_info.shortcuts));
+    if ui
+        .add_enabled(region.is_some(), ai_button)
+        .on_disabled_hover_text("Open the menu on a region that differs")
+        .clicked()
+        && let Some(region) = region
+    {
+        action = Some(MenuAction::ResolveWithAi(region));
+        ui.close();
+    }
     action
 }
 
@@ -1652,9 +1665,14 @@ fn paint_margin_row(painter: &Painter, rows: Rows<'_>, row: usize, pane_row: &Pa
         if style.margin == MarginKind::Marks
             && let Some(origin) = pane_row.origin
         {
-            let galley = glyphs.mark(origin);
-            let pos = pos2(column_left + (margin.column - galley.size().x) / 2.0, rect.center().y - galley.size().y / 2.0);
-            painter.galley(pos, galley, palette.text.clone());
+            if origin == Mark::Ai {
+                let cell = Rect::from_min_max(pos2(column_left + GUTTER_INSET, rect.top() + GUTTER_INSET), pos2(column_left + margin.column - GUTTER_INSET, rect.bottom() - GUTTER_INSET));
+                paint_ai_stars(painter, cell, palette.ai.gutter_border);
+            } else {
+                let galley = glyphs.mark(origin);
+                let pos = pos2(column_left + (margin.column - galley.size().x) / 2.0, rect.center().y - galley.size().y / 2.0);
+                painter.galley(pos, galley, palette.text.clone());
+            }
         }
     }
 }
@@ -1667,12 +1685,45 @@ fn gutter_colors<'a>(palette: &'a Palette, block: Block, line_origin: Option<Mar
     }
 }
 
-/// The colors of a source document; hand-edited lines of D, and blocks or lines with no known origin, take D's.
+/// The colors of a source document; AI-resolved lines take `ai`; hand-edited lines of D, and blocks or lines with no known origin, take D's.
 fn origin_colors(palette: &Palette, origin: Option<Mark>) -> &DocumentColors {
     match origin {
         Some(Mark::Source(document)) => palette.colors(document),
+        Some(Mark::Ai) => &palette.ai,
         Some(Mark::Modified) | None => &palette.output,
     }
+}
+
+
+/// Draws three 4-pointed diamond stars inside `rect` using triangle fans so concave star tips render sharply at every DPI.
+pub(crate) fn paint_ai_stars(painter: &Painter, rect: Rect, color: Color32) {
+    let center = rect.center();
+    let size = rect.width().min(rect.height()) * 0.85;
+    if size <= 1.0 {
+        return;
+    }
+    let stars = [
+        (vec2(-0.16 * size, 0.08 * size), 0.34 * size),
+        (vec2(0.24 * size, -0.24 * size), 0.19 * size),
+        (vec2(0.28 * size, 0.20 * size), 0.13 * size),
+    ];
+    let mut mesh = egui::Mesh::default();
+    for (offset, outer) in stars {
+        let sc = center + offset;
+        let inner = outer * 0.28;
+        let center_idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(sc, color);
+        for i in 0..8u32 {
+            let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let radius = if i % 2 == 0 { outer } else { inner };
+            let point = sc + vec2(angle.cos() * radius, angle.sin() * radius);
+            mesh.colored_vertex(point, color);
+        }
+        for i in 0..8u32 {
+            mesh.add_triangle(center_idx, center_idx + 1 + i, center_idx + 1 + ((i + 1) % 8));
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 /// One row's slice of a gutter block: the sides on every row, the top on its first row and the bottom on its last, so the block reads as one bordered whole. The row is filled with `fill`'s colors, the border drawn with `border`'s. Blocks of the current region are filled stronger, with a thicker border.
@@ -1709,6 +1760,7 @@ pub fn mark_letter(mark: Mark) -> &'static str {
     match mark {
         Mark::Source(document) => document.letter(),
         Mark::Modified => "M",
+        Mark::Ai => "✦",
     }
 }
 
@@ -3253,7 +3305,7 @@ mod tests {
                 let text = "a\nb\n";
                 let ranges = editing::editor_lines(text);
                 let lines = Lines { text, ranges: &ranges };
-                let unresolved = RegionMerge { choice: kdiff4_protocol::Choice::Unresolved, edited: false, output_lines: 0 };
+                let unresolved = RegionMerge { choice: kdiff4_protocol::Choice::Unresolved, edited: false, ai_resolved: false, output_lines: 0 };
                 let regions = [unresolved.clone(), RegionMerge { choice: kdiff4_protocol::Choice::Hunks(vec![Document::B]), ..unresolved }];
                 let choosable = [Document::A, Document::B];
                 let style = ViewStyle {
@@ -3350,7 +3402,23 @@ mod tests {
         let colors = |origin| origin_colors(&LIGHT, origin);
         assert_eq!(colors(Some(Mark::Source(kdiff4_protocol::Document::C))), &LIGHT.sources[2]);
         assert_eq!(colors(Some(Mark::Modified)), &LIGHT.output);
+        assert_eq!(colors(Some(Mark::Ai)), &LIGHT.ai);
         assert_eq!(colors(None), &LIGHT.output);
+    }
+
+    #[test]
+    fn ai_stars_emit_three_diamond_triangle_fans() {
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            paint_ai_stars(painter, Rect::from_min_size(pos2(0.0, 0.0), vec2(18.0, 18.0)), LIGHT.ai.gutter_border);
+            shapes = ui.ctx().graphics(|graphics| graphics.list(painter.layer_id()).map(|layer| layer.all_entries().cloned().collect::<Vec<_>>()).unwrap_or_default());
+        });
+        assert!(
+            shapes.iter().any(|entry| matches!(&entry.shape, Shape::Mesh(mesh) if mesh.indices.len() == 3 * 8 * 3)),
+            "expected a single mesh containing 3 eight-triangle diamond stars"
+        );
     }
 
     #[test]

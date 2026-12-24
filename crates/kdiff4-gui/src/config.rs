@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use kdiff4_protocol::{Extractor, HeuristicOptions, OpenFiles};
+use kdiff4_protocol::{AiModel, Extractor, HeuristicOptions, OpenFiles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -178,6 +178,8 @@ pub struct ViewConfig {
     pub alignment_stops: bool,
     /// The parser Heuristics Alignment finds entities with.
     pub heuristic_extractor: Extractor,
+    /// The selected local AI code model (14B by default, or 7B).
+    pub ai_model: AiModel,
     pub theme: ThemeChoice,
     pub success_blink: SuccessBlinkConfig,
     pub light_colors: ThemeColors,
@@ -219,6 +221,7 @@ impl Default for ViewConfig {
             inset_arrow_gap: DEFAULT_INSET_ARROW_GAP,
             alignment_stops: true,
             heuristic_extractor: Extractor::TreeSitter,
+            ai_model: AiModel::default(),
             theme: ThemeChoice::System,
             success_blink: SuccessBlinkConfig::default(),
             light_colors: ThemeColors::default(),
@@ -669,6 +672,7 @@ last_dir = \"x\"
             inset_arrow_gap: 3,
             alignment_stops: false,
             heuristic_extractor: Extractor::TreeSitter,
+            ai_model: AiModel::default(),
             theme: ThemeChoice::System,
             success_blink: SuccessBlinkConfig { enabled: false, color: [20, 150, 25], alpha: 120, duration_ms: 750 },
             light_colors: ThemeColors {

@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 
 use kdiff4_protocol::engine::{EngineError, Job, Progress};
 use kdiff4_protocol::{
-    Change, CharDiffsUpdate, Command, CurrentRegion, Delta, ErrorKind, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, HostSender, JobKind, JobProgress, ProtocolError, Request,
-    RequestId, Response, Revision, Scopes, SyntaxHighlights, TransportError,
+    AiModel, Change, CharDiffsUpdate, Command, CurrentRegion, Delta, ErrorKind, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, HostSender, JobKind, JobProgress, ProtocolError,
+    Request, RequestId, Response, Revision, Scopes, SyntaxHighlights, TransportError,
 };
 
+use crate::ai::AiService;
+use crate::ai::resolve::{self, AiResolveWork};
 use crate::engine_registry::EngineRegistry;
 use crate::error::CoreError;
 use crate::session::{AnalysisWork, CharDiffMode, CharDiffWork, Session};
@@ -108,8 +110,30 @@ impl AnalysisJob {
 }
 
 
-fn cancel_background_jobs(char_diff_job: &mut Option<CharDiffJob>, analysis_job: &mut Option<AnalysisJob>) {
+struct AiJob {
+    id: RequestId,
+    base: Revision,
+    cancel: Arc<AtomicBool>,
+    done: Receiver<Result<Vec<(usize, String)>, ProtocolError>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+
+impl AiJob {
+    fn cancel_and_join(mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+
+fn cancel_background_jobs(char_diff_job: &mut Option<CharDiffJob>, analysis_job: &mut Option<AnalysisJob>, ai_job: &mut Option<AiJob>) {
     if let Some(job) = analysis_job.take() {
+        job.cancel_and_join();
+    }
+    if let Some(job) = ai_job.take() {
         job.cancel_and_join();
     }
     if let Some(job) = char_diff_job.take() {
@@ -159,33 +183,45 @@ impl ProgressEmitter {
 
 
 pub fn spawn_host(endpoint: HostEndpoint) -> io::Result<JoinHandle<()>> {
-    spawn_host_with_registry(endpoint, EngineRegistry::default())
+    spawn_host_with_ai(endpoint, EngineRegistry::default(), AiService::new())
 }
 
 
 pub fn spawn_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name("kdiff4-host".to_string()).spawn(move || run_host_with_registry(endpoint, registry))
+    spawn_host_with_ai(endpoint, registry, AiService::new())
 }
 
 
-/// Handles requests in arrival order until the client disconnects. Long comparison commands run on a worker thread so `Command::Cancel` can interrupt them while subsequent commands wait in arrival order. Fold-range and syntax-highlight analysis run on a separate cancelable worker thread without blocking inline commands. Large comparisons stream character-level diffs in the background after sending `Snapshot`.
+pub fn spawn_host_with_ai(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("kdiff4-host".to_string()).spawn(move || run_host_with_ai(endpoint, registry, ai))
+}
+
+
+/// Handles requests in arrival order until the client disconnects. Long comparison commands run on a worker thread so `Command::Cancel` can interrupt them while subsequent commands wait in arrival order. Fold-range and syntax-highlight analysis run on a separate cancelable worker thread without blocking inline commands. AI resolution runs on its own cancelable worker thread so editing and navigation stay responsive. Large comparisons stream character-level diffs in the background after sending `Snapshot`.
 pub fn run_host(endpoint: HostEndpoint) {
-    run_host_with_registry(endpoint, EngineRegistry::default());
+    run_host_with_ai(endpoint, EngineRegistry::default(), AiService::new());
 }
 
 
 pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) {
-    run_host_loop(endpoint, registry, None);
+    run_host_with_ai(endpoint, registry, AiService::new());
 }
 
 
-fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: Option<Session>) {
+pub fn run_host_with_ai(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService) {
+    run_host_loop(endpoint, registry, ai, None);
+}
+
+
+fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService, mut session: Option<Session>) {
     let registry = Arc::new(registry);
     let sender = endpoint.sender();
+    ai.subscribe(sender.clone());
     let mut queued: VecDeque<Request> = VecDeque::new();
     let mut active: Option<ActiveJob> = None;
     let mut char_diff_job: Option<CharDiffJob> = None;
     let mut analysis_job: Option<AnalysisJob> = None;
+    let mut ai_job: Option<AiJob> = None;
     loop {
         if let Some(job) = active.as_mut() {
             let mut disconnected = false;
@@ -214,7 +250,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
                 if let Some(job) = active.take() {
                     job.cancel_and_join();
                 }
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                 break;
             }
             match job.done.recv_timeout(WORKER_POLL_INTERVAL) {
@@ -226,7 +262,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
                     session = output.session;
                     log_result(&job.id, &output.result);
                     if sender.send(HostMessage::Response(Response { id: job.id, result: output.result })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                         break;
                     }
                     if char_diff_job.is_none() {
@@ -250,7 +286,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
                         message: "comparison worker stopped unexpectedly".to_string(),
                     });
                     if sender.send(HostMessage::Response(Response { id: job.id, result })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                         break;
                     }
                 }
@@ -258,13 +294,25 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
             continue;
         }
         drain_char_diffs(&mut char_diff_job, &mut session);
+        if poll_ai_job(&mut ai_job, &mut session, &sender).is_err() {
+            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+            break;
+        }
         let request = match queued.pop_front() {
             Some(request) => request,
+            None if ai_job.is_some() => match endpoint.recv_timeout(WORKER_POLL_INTERVAL) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
+                Err(TransportError::Disconnected) => {
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                    break;
+                }
+            },
             None if char_diff_job.is_some() => match endpoint.recv_timeout(CHAR_DIFF_DRAIN_INTERVAL) {
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(TransportError::Disconnected) => {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                     break;
                 }
             },
@@ -274,15 +322,93 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
             },
         };
         drain_char_diffs(&mut char_diff_job, &mut session);
+        if poll_ai_job(&mut ai_job, &mut session, &sender).is_err() {
+            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+            break;
+        }
         log::debug!("host: request {:?}", request.id);
         if matches!(request.command, Command::Cancel) {
+            if let Some(job) = ai_job.take() {
+                log::debug!("host: cancel AI worker");
+                job.cancel_and_join();
+                let result = Err(ProtocolError::from(CoreError::Engine(EngineError::Canceled)));
+                log_result(&job.id, &result);
+                if sender.send(HostMessage::Response(Response { id: job.id, result })).is_err() {
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                    break;
+                }
+            }
             if let Some(job) = analysis_job.take() {
                 log::debug!("host: cancel analysis worker");
                 job.cancel_and_join();
             }
             if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                 break;
+            }
+            continue;
+        }
+        if matches!(request.command, Command::LoadAi { .. } | Command::UnloadAi | Command::QueryAiStatus) {
+            match request.command {
+                Command::LoadAi { model } => ai.start_load(model),
+                Command::UnloadAi => ai.unload(),
+                Command::QueryAiStatus => {
+                    let _ = sender.send(HostMessage::Event(Event::AiStatus(ai.status())));
+                }
+                _ => unreachable!("Host: unexpected AI control command"),
+            }
+            if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                break;
+            }
+            continue;
+        }
+        if matches!(request.command, Command::ResolveConflictWithAi { .. } | Command::ResolveAllConflictsWithAi { .. }) {
+            if ai_job.is_some() {
+                let result = Err(ProtocolError {
+                    kind: ErrorKind::InvalidRequest,
+                    message: "AI is already resolving a conflict in this tab".to_string(),
+                });
+                log_result(&request.id, &result);
+                if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                    break;
+                }
+                continue;
+            }
+            let (base, target, language, model) = match request.command {
+                Command::ResolveConflictWithAi { base, region, language, model } => (base, Some(region), language, model),
+                Command::ResolveAllConflictsWithAi { base, language, model } => (base, None, language, model),
+                _ => unreachable!("Host: unexpected AI resolve command"),
+            };
+            let prepared = match session.as_ref() {
+                Some(active_session) => active_session.ai_resolve_work(&base, target, &language).map_err(ProtocolError::from),
+                None => Err(ProtocolError::from(CoreError::NoSession)),
+            };
+            match prepared {
+                Ok(work) if work.targets.is_empty() => {
+                    if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                        break;
+                    }
+                }
+                Ok(work) => match spawn_ai_job(request.id.clone(), base, work, ai.clone(), model, sender.clone()) {
+                    Ok(job) => ai_job = Some(job),
+                    Err(error) => {
+                        log_result(&request.id, &Err(error.clone()));
+                        if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
+                            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                            break;
+                        }
+                    }
+                },
+                Err(error) => {
+                    log_result(&request.id, &Err(error.clone()));
+                    if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
+                        break;
+                    }
+                }
             }
             continue;
         }
@@ -301,7 +427,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
             let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
             log_result(&request.id, &result);
             if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                 break;
             }
             if restart_char_diffs
@@ -328,7 +454,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
             if let Err(error) = result {
                 log_result(&request.id, &Err(error.clone()));
                 if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                     break;
                 }
             }
@@ -336,12 +462,13 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
         }
         if let Some(kind) = job_kind(&request.command) {
             if replaces_comparison(&request.command) {
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
             }
             let cancel = Arc::new(AtomicBool::new(false));
             let (done_tx, done_rx) = mpsc::channel();
             let mut owned_session = session.take();
             let worker_registry = registry.clone();
+            let worker_ai = ai.clone();
             let worker_sender = sender.clone();
             let worker_cancel = cancel.clone();
             let id = request.id.clone();
@@ -350,7 +477,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
                 let emitter = ProgressEmitter::new(worker_sender.clone(), id.clone(), kind);
                 let progress = |progress: Progress| emitter.report(progress);
                 let job = Job::new(&worker_cancel, &progress);
-                let (result, char_diff_work) = match handle_heavy(&worker_sender, &worker_registry, &mut owned_session, id, command, &job) {
+                let (result, char_diff_work) = match handle_heavy(&worker_sender, &worker_registry, &worker_ai, &mut owned_session, id, command, &job) {
                     Ok(work) => (Ok(()), work),
                     Err(error) => (Err(error), None),
                 };
@@ -376,7 +503,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
                         message: format!("cannot start worker thread: {error}"),
                     });
                     if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                         break;
                     }
                 }
@@ -386,12 +513,86 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
         let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
         log_result(&request.id, &result);
         if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-            cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
             break;
         }
     }
-    cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
     log::debug!("host: client disconnected");
+}
+
+
+fn spawn_ai_job(
+    id: RequestId,
+    base: Revision,
+    work: AiResolveWork,
+    ai: AiService,
+    model: AiModel,
+    sender: HostSender,
+) -> Result<AiJob, ProtocolError> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let worker_id = id.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let spawned = thread::Builder::new().name("kdiff4-ai".to_string()).spawn(move || {
+        let emitter = ProgressEmitter::new(sender, worker_id, JobKind::AiResolve);
+        let progress = |progress: Progress| emitter.report(progress);
+        let job = Job::new(&worker_cancel, &progress);
+        let outcome = match ai.ensure_loaded(model, &worker_cancel) {
+            Ok(endpoint) => resolve::run(&ai, &endpoint, &work, &job).map_err(|error| {
+                if error == "canceled" {
+                    ProtocolError::from(CoreError::Engine(EngineError::Canceled))
+                } else {
+                    ProtocolError::from(CoreError::Ai(error))
+                }
+            }),
+            Err(error) if error == "canceled" => Err(ProtocolError::from(CoreError::Engine(EngineError::Canceled))),
+            Err(error) => Err(ProtocolError::from(CoreError::Ai(error))),
+        };
+        let _ = done_tx.send(outcome);
+    });
+    match spawned {
+        Ok(handle) => Ok(AiJob { id, base, cancel, done: done_rx, handle: Some(handle) }),
+        Err(error) => Err(ProtocolError {
+            kind: ErrorKind::Engine,
+            message: format!("cannot start AI worker thread: {error}"),
+        }),
+    }
+}
+
+
+fn poll_ai_job(ai_job: &mut Option<AiJob>, session: &mut Option<Session>, sender: &HostSender) -> Result<(), ()> {
+    let outcome = match ai_job.as_ref() {
+        Some(job) => match job.done.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => Err(ProtocolError {
+                kind: ErrorKind::Engine,
+                message: "AI worker stopped unexpectedly".to_string(),
+            }),
+        },
+        None => return Ok(()),
+    };
+    let mut job = ai_job.take().expect("Host: AI job vanished");
+    if let Some(handle) = job.handle.take() {
+        let _ = handle.join();
+    }
+    let result = match outcome {
+        Ok(resolutions) => match session.as_mut() {
+            Some(active_session) => match active_session.apply_ai_resolutions(&job.base, &resolutions) {
+                Ok(Some(change)) => {
+                    send_delta(sender, active_session.revision(), job.id.clone(), change);
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(ProtocolError::from(error)),
+            },
+            None => Err(ProtocolError::from(CoreError::NoSession)),
+        },
+        Err(error) => Err(error),
+    };
+    log_result(&job.id, &result);
+    sender.send(HostMessage::Response(Response { id: job.id, result })).map_err(|_| ())
 }
 
 
@@ -607,6 +808,7 @@ fn job_kind(command: &Command) -> Option<JobKind> {
 fn handle_heavy(
     sender: &HostSender,
     registry: &EngineRegistry,
+    ai: &AiService,
     session: &mut Option<Session>,
     id: RequestId,
     command: Command,
@@ -661,8 +863,8 @@ fn handle_heavy(
             }
             Ok(None)
         }
-        Command::ProposeHeuristicAlignments { language, options, within } => {
-            let proposal = active(session)?.propose_heuristic_alignments_with_job(&language, &options, within, job)?;
+        Command::ProposeHeuristicAlignments { language, options, within, model } => {
+            let proposal = active(session)?.propose_heuristic_alignments_with_ai(&language, &options, within, Some(ai), model, job)?;
             log::info!("host: Heuristics Alignment proposes {} alignments for {language}", proposal.matches.len());
             let _ = sender.send(HostMessage::Event(Event::HeuristicProposal(HeuristicProposal { cause: Some(id), ..proposal })));
             Ok(None)
@@ -759,7 +961,12 @@ fn handle_inline(sender: &HostSender, registry: &EngineRegistry, session: &mut O
         | Command::FindFoldRanges { .. }
         | Command::FindSyntaxHighlights { .. }
         | Command::FindScopes { .. }
-        | Command::ApplyHeuristicAlignments { .. } => unreachable!("Host: heavy command routed to inline handler"),
+        | Command::ApplyHeuristicAlignments { .. }
+        | Command::LoadAi { .. }
+        | Command::UnloadAi
+        | Command::QueryAiStatus
+        | Command::ResolveConflictWithAi { .. }
+        | Command::ResolveAllConflictsWithAi { .. } => unreachable!("Host: heavy command routed to inline handler"),
     };
     let revision = active(session)?.revision();
     send_delta(sender, revision, id, change);

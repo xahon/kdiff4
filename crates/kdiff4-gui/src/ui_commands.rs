@@ -14,6 +14,7 @@ pub const APPLY_ALIGNMENTS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Mo
 pub const CLEAR_ALIGNMENTS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Y);
 pub const HEURISTICS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
 pub const HEURISTICS_INSIDE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::J);
+pub const RESOLVE_WITH_AI_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num4);
 pub const EXIT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 pub const CLOSE_TAB_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
 pub const CLOSE_TAB_ALT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::F4);
@@ -159,6 +160,9 @@ pub enum UiCommand {
     ChooseHere(Document),
     ChooseEverywhere(Document),
     ChooseForUnresolved(Document),
+    ResolveWithAi,
+    ResolveAllWithAi,
+    ToggleAi,
     Navigate(Navigation),
     PreviousConflictAcrossTabs,
     NextConflictAcrossTabs,
@@ -250,6 +254,9 @@ impl UiCommand {
             UiCommand::ChooseHere(document) => CommandInfo::new(Group::Merge, format!("Choose {} Here", document.letter()), &choose_shortcut(document, false)),
             UiCommand::ChooseEverywhere(document) => CommandInfo::new(Group::Merge, format!("Choose {} Everywhere", document.letter()), &choose_shortcut(document, true)),
             UiCommand::ChooseForUnresolved(document) => CommandInfo::new(Group::Merge, format!("Choose {} for All Unresolved", document.letter()), &[]),
+            UiCommand::ResolveWithAi => CommandInfo::new(Group::Merge, "Resolve with AI", &[RESOLVE_WITH_AI_SHORTCUT]).hint("Resolve the current conflict region with the local AI model (loads automatically if needed)"),
+            UiCommand::ResolveAllWithAi => CommandInfo::new(Group::Merge, "Resolve All Conflicts with AI", &[]).hint("Resolve every unresolved conflict region with the local AI model as one undo step"),
+            UiCommand::ToggleAi => CommandInfo::new(Group::Merge, "Load Local AI", &[]).hint("Load or unload the selected local AI model in VRAM").toggle(),
             UiCommand::Navigate(to) => navigation_info(to),
             UiCommand::PreviousConflictAcrossTabs => CommandInfo::new(Group::Merge, "Previous Conflict (All Tabs)", &[PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT]).hint("Go to the previous conflict across all open tabs, wrapping to the last conflict after confirmation"),
             UiCommand::NextConflictAcrossTabs => CommandInfo::new(Group::Merge, "Next Conflict (All Tabs)", &[NEXT_CONFLICT_ALL_TABS_SHORTCUT]).hint("Go to the next conflict across all open tabs, wrapping to the first conflict after confirmation"),
@@ -334,6 +341,7 @@ pub fn menu_items(menu: Group, c_choosable: bool, has_start_menu: bool) -> Vec<O
         Group::Edit => vec![Some(UiCommand::Undo), Some(UiCommand::Redo), None, Some(UiCommand::Find), Some(UiCommand::Replace), Some(UiCommand::FindNext), Some(UiCommand::FindPrevious), None, Some(UiCommand::GoToLine)],
         Group::Merge => {
             let mut items: Vec<Option<UiCommand>> = documents.iter().map(|document| Some(UiCommand::ChooseHere(document.clone()))).collect();
+            items.push(Some(UiCommand::ResolveWithAi));
             items.push(None);
             items.extend(
                 documents
@@ -343,6 +351,8 @@ pub fn menu_items(menu: Group, c_choosable: bool, has_start_menu: bool) -> Vec<O
             );
             items.push(None);
             items.extend(documents.iter().map(|document| Some(UiCommand::ChooseForUnresolved(document.clone()))));
+            items.push(Some(UiCommand::ResolveAllWithAi));
+            items.push(Some(UiCommand::ToggleAi));
             items.push(None);
             items.extend(NAVIGATION_SHORTCUTS.iter().map(|(to, _, _, _)| Some(UiCommand::Navigate(to.clone()))));
             items.push(Some(UiCommand::PreviousConflictAcrossTabs));

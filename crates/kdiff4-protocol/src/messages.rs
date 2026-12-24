@@ -140,12 +140,14 @@ pub enum Command {
     ApplyAlignments {
         confirmed: bool,
     },
-    /// Finds the functions, methods, types and (when the options ask for them, and always with `within`) blocks of the source documents of `language` (a name the language selector shows) and pairs them across the documents; the entities inside a paired entity are paired in turn. With `within`, the number of an applied alignment, only what lies inside that alignment is paired. The host answers with `Event::HeuristicProposal` and changes nothing. Rejected for a language the extractor can't parse, and for a `within` that is not an applied alignment.
+    /// Finds the functions, methods, types and (when the options ask for them, and always with `within`) blocks of the source documents of `language` (a name the language selector shows) and pairs them across the documents; the entities inside a paired entity are paired in turn. With `within`, the number of an applied alignment, only what lies inside that alignment is paired. When `options.use_ai` is true, unmatched entities are additionally paired using the local AI `model`. The host answers with `Event::HeuristicProposal` and changes nothing. Rejected for a language the extractor can't parse, and for a `within` that is not an applied alignment.
     ProposeHeuristicAlignments {
         language: String,
         options: HeuristicOptions,
         #[serde(default)]
         within: Option<u32>,
+        #[serde(default)]
+        model: AiModel,
     },
     /// Replaces the marks of the previous heuristic alignments with `alignments`, one part per source document each (an empty range is an anchor), and applies all marks like `ApplyAlignments`. An alignment that collides with a mark the user made is left out. With `within`, only the heuristic marks nested inside that alignment are replaced and the others stay. On failure the marks are unchanged.
     ApplyHeuristicAlignments {
@@ -169,8 +171,104 @@ pub enum Command {
         language: String,
         documents: Vec<Document>,
     },
+    /// Starts loading `model` into VRAM on the shared local AI runtime. Non-blocking; progress and final state arrive via `Event::AiStatus`.
+    LoadAi {
+        model: AiModel,
+    },
+    /// Cancels any active local AI download/load and stops the managed local server to free VRAM.
+    UnloadAi,
+    /// Requests the current `Event::AiStatus` from the shared local AI runtime.
+    QueryAiStatus,
+    /// Resolves `region` in D using the local AI `model` (loading it automatically if unloaded). Runs asynchronously on a dedicated AI worker thread so editing and navigation stay responsive.
+    ResolveConflictWithAi {
+        base: Revision,
+        region: usize,
+        language: String,
+        model: AiModel,
+    },
+    /// Resolves every unresolved conflict region in D using the local AI `model` as a single undoable step. Runs asynchronously on a dedicated AI worker thread.
+    ResolveAllConflictsWithAi {
+        base: Revision,
+        language: String,
+        model: AiModel,
+    },
     /// Cancels the long-running host job currently executing, if any. The canceled request fails with `ErrorKind::Canceled`. Does nothing when no job is running.
     Cancel,
+}
+
+
+/// Selectable local GGUF code model managed by Kdiff4.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiModel {
+    Qwen7B,
+    #[default]
+    Qwen14B,
+}
+
+
+impl AiModel {
+    pub const ALL: [AiModel; 2] = [AiModel::Qwen14B, AiModel::Qwen7B];
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            AiModel::Qwen7B => "7B",
+            AiModel::Qwen14B => "14B",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            AiModel::Qwen7B => "Qwen2.5-Coder 7B",
+            AiModel::Qwen14B => "Qwen2.5-Coder 14B",
+        }
+    }
+
+    pub fn filename(&self) -> &'static str {
+        match self {
+            AiModel::Qwen7B => "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+            AiModel::Qwen14B => "qwen2.5-coder-14b-instruct-q4_k_m.gguf",
+        }
+    }
+
+    pub fn download_url(&self) -> &'static str {
+        match self {
+            AiModel::Qwen7B => "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+            AiModel::Qwen14B => "https://huggingface.co/Qwen/Qwen2.5-Coder-14B-Instruct-GGUF/resolve/main/qwen2.5-coder-14b-instruct-q4_k_m.gguf",
+        }
+    }
+
+    pub fn expected_size(&self) -> u64 {
+        match self {
+            AiModel::Qwen7B => 4_683_073_536,
+            AiModel::Qwen14B => 8_988_110_272,
+        }
+    }
+}
+
+
+/// Lifecycle state of the shared local AI runtime and model in VRAM.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiState {
+    #[default]
+    Unloaded,
+    Loading {
+        model: AiModel,
+        phase: String,
+        done: u64,
+        total: u64,
+    },
+    Loaded {
+        model: AiModel,
+    },
+}
+
+
+/// Current status broadcast from the shared local AI runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiStatus {
+    pub state: AiState,
+    pub error: Option<String>,
 }
 
 
@@ -184,6 +282,7 @@ pub enum JobKind {
     FoldRanges,
     SyntaxHighlights,
     Scopes,
+    AiResolve,
 }
 
 
@@ -305,6 +404,8 @@ pub struct HeuristicOptions {
     pub overload_leftovers: bool,
     /// Align an entity that one document lacks, at an anchor between the entities that surround it in the others, when those are neighbors in that document too.
     pub missing_by_neighbors: bool,
+    /// Use the local AI model to pair remaining unmatched entities during Find Matches and auto-resolve remaining conflicts after Apply.
+    pub use_ai: bool,
 }
 
 impl Default for HeuristicOptions {
@@ -321,6 +422,7 @@ impl Default for HeuristicOptions {
             body_similarity: 50,
             overload_leftovers: false,
             missing_by_neighbors: true,
+            use_ai: false,
         }
     }
 }
@@ -343,6 +445,8 @@ pub enum MatchStage {
     Name,
     /// Signature and body similarity, in percent.
     Similar { signature: u8, body: u8 },
+    /// Paired by the local AI model.
+    Ai,
 }
 
 
@@ -456,6 +560,7 @@ pub enum Event {
     Scopes(Scopes),
     Progress(JobProgress),
     CharDiffs(CharDiffsUpdate),
+    AiStatus(AiStatus),
 }
 
 /// The current region changed by navigation. It does not change the revision: `revision` is the one `region` refers to. Changes of D also make their region current, without this event.
@@ -621,14 +726,17 @@ pub struct RegionMerge {
     pub choice: Choice,
     /// D's lines of this region were changed by hand; they replace the lines of the choice.
     pub edited: bool,
+    /// D's lines of this region were resolved by the local AI model.
+    #[serde(default)]
+    pub ai_resolved: bool,
     /// How many lines of D this region contributes.
     pub output_lines: usize,
 }
 
 impl RegionMerge {
-    /// An unresolved conflict: no choice and no hand edits. D can't be saved while one exists.
+    /// An unresolved conflict: no choice, no hand edits, and not resolved by AI. D can't be saved while one exists.
     pub fn is_unresolved(&self) -> bool {
-        self.choice == Choice::Unresolved && !self.edited
+        self.choice == Choice::Unresolved && !self.edited && !self.ai_resolved
     }
 }
 
@@ -797,11 +905,29 @@ mod tests {
 
     #[test]
     fn unresolved_means_no_choice_and_no_edits() {
-        let state = |choice, edited| RegionMerge { choice, edited, output_lines: 0 };
+        let state = |choice, edited| RegionMerge { choice, edited, ai_resolved: false, output_lines: 0 };
         assert!(state(Choice::Unresolved, false).is_unresolved());
         assert!(!state(Choice::Unresolved, true).is_unresolved());
         assert!(!state(Choice::Hunks(Vec::new()), false).is_unresolved());
         assert!(!state(Choice::Hunks(vec![Document::B]), false).is_unresolved());
+        let ai_state = RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: true, output_lines: 1 };
+        assert!(!ai_state.is_unresolved());
+    }
+
+    #[test]
+    fn ai_model_defaults_to_14b_with_distinct_metadata() {
+        assert_eq!(AiModel::default(), AiModel::Qwen14B);
+        assert_eq!(AiModel::Qwen14B.short_label(), "14B");
+        assert_eq!(AiModel::Qwen7B.short_label(), "7B");
+        assert_ne!(AiModel::Qwen14B.filename(), AiModel::Qwen7B.filename());
+        assert!(AiModel::Qwen14B.download_url().starts_with("https://huggingface.co/"));
+        assert!(AiModel::Qwen7B.download_url().starts_with("https://huggingface.co/"));
+        assert!(AiModel::Qwen14B.expected_size() > AiModel::Qwen7B.expected_size());
+    }
+
+    #[test]
+    fn heuristic_options_use_ai_defaults_false() {
+        assert!(!HeuristicOptions::default().use_ai);
     }
 
     fn mark(document: Document, number: u32, lines: Range<usize>) -> AlignmentMark {

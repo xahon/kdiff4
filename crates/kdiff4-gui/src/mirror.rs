@@ -13,10 +13,10 @@ use crate::folding::Folds;
 use crate::rows::{self, RowMap, Rows};
 use crate::sticky::StickyScopes;
 
-/// The documents chosen for a region, in order; none while it is unresolved or holds a hand edit.
+/// The documents chosen for a region, in order; none while it is unresolved, holds a hand edit, or was resolved by AI.
 pub fn chosen(state: &RegionMerge) -> &[Document] {
     match &state.choice {
-        Choice::Hunks(documents) if !state.edited => documents,
+        Choice::Hunks(documents) if !state.edited && !state.ai_resolved => documents,
         _ => &[],
     }
 }
@@ -520,7 +520,7 @@ impl Mirror {
     pub fn toggled_choice(&self, region: usize, document: Document) -> Option<Choice> {
         let state = self.merge.get(region)?;
         let mut documents = match &state.choice {
-            Choice::Hunks(documents) if !state.edited => documents.clone(),
+            Choice::Hunks(documents) if !state.edited && !state.ai_resolved => documents.clone(),
             _ => Vec::new(),
         };
         match documents.iter().position(|chosen| *chosen == document) {
@@ -669,6 +669,7 @@ impl Mirror {
         output.modified = true;
         if let Some(state) = region.and_then(|region| self.merge.get_mut(region)) {
             state.edited = true;
+            state.ai_resolved = false;
             state.output_lines = edit.text.matches('\n').count();
             self.refresh_conflicts();
         }
@@ -915,6 +916,7 @@ mod tests {
         RegionMerge {
             choice: Choice::Unresolved,
             edited: false,
+            ai_resolved: false,
             output_lines: 0,
         }
     }
@@ -1117,6 +1119,7 @@ mod tests {
             merge: vec![RegionMerge {
                 choice: Choice::Hunks(vec![Document::B]),
                 edited: false,
+                ai_resolved: false,
                 output_lines: 1,
             }],
         };
@@ -1143,6 +1146,7 @@ mod tests {
             merge: vec![RegionMerge {
                 choice: Choice::Hunks(vec![Document::B]),
                 edited: false,
+                ai_resolved: false,
                 output_lines: 1,
             }],
         };
@@ -1220,12 +1224,14 @@ mod tests {
         mirror.merge[0] = RegionMerge {
             choice: Choice::Hunks(vec![Document::B]),
             edited: false,
+            ai_resolved: false,
             output_lines: 1,
         };
         assert_eq!(mirror.toggled_choice(0, Document::A), Some(Choice::Hunks(vec![Document::B, Document::A])));
         mirror.merge[0] = RegionMerge {
             choice: Choice::Hunks(vec![Document::B]),
             edited: false,
+            ai_resolved: false,
             output_lines: 1,
         };
         assert_eq!(mirror.toggled_choice(0, Document::B), Some(Choice::Unresolved));
@@ -1322,7 +1328,7 @@ mod tests {
         assert_eq!(mirror.empty_region_at_row(0), Some(0));
         let command = mirror.apply_local_edit(&Edit { range: 0..0, text: "mine\n".to_string() }, Some(0)).unwrap();
         assert_eq!(command.region, Some(0));
-        assert_eq!(mirror.merge[0], RegionMerge { choice: Choice::Unresolved, edited: true, output_lines: 1 });
+        assert_eq!(mirror.merge[0], RegionMerge { choice: Choice::Unresolved, edited: true, ai_resolved: false, output_lines: 1 });
         assert!(!mirror.merge[0].is_unresolved());
         let row = Rows::Mapped(mirror.output_rows()).row(0).unwrap();
         assert_eq!((row.line, row.conflict_marker), (Some(0), false));
@@ -1335,6 +1341,7 @@ mod tests {
         mirror.merge[0] = RegionMerge {
             choice: Choice::Hunks(vec![Document::A]),
             edited: false,
+            ai_resolved: false,
             output_lines: 0,
         };
         mirror.refresh_output_rows();
@@ -1369,6 +1376,7 @@ mod tests {
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::A]),
                 edited: true,
+                ai_resolved: false,
                 output_lines: 1
             }
         );
@@ -1686,9 +1694,9 @@ mod tests {
             },
             engine: kdiff4_protocol::engine::EngineCapabilities::default(),
             merge: vec![
-                RegionMerge { choice: Choice::Hunks(vec![Document::A]), edited: false, output_lines: 1 },
-                RegionMerge { choice: Choice::Unresolved, edited: false, output_lines: 0 },
-                RegionMerge { choice: Choice::Hunks(vec![Document::B]), edited: false, output_lines: 1 },
+                RegionMerge { choice: Choice::Hunks(vec![Document::A]), edited: false, ai_resolved: false, output_lines: 1 },
+                RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: false, output_lines: 0 },
+                RegionMerge { choice: Choice::Hunks(vec![Document::B]), edited: false, ai_resolved: false, output_lines: 1 },
             ],
             options: ComparisonOptions::default(),
             current_region: Some(1),

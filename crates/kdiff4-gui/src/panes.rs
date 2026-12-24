@@ -65,6 +65,8 @@ pub enum PaneAction {
     Redo,
     /// Toggle the document in this region, from a context menu or an Accept Button.
     Choose(usize, Document),
+    /// Resolve this region using the local AI model.
+    ResolveWithAi(usize),
     /// Mark the selection in a source pane for alignment.
     MarkSelection(Document),
     /// Mark an anchor in a source pane before this line, which may be one past the last.
@@ -974,6 +976,7 @@ fn pane(
                         Some(MenuAction::Undo) => actions.push(PaneAction::Undo),
                         Some(MenuAction::Redo) => actions.push(PaneAction::Redo),
                         Some(MenuAction::Choose(region, chosen)) => actions.push(PaneAction::Choose(region, chosen)),
+                        Some(MenuAction::ResolveWithAi(region)) => actions.push(PaneAction::ResolveWithAi(region)),
                         Some(MenuAction::MarkSelection) => actions.push(PaneAction::MarkSelection(document.clone())),
                         Some(MenuAction::MarkAnchor(position)) => actions.push(PaneAction::MarkAnchor(document.clone(), position)),
                         Some(MenuAction::RemoveMark(number)) => actions.push(PaneAction::RemoveAlignmentMark(document.clone(), number)),

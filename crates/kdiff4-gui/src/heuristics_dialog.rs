@@ -202,6 +202,8 @@ impl HeuristicsDialog {
                     .on_hover_text("Otherwise overloads pair only by an equal signature, so a changed overload is never paired with the wrong one.");
                 ui.add_enabled(three_way, egui::Checkbox::new(&mut options.missing_by_neighbors, "Anchor entities one document lacks between their neighbors"))
                     .on_hover_text("When the entities above and below it are next to each other in that document too. Needs three documents.");
+                ui.checkbox(&mut options.use_ai, "Use AI")
+                    .on_hover_text("Use the local AI model to pair remaining unmatched entities during Find Matches and auto-resolve remaining conflicts after Align.");
             });
             ui.end_row();
         });
@@ -353,6 +355,7 @@ pub fn stage_label(stage: &MatchStage) -> String {
         MatchStage::Signature => "signature".to_string(),
         MatchStage::Name => "name".to_string(),
         MatchStage::Similar { signature, body } => format!("similar: signature {signature}%, body {body}%"),
+        MatchStage::Ai => "AI".to_string(),
     }
 }
 

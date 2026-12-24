@@ -455,6 +455,7 @@ mod tests {
         RegionMerge {
             choice: Choice::Hunks(vec![document]),
             edited: false,
+            ai_resolved: false,
             output_lines: lines,
         }
     }

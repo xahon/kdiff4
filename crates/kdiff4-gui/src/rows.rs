@@ -7,11 +7,12 @@ use kdiff4_protocol::{Choice, Document, LineCharRuns, RegionMerge};
 use crate::char_diff::{self, CharStyle, HunksEqual};
 use crate::editing::Position;
 
-/// Where a line of D came from: a chosen hunk, or a hand edit.
+/// Where a line of D came from: a chosen hunk, a hand edit, or local AI resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Source(Document),
     Modified,
+    Ai,
 }
 
 /// One gutter block of a pane: the rows of a region that differs. `index` tells neighboring blocks apart; `origin` is the source document the block belongs to, or `None` in D, whose rows carry their own origins. `style` is how a source pane marks the block, by the char-diff rules: in the color of the one other document its region differs from, or red when it differs from all of them; `None` in D, and in a source pane when the hunks are all equal (a hand-edited region), where the block keeps its own document's color.
@@ -141,6 +142,7 @@ impl RowMap {
                     region: Some(index),
                     boxed,
                     block,
+                    origin: state.ai_resolved.then_some(Mark::Ai),
                     void_source,
                     conflict_marker: state.is_unresolved(),
                     ..PaneRow::default()
@@ -281,17 +283,20 @@ fn pad(rows: &mut Vec<PaneRow>, index: usize, start: usize, heights: Option<&[us
     }
 }
 
-/// The first document of the choice of a region that contributes no lines to D, when it was not edited by hand: the document whose empty hunk was accepted.
+/// The first document of the choice of a region that contributes no lines to D, when it was not edited by hand or resolved by AI: the document whose empty hunk was accepted.
 fn accepted_void_source(state: &RegionMerge) -> Option<Document> {
     match &state.choice {
-        Choice::Hunks(documents) if state.output_lines == 0 && !state.edited => documents.first().cloned(),
+        Choice::Hunks(documents) if state.output_lines == 0 && !state.edited && !state.ai_resolved => documents.first().cloned(),
         _ => None,
     }
 }
 
-/// The marks of a region's lines in D: per chosen hunk, one per line of that hunk, in order; all `Modified` for a hand-edited region. Unknown when the counts don't match D.
+/// The marks of a region's lines in D: per chosen hunk, one per line of that hunk, in order; all `Ai` when resolved by AI; all `Modified` for a hand-edited region. Unknown when the counts don't match D.
 fn marks(state: &RegionMerge, region: Option<&Region>) -> Vec<Option<Mark>> {
     let unknown = || vec![None; state.output_lines];
+    if state.ai_resolved {
+        return vec![Some(Mark::Ai); state.output_lines];
+    }
     if state.edited {
         return vec![Some(Mark::Modified); state.output_lines];
     }
@@ -498,9 +503,9 @@ fn is_difference(region: &Region) -> bool {
     !matches!(region.status, RegionStatus::Diff(HunkChange::Unchanged) | RegionStatus::Merge(MergeStatus::Unchanged))
 }
 
-/// Whether a region is drawn as a box with a gutter block: its hunks differ, or D holds a hand edit of it, like a line split out of a stable region.
+/// Whether a region is drawn as a box with a gutter block: its hunks differ, or D holds a hand edit or AI resolution of it, like a line split out of a stable region.
 fn stands_out(region: &Region, state: Option<&RegionMerge>) -> bool {
-    is_difference(region) || state.is_some_and(|state| state.edited)
+    is_difference(region) || state.is_some_and(|state| state.edited || state.ai_resolved)
 }
 
 #[cfg(test)]
@@ -600,6 +605,7 @@ mod tests {
         let merge = RegionMerge {
             choice: Choice::Hunks(vec![Document::A]),
             edited: false,
+            ai_resolved: false,
             output_lines: 1,
         };
         let output = RowMap::for_output(&[merge], &two_way_comparison().regions[..1], 1, None);
@@ -765,7 +771,7 @@ mod tests {
     }
 
     fn state(choice: Choice, edited: bool, output_lines: usize) -> RegionMerge {
-        RegionMerge { choice, edited, output_lines }
+        RegionMerge { choice, edited, ai_resolved: false, output_lines }
     }
 
     fn conflict_region(hunks: &[Range<usize>], rows: usize) -> Region {

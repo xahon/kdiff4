@@ -94,17 +94,21 @@ fn assign_labels(explicit: [Option<String>; 3], mut next: Vec<String>) -> Labels
     Labels { a, b, c }
 }
 
-fn start_client() -> std::io::Result<Client> {
+fn start_client(ai: &kdiff4_core::AiService) -> std::io::Result<Client> {
     let (client, endpoint) = kdiff4_protocol::in_process();
-    kdiff4_core::spawn_host(endpoint)?;
+    kdiff4_core::spawn_host_with_ai(endpoint, kdiff4_core::EngineRegistry::default(), ai.clone())?;
     Ok(client)
 }
 
 fn run_gui_session(incoming: mpsc::Receiver<LaunchEvent>, waker: instance::Waker) -> anyhow::Result<Option<RestartRequest>> {
-    let client = start_client().context("cannot start the engine host")?;
-    kdiff4_gui::run(client, start_client, incoming, move |wake| {
+    let ai = kdiff4_core::AiService::new();
+    let client = start_client(&ai).context("cannot start the engine host")?;
+    let factory_ai = ai.clone();
+    let result = kdiff4_gui::run(client, move || start_client(&factory_ai), incoming, move |wake| {
         let _ = waker.set(wake);
-    }).context("GUI failed")
+    }).context("GUI failed");
+    ai.shutdown();
+    result
 }
 
 

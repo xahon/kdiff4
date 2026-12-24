@@ -107,6 +107,8 @@ pub struct Palette {
     /// A, B and C; D's header and D's blocks of hand-edited or unknown origin use `output`.
     pub sources: [DocumentColors; 3],
     pub output: DocumentColors,
+    /// AI-resolved blocks in D's gutter.
+    pub ai: DocumentColors,
     /// The red of text and gutter blocks that differ from every other document, and of the `<Merge Conflict>` marker of an unresolved conflict in D.
     pub conflict: DocumentColors,
     /// The Fold Ellipsis that stands for the hidden lines of a fold, and the button of a fold.
@@ -144,6 +146,7 @@ pub const LIGHT: Palette = Palette {
         gutter_border: Color32::from_rgb(0x6B, 0x74, 0x80),
         gutter_active: Color32::from_rgb(0xB4, 0xBC, 0xC7),
     },
+    ai: DocumentColors::derive(Color32::from_rgb(0x0E, 0x8A, 0x8A), LIGHT_PANE_BG),
     conflict: DocumentColors::derive(Color32::from_rgb(0xB0, 0x00, 0x00), LIGHT_PANE_BG),
     fold_ellipsis: Color32::from_rgb(0xD9, 0x6C, 0x00),
     syntax: SyntaxColors {
@@ -183,6 +186,7 @@ pub const DARK: Palette = Palette {
         gutter_border: Color32::from_rgb(0x8A, 0x92, 0x9D),
         gutter_active: Color32::from_rgb(0x4A, 0x52, 0x5D),
     },
+    ai: DocumentColors::derive(Color32::from_rgb(0x4F, 0xD1, 0xC5), DARK_PANE_BG),
     conflict: DocumentColors::derive(Color32::from_rgb(0xFF, 0xA3, 0xA3), DARK_PANE_BG),
     fold_ellipsis: Color32::from_rgb(0xFF, 0x9F, 0x3A),
     syntax: SyntaxColors {

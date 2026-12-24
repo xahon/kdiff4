@@ -1757,6 +1757,7 @@ dependencies = [
  "log",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
  "tree-sitter",
@@ -1769,6 +1770,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "ureq",
 ]
 
 [[package]]

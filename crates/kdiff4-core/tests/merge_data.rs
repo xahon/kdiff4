@@ -54,6 +54,7 @@ fn propose_within(client: &mut Client, language: &str, options: HeuristicOptions
             language: language.to_string(),
             options,
             within,
+            model: kdiff4_protocol::AiModel::default(),
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -558,6 +559,7 @@ fn heuristics_alignment_inside_an_alignment_that_is_not_applied_fails() {
             language: "C++".to_string(),
             options: HeuristicOptions::default(),
             within: Some(7),
+            model: kdiff4_protocol::AiModel::default(),
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -624,6 +626,7 @@ fn heuristics_alignment_refuses_languages_it_can_not_parse() {
             language: "Plain text".to_string(),
             options: HeuristicOptions::default(),
             within: None,
+            model: kdiff4_protocol::AiModel::default(),
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);

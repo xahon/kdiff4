@@ -269,6 +269,12 @@ pub(crate) fn parse(language: &str, text: &str) -> Option<ParsedTree> {
 }
 
 
+/// Parses `text` for `language` and returns its tree-sitter syntax error count, or `None` if unsupported.
+pub(crate) fn error_count_in_text(language: &str, text: &str) -> Option<usize> {
+    parse(language, text).map(|parsed| error_count(parsed.tree.root_node()))
+}
+
+
 fn error_count(node: Node) -> usize {
     if !node.has_error() {
         return 0;

@@ -8,10 +8,12 @@ use kdiff4_protocol::engine::{
     run_comparison,
 };
 use kdiff4_protocol::{
-    Alignments, Change, CharDiffsUpdate, Choice, Document, DocumentText, EolChoice, EolStyle, HeuristicMatch, HeuristicOptions, HeuristicProposal, LineCharRuns, LineSyntaxSpans, Navigation,
-    OpenFiles, OutputDocument, OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
+    AiModel, Alignments, Change, CharDiffsUpdate, Choice, Document, DocumentText, EolChoice, EolStyle, HeuristicMatch, HeuristicOptions, HeuristicProposal, Labels, LineCharRuns, LineSyntaxSpans,
+    Navigation, OpenFiles, OutputDocument, OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
 };
 
+use crate::ai::AiService;
+use crate::ai::resolve::{self, AiConflictTarget, AiResolveWork};
 use crate::alignment_marks::AlignmentMarks;
 use crate::error::CoreError;
 use crate::folding;
@@ -664,7 +666,9 @@ impl Session {
         };
         let wanted = |index: &usize| match to {
             Navigation::PreviousDifference | Navigation::NextDifference => {
-                merge::is_difference(&regions[*index].status) || states.get(*index).is_some_and(|state| state.merge.edited || state.merge.is_unresolved()) || stops.contains(index)
+                merge::is_difference(&regions[*index].status)
+                    || states.get(*index).is_some_and(|state| state.merge.edited || state.merge.ai_resolved || state.merge.is_unresolved())
+                    || stops.contains(index)
             }
             Navigation::PreviousConflict | Navigation::NextConflict => {
                 regions[*index].status.is_conflict() || states.get(*index).is_some_and(|state| state.merge.is_unresolved())
@@ -861,6 +865,20 @@ impl Session {
 
     /// Like `propose_heuristic_alignments`, checking `job` for cancellation and reporting progress.
     pub fn propose_heuristic_alignments_with_job(&self, language: &str, options: &HeuristicOptions, within: Option<u32>, job: &Job<'_>) -> Result<HeuristicProposal, CoreError> {
+        self.propose_heuristic_alignments_with_ai(language, options, within, None, AiModel::default(), job)
+    }
+
+
+    /// Like `propose_heuristic_alignments_with_job`, optionally using `ai` (`model`) to pair remaining unmatched entities when `options.use_ai` is true.
+    pub fn propose_heuristic_alignments_with_ai(
+        &self,
+        language: &str,
+        options: &HeuristicOptions,
+        within: Option<u32>,
+        ai: Option<&AiService>,
+        model: AiModel,
+        job: &Job<'_>,
+    ) -> Result<HeuristicProposal, CoreError> {
         job.check_canceled()?;
         job.report(0, 1);
         let scope = match within {
@@ -883,7 +901,25 @@ impl Session {
         } else {
             Vec::new()
         };
-        let (proposed, found) = heuristics::propose_with_trees(language, &documents, &trees, options, scope.as_deref())?;
+        let ai_endpoint = if options.use_ai {
+            let service = ai.ok_or_else(|| CoreError::Ai("local AI service is not available".to_string()))?;
+            match service.ensure_loaded(model, job.cancel_flag()) {
+                Ok(endpoint) => Some((service, endpoint)),
+                Err(error) if error == "canceled" => return Err(CoreError::Engine(EngineError::Canceled)),
+                Err(error) => return Err(CoreError::Ai(error)),
+            }
+        } else {
+            None
+        };
+        let (proposed, found) = if let Some((service, endpoint)) = ai_endpoint.as_ref() {
+            let cancel = job.cancel_flag();
+            let pairer = |left: &[heuristics::extract::Entity], free_left: &[bool], right: &[heuristics::extract::Entity], free_right: &[bool]| {
+                crate::ai::align::pair_unmatched_entities(service, endpoint, language, left, free_left, right, free_right, cancel)
+            };
+            heuristics::propose_with_trees_and_ai(language, &documents, &trees, options, scope.as_deref(), Some(&pairer))?
+        } else {
+            heuristics::propose_with_trees(language, &documents, &trees, options, scope.as_deref())?
+        };
         job.check_canceled()?;
         let mut kept: Vec<Proposed> = Vec::with_capacity(proposed.len());
         let mut new_index: Vec<Option<usize>> = Vec::with_capacity(proposed.len());
@@ -1067,6 +1103,7 @@ impl Session {
                 merge: RegionMerge {
                     choice: Choice::Unresolved,
                     edited: true,
+                    ai_resolved: false,
                     output_lines: merge::line_count(&inserted),
                 },
                 text_len: inserted.len(),
@@ -1109,6 +1146,7 @@ impl Session {
             merge: RegionMerge {
                 choice,
                 edited: true,
+                ai_resolved: false,
                 output_lines: merge::line_count(&region_text),
             },
             text_len: region_text.len(),
@@ -1140,6 +1178,7 @@ impl Session {
             merge: RegionMerge {
                 choice,
                 edited: false,
+                ai_resolved: false,
                 output_lines: merge::line_count(&text),
             },
             text_len: text.len(),
@@ -1207,6 +1246,7 @@ impl Session {
                         merge: RegionMerge {
                             choice: choice.clone(),
                             edited: false,
+                            ai_resolved: false,
                             output_lines: merge::line_count(&rendered),
                         },
                         text_len: rendered.len(),
@@ -1226,7 +1266,7 @@ impl Session {
         self.check_base(base)?;
         let output = self.output.as_ref().ok_or(CoreError::NotAMerge)?;
         let source_index = self.sources.iter().position(|source| source.document == document).ok_or(CoreError::NoSuchDocument { document })?;
-        if !confirmed && self.merge.states().iter().any(|state| state.merge.edited) {
+        if !confirmed && self.merge.states().iter().any(|state| state.merge.edited || state.merge.ai_resolved) {
             return Err(CoreError::NeedsConfirmation);
         }
 
@@ -1259,7 +1299,7 @@ impl Session {
                 rendered.pop();
             }
             let state = RegionState {
-                merge: RegionMerge { choice: choice.clone(), edited: false, output_lines: merge::line_count(&rendered) },
+                merge: RegionMerge { choice: choice.clone(), edited: false, ai_resolved: false, output_lines: merge::line_count(&rendered) },
                 text_len: rendered.len(),
             };
             text.push_str(&rendered);
@@ -1270,6 +1310,154 @@ impl Session {
         }
         let explicit_final_eol = Some((output.explicit_final_eol, true));
         Ok(Some(self.apply(0..output.text.len(), text, MergeStep { at: 0, before, after, explicit_final_eol })))
+    }
+
+
+    /// Builds owned inputs for resolving one region (`Some(index)`) or every unresolved conflict (`None`) on a background AI worker thread.
+    pub(crate) fn ai_resolve_work(&self, base: &Revision, region: Option<usize>, language: &str) -> Result<AiResolveWork, CoreError> {
+        self.check_base(base)?;
+        let output = self.output.as_ref().ok_or(CoreError::NotAMerge)?;
+        let count = self.merge.regions().len();
+        let indices: Vec<usize> = match region {
+            Some(index) => {
+                if index >= count {
+                    return Err(CoreError::NoSuchRegion { index, count });
+                }
+                vec![index]
+            }
+            None => self
+                .merge
+                .states()
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| state.merge.is_unresolved())
+                .map(|(index, _)| index)
+                .collect(),
+        };
+        let offsets = self.merge.offsets();
+        let lines = source_lines(&self.sources);
+        let three_way = self.sources.len() >= 3;
+        let labels = Labels {
+            a: self.sources.first().and_then(|source| source.label.clone()),
+            b: self.sources.get(1).and_then(|source| source.label.clone()),
+            c: self.sources.get(2).and_then(|source| source.label.clone()),
+        };
+        let baseline_errors = if parsed::supports(language) {
+            self.sources
+                .first()
+                .and_then(|source| parsed::error_count_in_text(language, &source.text.text))
+        } else {
+            None
+        };
+        let doc_a = self.sources.first();
+        let tree_a = if parsed::supports(language) {
+            doc_a.and_then(|source| self.parse_cache.get_or_parse(source.document.clone(), language, &source.text.text))
+        } else {
+            None
+        };
+        let mut targets = Vec::with_capacity(indices.len());
+        for index in indices {
+            let reg = &self.merge.regions()[index];
+            let hunk_text = |doc_idx: usize| -> String {
+                let (Some(hunk), Some(doc_lines)) = (reg.hunks.get(doc_idx), lines.get(doc_idx)) else {
+                    return String::new();
+                };
+                let slice = doc_lines.get(hunk.clone()).unwrap_or(&[]);
+                if slice.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", slice.join("\n"))
+                }
+            };
+            let hunk_a = hunk_text(0);
+            let hunk_b = hunk_text(1);
+            let hunk_c = three_way.then(|| hunk_text(2));
+            let (context_before, context_after) = if let (Some(source), Some(a_lines), Some(hunk)) = (doc_a, lines.first(), reg.hunks.first()) {
+                let enclosing = tree_a.as_ref().and_then(|tree| {
+                    let dl = DocumentLines { text: &source.text.text, lines: &source.text.lines };
+                    heuristics::function_at_with_tree(tree, &dl, hunk.start.min(a_lines.len().saturating_sub(1))).map(|range| (range.start, range.end))
+                });
+                resolve::extract_context(a_lines, hunk.start, hunk.end, enclosing)
+            } else {
+                (String::new(), String::new())
+            };
+            let structural_hint = resolve::analyze_structural_changes(&hunk_a, &hunk_b, hunk_c.as_deref());
+            let span_start = offsets[index];
+            let span_end = offsets[index + 1];
+            targets.push(AiConflictTarget {
+                region: index,
+                hunk_a,
+                hunk_b,
+                hunk_c,
+                context_before,
+                context_after,
+                output_before: output.text[..span_start].to_string(),
+                output_after: output.text[span_end..].to_string(),
+                baseline_errors,
+                structural_hint,
+            });
+        }
+        Ok(AiResolveWork {
+            base: base.clone(),
+            language: language.to_string(),
+            labels,
+            three_way,
+            targets,
+        })
+    }
+
+
+    /// Applies AI-generated texts to the given sorted unique regions as one undoable step, marking each with `ai_resolved: true`.
+    pub fn apply_ai_resolutions(&mut self, base: &Revision, resolutions: &[(usize, String)]) -> Result<Option<Change>, CoreError> {
+        self.check_base(base)?;
+        let output = self.output.as_ref().ok_or(CoreError::NotAMerge)?;
+        if resolutions.is_empty() {
+            return Ok(None);
+        }
+        let count = self.merge.regions().len();
+        let mut by_region: std::collections::HashMap<usize, &str> = std::collections::HashMap::with_capacity(resolutions.len());
+        let mut first = count;
+        let mut last = 0usize;
+        for (region, text) in resolutions {
+            if *region >= count {
+                return Err(CoreError::NoSuchRegion { index: *region, count });
+            }
+            by_region.insert(*region, text.as_str());
+            first = first.min(*region);
+            last = last.max(*region);
+        }
+        let offsets = self.merge.offsets();
+        let before = self.merge.entries(first..last + 1);
+        let mut new_text = String::new();
+        let mut after = Vec::with_capacity(before.len());
+        for (offset, (region, state)) in before.iter().enumerate() {
+            let index = first + offset;
+            if let Some(resolved) = by_region.get(&index) {
+                let normalized = text::normalize_to_lf(resolved);
+                let normalized = if !normalized.is_empty() && !normalized.ends_with('\n') {
+                    format!("{normalized}\n")
+                } else {
+                    normalized
+                };
+                after.push((
+                    region.clone(),
+                    RegionState {
+                        merge: RegionMerge {
+                            choice: Choice::Unresolved,
+                            edited: false,
+                            ai_resolved: true,
+                            output_lines: merge::line_count(&normalized),
+                        },
+                        text_len: normalized.len(),
+                    },
+                ));
+                new_text.push_str(&normalized);
+            } else {
+                after.push((region.clone(), state.clone()));
+                new_text.push_str(&output.text[offsets[index]..offsets[index + 1]]);
+            }
+        }
+        Ok(Some(self.apply_choice(offsets[first]..offsets[last + 1], new_text, MergeStep { at: first, before, after, explicit_final_eol: None })))
     }
 
 
@@ -2460,6 +2648,7 @@ mod tests {
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::C, Document::B]),
                 edited: false,
+                ai_resolved: false,
                 output_lines: 2
             }
         );
@@ -3344,6 +3533,7 @@ cc
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::B]),
                 edited: true,
+                ai_resolved: false,
                 output_lines: 1
             }
         );
@@ -3388,7 +3578,7 @@ cc
             panic!("expected an output change");
         };
         assert_eq!((update.at, update.removed), (1, 1));
-        assert_eq!(update.merge[0], RegionMerge { choice: Choice::Unresolved, edited: true, output_lines: 1 });
+        assert_eq!(update.merge[0], RegionMerge { choice: Choice::Unresolved, edited: true, ai_resolved: false, output_lines: 1 });
         assert_eq!(output_text(&session), "s\nmine\nt\n");
         assert_eq!(session.snapshot().comparison.regions, before.comparison.regions);
         assert_consistent(&session);
@@ -3409,6 +3599,7 @@ cc
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::B]),
                 edited: false,
+                ai_resolved: false,
                 output_lines: 0
             }
         );
@@ -3430,6 +3621,7 @@ cc
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::B]),
                 edited: true,
+                ai_resolved: false,
                 output_lines: 1
             }
         );
@@ -3478,6 +3670,7 @@ cc
             RegionMerge {
                 choice: Choice::Unresolved,
                 edited: true,
+                ai_resolved: false,
                 output_lines: 1
             }
         );

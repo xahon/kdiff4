@@ -61,6 +61,7 @@ impl Merge {
                 merge: RegionMerge {
                     choice,
                     edited: false,
+                    ai_resolved: false,
                     output_lines: line_count(&rendered),
                 },
                 text_len: rendered.len(),
@@ -82,12 +83,12 @@ impl Merge {
         self.states.iter().map(|state| state.merge.clone()).collect()
     }
 
-    /// Whether D differs from what auto-resolve builds: a region was edited by hand, or its choice is not the one auto-resolve makes for its status.
+    /// Whether D differs from what auto-resolve builds: a region was edited by hand or resolved by AI, or its choice is not the one auto-resolve makes for its status.
     pub fn has_user_work(&self) -> bool {
         self.regions
             .iter()
             .zip(&self.states)
-            .any(|(region, state)| state.merge.edited || state.merge.choice != auto_choice(&region.status))
+            .any(|(region, state)| state.merge.edited || state.merge.ai_resolved || state.merge.choice != auto_choice(&region.status))
     }
 
     pub fn unresolved_count(&self) -> usize {
@@ -177,7 +178,7 @@ impl Merge {
 /// A hand edit replacing `range` of `text`, the D text of an unedited region whose hunks are equal, with `inserted`. The region is split so each line the edit touches becomes an edited region of its own, spanning that line in every source; new lines beyond the touched ones get regions with no lines in the sources, and touched lines left without new text get regions with no text in D; the lines before and after stay as they were. `None` when the region doesn't qualify.
 pub fn split_stable(region: &Region, state: &RegionState, text: &str, range: Range<usize>, inserted: &str) -> Option<Vec<(Region, RegionState)>> {
     let count = line_count(text);
-    let qualifies = !is_difference(&region.status) && !state.merge.edited && region.rows.len() == count && region.hunks.iter().all(|hunk| hunk.len() == count);
+    let qualifies = !is_difference(&region.status) && !state.merge.edited && !state.merge.ai_resolved && region.rows.len() == count && region.hunks.iter().all(|hunk| hunk.len() == count);
     if !qualifies || range.start > range.end || range.end > text.len() {
         return None;
     }
@@ -205,6 +206,7 @@ pub fn split_stable(region: &Region, state: &RegionState, text: &str, range: Ran
     let unedited = |lines: usize| RegionMerge {
         choice: state.merge.choice.clone(),
         edited: false,
+        ai_resolved: false,
         output_lines: lines,
     };
     let mut pieces = Vec::with_capacity(3);
@@ -221,6 +223,7 @@ pub fn split_stable(region: &Region, state: &RegionState, text: &str, range: Ran
             RegionMerge {
                 choice: state.merge.choice.clone(),
                 edited: true,
+                ai_resolved: false,
                 output_lines: line_count(line),
             },
             line.len(),
@@ -235,7 +238,7 @@ pub fn split_stable(region: &Region, state: &RegionState, text: &str, range: Ran
 /// Whether `next` continues `previous` as one unedited region whose hunks are equal: both take a single hunk, so D holds the same text whichever one, and their hunks are adjacent in every source.
 pub fn joins_stable(previous: &(Region, RegionState), next: &(Region, RegionState)) -> bool {
     let stable = |(region, state): &(Region, RegionState)| {
-        !is_difference(&region.status) && !state.merge.edited && matches!(&state.merge.choice, Choice::Hunks(documents) if documents.len() == 1)
+        !is_difference(&region.status) && !state.merge.edited && !state.merge.ai_resolved && matches!(&state.merge.choice, Choice::Hunks(documents) if documents.len() == 1)
     };
     let adjacent = previous.0.hunks.len() == next.0.hunks.len() && previous.0.hunks.iter().zip(&next.0.hunks).all(|(left, right)| left.end == right.start);
     stable(previous) && stable(next) && previous.0.status == next.0.status && adjacent
@@ -248,6 +251,7 @@ pub fn join_stable(previous: &(Region, RegionState), next: &(Region, RegionState
     let merge = RegionMerge {
         choice: previous.1.merge.choice.clone(),
         edited: false,
+        ai_resolved: false,
         output_lines: previous.1.merge.output_lines + next.1.merge.output_lines,
     };
     (
@@ -447,6 +451,7 @@ mod tests {
                 merge: RegionMerge {
                     choice: Choice::Unresolved,
                     edited: true,
+                    ai_resolved: false,
                     output_lines: line_count(text),
                 },
                 text_len: text.len(),
@@ -543,6 +548,7 @@ mod tests {
                 merge: RegionMerge {
                     choice: Choice::Hunks(vec![Document::A]),
                     edited: false,
+                    ai_resolved: false,
                     output_lines: 3,
                 },
                 text_len: 9,
@@ -631,6 +637,7 @@ z"
                     merge: RegionMerge {
                         choice: Choice::Unresolved,
                         edited: true,
+                        ai_resolved: false,
                         output_lines: 1,
                     },
                     text_len,

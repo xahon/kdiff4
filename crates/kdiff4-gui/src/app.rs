@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use raw_window_handle::HasWindowHandle;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
-use kdiff4_protocol::{Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
+use kdiff4_protocol::{AiModel, AiState, AiStatus, Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
 
 use crate::{HandoffDocument, HandoffState, HandoffTab, LaunchEvent, OpenCompletion, OpenDocument, OpenRequest, RestartRequest};
 use crate::bottom_controls::{bottom_switch, conflict_label, difference_label, SwitchPopup};
@@ -40,7 +40,7 @@ use crate::source_header::{self, FileKind};
 use crate::start_menu::{ShortcutError, ShortcutInstall};
 use crate::text_view::{self, Caret};
 use crate::theme;
-use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SWITCH_SOURCE_HEADER_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, NEXT_CONFLICT_ALL_TABS_SHORTCUT, PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
+use crate::ui_commands::{self, Group, UiCommand, hint_with_shortcut, OPEN_SHORTCUT, OPEN_TAB_SHORTCUT, RELOAD_SHORTCUT, SAVE_SHORTCUT, SAVE_AS_SHORTCUT, UNDO_SHORTCUT, REDO_SHORTCUT, MARK_LINES_SHORTCUT, MARK_FUNCTION_SHORTCUT, APPLY_ALIGNMENTS_SHORTCUT, CLEAR_ALIGNMENTS_SHORTCUT, HEURISTICS_SHORTCUT, HEURISTICS_INSIDE_SHORTCUT, RESOLVE_WITH_AI_SHORTCUT, EXIT_SHORTCUT, CLOSE_TAB_SHORTCUT, CLOSE_TAB_ALT_SHORTCUT, REOPEN_TAB_SHORTCUT, LEFT_TAB_SHORTCUT, RIGHT_TAB_SHORTCUT, MOVE_TAB_LEFT_SHORTCUT, MOVE_TAB_RIGHT_SHORTCUT, NEXT_TAB_SHORTCUT, PREVIOUS_TAB_SHORTCUT, SWITCH_SOURCE_HEADER_SHORTCUT, SETTINGS_SHORTCUT, FIND_SHORTCUT, REPLACE_SHORTCUT, FIND_NEXT_SHORTCUT, FIND_PREVIOUS_SHORTCUT, NEXT_CONFLICT_ALL_TABS_SHORTCUT, PREVIOUS_CONFLICT_ALL_TABS_SHORTCUT, GO_TO_LINE_SHORTCUT, MINIMAP_SHORTCUT, IGNORE_WHITESPACE_SHORTCUT, INDEPENDENT_SCROLL_SHORTCUT, FOLD_SHORTCUT, UNFOLD_SHORTCUT, FOLD_ALL_SHORTCUT, UNFOLD_ALL_SHORTCUT, KEYBOARD_SHORTCUTS_SHORTCUT, COMMAND_PALETTE_SHORTCUT, CHOOSE_SHORTCUTS, NAVIGATION_SHORTCUTS, VOID_TOGGLE_LABEL, VOID_TOGGLE_HINT, MINIMAP_TOGGLE_LABEL, MINIMAP_TOGGLE_HINT, OVERVIEW_TOGGLE_LABEL, OVERVIEW_TOGGLE_HINT, IGNORE_WHITESPACE_TOGGLE_LABEL, IGNORE_WHITESPACE_TOGGLE_HINT, INDEPENDENT_SCROLL_TOGGLE_LABEL, INDEPENDENT_SCROLL_TOGGLE_HINT};
 use crate::heuristics_dialog::{self, HeuristicsAction, HeuristicsDialog};
 use crate::inset_dialog::{self, InsetAnswer};
 use crate::updater::{UpdateWindow, Updater};
@@ -100,8 +100,12 @@ enum Pending {
     ApplyAlignments,
     /// A request for the matches of the Heuristics Alignment window.
     HeuristicPropose,
-    /// The heuristic alignments sent, and the alignment they were limited to, to send again once the user confirms dropping D's work.
-    HeuristicApply(Vec<Vec<std::ops::Range<usize>>>, Option<u32>),
+    /// The heuristic alignments sent, the alignment they were limited to, and whether to auto-resolve remaining conflicts with AI after applying.
+    HeuristicApply(Vec<Vec<std::ops::Range<usize>>>, Option<u32>, bool),
+    /// Local AI resolving one region (`Some`) or all unresolved conflicts (`None`).
+    AiResolve(Option<usize>),
+    /// Local AI load/unload/status query.
+    AiControl,
     /// A request for the fold ranges of the documents.
     FoldRanges,
     /// A request for the syntax highlight spans of the documents.
@@ -333,6 +337,8 @@ pub struct KdiffApp {
     conflict_wrap_armed: Option<bool>,
     /// Animated contrast popup near the caret shown for F7/Shift+F7 boundary notices.
     conflict_popup: Option<ConflictPopup>,
+    /// Shared lifecycle state of the local AI runtime and model in VRAM.
+    ai_status: AiStatus,
 }
 
 impl DocumentTab {
@@ -537,6 +543,7 @@ impl KdiffApp {
             messages_open: false,
             conflict_wrap_armed: None,
             conflict_popup: None,
+            ai_status: AiStatus::default(),
         };
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
         app.apply_view(ctx, &view);
@@ -1633,7 +1640,7 @@ Shortcut: {}", link.display()),
     }
 
     fn handle_message(&mut self, ctx: &egui::Context, message: HostMessage) {
-        if !matches!(message, HostMessage::Event(Event::Progress(_) | Event::CharDiffs(_))) {
+        if !matches!(message, HostMessage::Event(Event::Progress(_) | Event::CharDiffs(_) | Event::AiStatus(_))) {
             self.tab.panes.find.stale = true;
         }
         match message {
@@ -1753,6 +1760,16 @@ Shortcut: {}", link.display()),
                 let asked = proposal.cause.as_ref().is_some_and(|cause| self.tab.pending.get(cause) == Some(&Pending::HeuristicPropose));
                 if asked && let Some(dialog) = self.tab.heuristics.as_mut() {
                     dialog.set_proposal(proposal);
+                }
+            }
+            HostMessage::Event(Event::AiStatus(status)) => {
+                let previous_error = self.ai_status.error.clone();
+                let new_error = status.error.clone();
+                self.ai_status = status;
+                if let Some(error) = new_error
+                    && previous_error.as_deref() != Some(error.as_str())
+                {
+                    self.report_error(format!("Local AI: {error}"));
                 }
             }
             HostMessage::Event(Event::FoldRanges(found)) => {
@@ -2010,9 +2027,18 @@ Shortcut: {}", link.display()),
                             is_error: false,
                         }
                     }),
-                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights | Pending::Scopes | Pending::Cancel => {
+                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights | Pending::Scopes | Pending::Cancel | Pending::AiControl => {
                         kept = true;
                         self.tab.status.take()
+                    }
+                    Pending::AiResolve(region) => {
+                        if let Some(region) = region {
+                            self.focus_output_region(region);
+                        }
+                        self.tab.mirror.as_ref().map(|mirror| Status {
+                            text: format!("AI resolved. {}", mirror.difference_summary()),
+                            is_error: false,
+                        })
                     }
                     Pending::Navigate(to) => Some(Status {
                         text: format!("No {}", navigation_noun(to)),
@@ -2035,10 +2061,19 @@ Shortcut: {}", link.display()),
                         text: format!("Reloaded. {}", mirror.difference_summary()),
                         is_error: false,
                     }),
-                    Pending::ApplyAlignments | Pending::HeuristicApply(..) => self.tab.mirror.as_ref().map(|mirror| Status {
+                    Pending::ApplyAlignments => self.tab.mirror.as_ref().map(|mirror| Status {
                         text: format!("Alignments applied. {}", mirror.difference_summary()),
                         is_error: false,
                     }),
+                    Pending::HeuristicApply(_, _, auto_resolve_ai) => {
+                        if auto_resolve_ai {
+                            self.resolve_all_conflicts_with_ai();
+                        }
+                        self.tab.mirror.as_ref().map(|mirror| Status {
+                            text: format!("Alignments applied. {}", mirror.difference_summary()),
+                            is_error: false,
+                        })
+                    }
                 };
                 if !kept && let Some(status) = self.tab.status.clone() {
                     self.log_message(&status.text, status.is_error);
@@ -2133,12 +2168,14 @@ Shortcut: {}", link.display()),
                 Some(dialog) => dialog.set_error(error.message),
                 None => self.report_error(format!("Cannot find heuristic alignments: {}", error.message)),
             },
-            Pending::HeuristicApply(alignments, within) if error.kind == ErrorKind::NeedsConfirmation => {
+            Pending::HeuristicApply(alignments, within, auto_resolve_ai) if error.kind == ErrorKind::NeedsConfirmation => {
                 if open_dialog::confirm_apply_alignments() {
-                    self.send(Command::ApplyHeuristicAlignments { alignments: alignments.clone(), confirmed: true, within }, Pending::HeuristicApply(alignments, within));
+                    self.send(Command::ApplyHeuristicAlignments { alignments: alignments.clone(), confirmed: true, within }, Pending::HeuristicApply(alignments, within, auto_resolve_ai));
                 }
             }
             Pending::HeuristicApply(..) => self.report_error(format!("Cannot apply the heuristic alignments: {}", error.message)),
+            Pending::AiResolve(_) => self.report_error(format!("AI resolution failed: {}", error.message)),
+            Pending::AiControl => self.report_error(format!("Local AI error: {}", error.message)),
         }
     }
 
@@ -2569,6 +2606,7 @@ Shortcut: {}", link.display()),
             PaneAction::Undo => self.undo_redo(ctx, Command::Undo),
             PaneAction::Redo => self.undo_redo(ctx, Command::Redo),
             PaneAction::Choose(region, document) => self.choose_in(region, document),
+            PaneAction::ResolveWithAi(region) => self.resolve_region_with_ai(region),
             PaneAction::ToggleFold(document, line) => self.toggle_fold(document, line),
             PaneAction::JumpToLine { document, line, top_rows } => {
                 self.tab.panes.strip_focused = false;
@@ -3196,6 +3234,7 @@ Shortcut: {}", link.display()),
             language: dialog.language().to_string(),
             options: dialog.options.clone(),
             within: dialog.within(),
+            model: self.view().ai_model,
         };
         self.send(command, Pending::HeuristicPropose);
     }
@@ -3210,6 +3249,7 @@ Shortcut: {}", link.display()),
             action = Some(HeuristicsAction::Cancel);
         }
         let Some(action) = action else { return };
+        let use_ai = dialog.options.use_ai;
         self.config.heuristics = dialog.options.clone();
         let within = dialog.within();
         self.save_config(false);
@@ -3217,15 +3257,80 @@ Shortcut: {}", link.display()),
             HeuristicsAction::Find => self.find_heuristic_matches(),
             HeuristicsAction::Align(alignments) => {
                 self.tab.heuristics = None;
-                self.apply_heuristics(alignments, within);
+                self.apply_heuristics(alignments, within, use_ai);
             }
             HeuristicsAction::Cancel => self.tab.heuristics = None,
         }
     }
 
 
-    fn apply_heuristics(&mut self, alignments: Vec<Vec<std::ops::Range<usize>>>, within: Option<u32>) {
-        self.send(Command::ApplyHeuristicAlignments { alignments: alignments.clone(), confirmed: false, within }, Pending::HeuristicApply(alignments, within));
+    fn apply_heuristics(&mut self, alignments: Vec<Vec<std::ops::Range<usize>>>, within: Option<u32>, use_ai: bool) {
+        self.send(Command::ApplyHeuristicAlignments { alignments: alignments.clone(), confirmed: false, within }, Pending::HeuristicApply(alignments, within, use_ai));
+    }
+
+
+    fn toggle_ai(&mut self) {
+        match self.ai_status.state {
+            AiState::Unloaded => {
+                let model = self.view().ai_model;
+                self.send(Command::LoadAi { model }, Pending::AiControl);
+            }
+            AiState::Loading { .. } | AiState::Loaded { .. } => {
+                self.send(Command::UnloadAi, Pending::AiControl);
+            }
+        }
+    }
+
+
+    fn select_ai_model(&mut self, model: AiModel) {
+        if self.config.view.ai_model == model {
+            return;
+        }
+        self.config.view.ai_model = model;
+        if let Some(applied) = self.applied_view.as_mut() {
+            applied.ai_model = model;
+        }
+        self.save_config(false);
+        if matches!(self.ai_status.state, AiState::Loading { .. } | AiState::Loaded { .. }) {
+            self.send(Command::LoadAi { model }, Pending::AiControl);
+        }
+    }
+
+
+    fn resolve_current_with_ai(&mut self) {
+        if !self.is_merge() {
+            return;
+        }
+        let Some(region) = self.caret_region().or_else(|| self.tab.mirror.as_ref().and_then(Mirror::current_region)) else {
+            self.report_error("The caret is not in a region".to_string());
+            return;
+        };
+        self.resolve_region_with_ai(region);
+    }
+
+
+    fn resolve_region_with_ai(&mut self, region: usize) {
+        self.dismiss_conflict_wrap();
+        let Some(base) = self.tab.mirror.as_ref().and_then(Mirror::choice_base) else { return };
+        let language = self.tab.language.current().name().to_string();
+        let model = self.view().ai_model;
+        self.send(Command::ResolveConflictWithAi { base, region, language, model }, Pending::AiResolve(Some(region)));
+    }
+
+
+    fn resolve_all_conflicts_with_ai(&mut self) {
+        if !self.is_merge() {
+            return;
+        }
+        let Some(mirror) = self.tab.mirror.as_ref() else { return };
+        if mirror.unresolved_count() == 0 {
+            self.report_info("No unresolved conflicts left");
+            return;
+        }
+        let Some(base) = mirror.choice_base() else { return };
+        let language = self.tab.language.current().name().to_string();
+        let model = self.view().ai_model;
+        self.send(Command::ResolveAllConflictsWithAi { base, language, model }, Pending::AiResolve(None));
     }
 
     fn clear_alignments(&mut self) {
@@ -3295,6 +3400,9 @@ Shortcut: {}", link.display()),
                 } else if ctx.input_mut(|input| input.consume_shortcut(shortcut)) {
                     self.choose_current(document.clone());
                 }
+            }
+            if self.is_merge() && ctx.input_mut(|input| input.consume_shortcut(&RESOLVE_WITH_AI_SHORTCUT)) {
+                self.resolve_current_with_ai();
             }
             if self.tab.mirror.is_some() {
                 for (to, _, shortcut, alternate) in NAVIGATION_SHORTCUTS.iter() {
@@ -3456,6 +3564,10 @@ Shortcut: {}", link.display()),
 
     fn show_menu(&mut self, ui: &mut egui::Ui) {
         let c_choosable = self.choosable().contains(&Document::C);
+        let mut toggle_ai = false;
+        let mut pick_model = None;
+        let ai_model = self.view().ai_model;
+        let ai_status = self.ai_status.clone();
         egui::Panel::top("menu_bar").show_separator_line(false).show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 for menu in Group::MENUS {
@@ -3470,8 +3582,23 @@ Shortcut: {}", link.display()),
                         }
                     });
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (clicked, chosen) = show_ai_toggle_button(ui, ai_model, &ai_status);
+                    if clicked {
+                        toggle_ai = true;
+                    }
+                    pick_model = chosen;
+                });
             });
         });
+        if matches!(ai_status.state, AiState::Loading { .. }) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if let Some(model) = pick_model {
+            self.select_ai_model(model);
+        } else if toggle_ai {
+            self.toggle_ai();
+        }
     }
 
     /// One menu item, built from the command's info and state: a checkbox for a toggle, otherwise a button with its shortcuts.
@@ -3543,6 +3670,12 @@ Shortcut: {}", link.display()),
             UiCommand::ReopenTab => state.enabled = !self.closed_tabs.is_empty() && !self.tab_switch_blocked(),
             UiCommand::Undo | UiCommand::Redo => state.enabled = is_merge,
             UiCommand::ChooseHere(document) | UiCommand::ChooseEverywhere(document) | UiCommand::ChooseForUnresolved(document) => state.enabled = self.choosable().contains(&document),
+            UiCommand::ResolveWithAi => state.enabled = is_merge,
+            UiCommand::ResolveAllWithAi => state.enabled = is_merge && self.tab.mirror.as_ref().is_some_and(|mirror| mirror.unresolved_count() > 0),
+            UiCommand::ToggleAi => {
+                state.enabled = true;
+                state.checked = Some(!matches!(self.ai_status.state, AiState::Unloaded));
+            }
             UiCommand::ApplyAlignments => {
                 state.enabled = self.tab.mirror.as_ref().is_some_and(|mirror| mirror.alignments().changed);
                 state.disabled_hint = Some("The marks give the alignments already applied");
@@ -3608,6 +3741,9 @@ Shortcut: {}", link.display()),
             UiCommand::ChooseHere(document) => self.choose_current(document),
             UiCommand::ChooseEverywhere(document) => self.choose_everywhere(document),
             UiCommand::ChooseForUnresolved(document) => self.choose_for_unresolved(document),
+            UiCommand::ResolveWithAi => self.resolve_current_with_ai(),
+            UiCommand::ResolveAllWithAi => self.resolve_all_conflicts_with_ai(),
+            UiCommand::ToggleAi => self.toggle_ai(),
             UiCommand::Navigate(to) => self.navigate(to),
             UiCommand::PreviousConflictAcrossTabs => self.navigate_conflict_across_tabs(ctx, false),
             UiCommand::NextConflictAcrossTabs => self.navigate_conflict_across_tabs(ctx, true),
@@ -4421,6 +4557,7 @@ fn command_job_kind(command: &Command) -> Option<JobKind> {
         Command::LoadSource { .. } | Command::Reload { .. } => Some(JobKind::Reload),
         Command::SetComparisonOptions(_) | Command::ApplyAlignments { .. } | Command::ApplyHeuristicAlignments { .. } => Some(JobKind::Compare),
         Command::ProposeHeuristicAlignments { .. } => Some(JobKind::Heuristics),
+        Command::ResolveConflictWithAi { .. } | Command::ResolveAllConflictsWithAi { .. } => Some(JobKind::AiResolve),
         Command::FindFoldRanges { .. } => Some(JobKind::FoldRanges),
         Command::FindSyntaxHighlights { .. } => Some(JobKind::SyntaxHighlights),
         Command::FindScopes { .. } => Some(JobKind::Scopes),
@@ -4441,7 +4578,87 @@ fn job_label(kind: JobKind, canceling: bool) -> &'static str {
         JobKind::FoldRanges => "Finding folds…",
         JobKind::SyntaxHighlights => "Highlighting…",
         JobKind::Scopes => "Finding scopes…",
+        JobKind::AiResolve => "Resolving with AI…",
     }
+}
+
+
+fn ai_indicator_color(state: &AiState, dark: bool) -> egui::Color32 {
+    match (state, dark) {
+        (AiState::Unloaded, false) => egui::Color32::from_rgb(0xD9, 0x38, 0x38),
+        (AiState::Unloaded, true) => egui::Color32::from_rgb(0xEF, 0x53, 0x50),
+        (AiState::Loading { .. }, false) => egui::Color32::from_rgb(0xE6, 0x8A, 0x00),
+        (AiState::Loading { .. }, true) => egui::Color32::from_rgb(0xFF, 0xA7, 0x26),
+        (AiState::Loaded { .. }, false) => egui::Color32::from_rgb(0x2E, 0x9E, 0x47),
+        (AiState::Loaded { .. }, true) => egui::Color32::from_rgb(0x4C, 0xAF, 0x50),
+    }
+}
+
+
+fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
+    match &status.state {
+        AiState::Unloaded => match status.error.as_deref() {
+            Some(error) => format!("Local AI unloaded ({error}). Click to retry loading {} into VRAM. Right-click to switch model.", model.short_label()),
+            None => format!("Local AI unloaded. Click to load {} into VRAM. Right-click to switch model.", model.short_label()),
+        },
+        AiState::Loading { model: loading, phase, done, total } if *total > 0 => {
+            let pct = (*done as f64 * 100.0 / *total as f64).clamp(0.0, 100.0);
+            format!("{phase} ({:.0}%, {}) — click to cancel", pct, loading.short_label())
+        }
+        AiState::Loading { model: loading, phase, .. } => format!("{phase} ({}) — click to cancel", loading.short_label()),
+        AiState::Loaded { model: loaded } => format!("Local AI loaded in VRAM ({}). Click to unload. Right-click to switch model.", loaded.short_label()),
+    }
+}
+
+
+/// Draws the top-right menu-bar AI toggle button with its tri-state circular indicator (red/orange/green) and right-click 14B/7B switcher.
+fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -> (bool, Option<AiModel>) {
+    let label = format!("AI {}", model.short_label());
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(label, font_id, ui.visuals().text_color());
+    let dot_diameter = 8.0;
+    let gap = 5.0;
+    let padding = egui::vec2(7.0, 2.0);
+    let size = egui::vec2(padding.x * 2.0 + dot_diameter + gap + galley.size().x, (galley.size().y + padding.y * 2.0).max(18.0));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        let fill = if response.hovered() || response.is_pointer_button_down_on() {
+            visuals.bg_fill
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if response.hovered() {
+            visuals.bg_stroke
+        } else {
+            egui::Stroke::NONE
+        };
+        ui.painter().rect(rect, visuals.corner_radius, fill, stroke, egui::StrokeKind::Inside);
+        let dot_center = egui::pos2(rect.left() + padding.x + dot_diameter / 2.0, rect.center().y);
+        let dot_color = ai_indicator_color(&status.state, ui.visuals().dark_mode);
+        ui.painter().circle_filled(dot_center, dot_diameter / 2.0, dot_color);
+        ui.painter().circle_stroke(dot_center, dot_diameter / 2.0, egui::Stroke::new(0.75, ui.visuals().text_color().gamma_multiply(0.35)));
+        let text_pos = egui::pos2(rect.left() + padding.x + dot_diameter + gap, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(text_pos, galley, visuals.text_color());
+    }
+    let mut picked = None;
+    response.context_menu(|ui| {
+        ui.label(RichText::new("Local AI model").strong());
+        ui.separator();
+        for option in AiModel::ALL {
+            let text = if option == AiModel::Qwen14B {
+                format!("{} (default)", option.display_name())
+            } else {
+                option.display_name().to_string()
+            };
+            if ui.selectable_label(model == option, text).clicked() {
+                picked = Some(option);
+                ui.close();
+            }
+        }
+    });
+    let clicked = response.on_hover_text(ai_status_tooltip(model, status)).clicked();
+    (clicked, picked)
 }
 
 
@@ -4735,11 +4952,13 @@ mod tests {
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::B]),
                 edited: false,
+                ai_resolved: false,
                 output_lines: 1,
             },
             RegionMerge {
                 choice: Choice::Hunks(vec![Document::A]),
                 edited: false,
+                ai_resolved: false,
                 output_lines: 1,
             },
         ];
@@ -6816,6 +7035,7 @@ mod tests {
                     merge: vec![kdiff4_protocol::RegionMerge {
                         choice: kdiff4_protocol::Choice::Hunks(vec![Document::B]),
                         edited: false,
+                        ai_resolved: false,
                         output_lines: 1,
                     }],
                 },
@@ -6925,7 +7145,7 @@ mod tests {
             signature_similarity: 90,
             ..HeuristicOptions::default()
         };
-        assert_eq!(sent(app, host), [Command::ProposeHeuristicAlignments { language, options, within: None }]);
+        assert_eq!(sent(app, host), [Command::ProposeHeuristicAlignments { language, options, within: None, model: AiModel::default() }]);
     }
 
     fn applied(document: Document, number: u32, lines: std::ops::Range<usize>) -> kdiff4_protocol::AlignmentMark {
@@ -6968,13 +7188,13 @@ mod tests {
         caret_at(&mut app, Document::B, 4);
         press(&mut app, &ctx, Key::J, Modifiers::COMMAND.plus(Modifiers::ALT));
         assert_eq!(app.tab.heuristics.as_ref().and_then(|dialog| dialog.within()), Some(2));
-        app.apply_heuristics(vec![vec![2..3, 3..4]], Some(2));
+        app.apply_heuristics(vec![vec![2..3, 3..4]], Some(2), false);
         let language = app.tab.language.current().name().to_string();
         let options = HeuristicOptions::default();
         assert_eq!(
             sent(app, host),
             [
-                Command::ProposeHeuristicAlignments { language, options, within: Some(2) },
+                Command::ProposeHeuristicAlignments { language, options, within: Some(2), model: AiModel::default() },
                 Command::ApplyHeuristicAlignments { alignments: vec![vec![2..3, 3..4]], confirmed: false, within: Some(2) }
             ]
         );
@@ -7196,6 +7416,7 @@ mod tests {
                     merge: vec![RegionMerge {
                         choice: Choice::Hunks(vec![Document::B, Document::A]),
                         edited: false,
+                        ai_resolved: false,
                         output_lines: 2,
                     }],
                 },
@@ -7228,6 +7449,7 @@ mod tests {
             merge: vec![RegionMerge {
                 choice: Choice::Unresolved,
                 edited: false,
+                ai_resolved: false,
                 output_lines: 0,
             }],
         };
@@ -7876,7 +8098,7 @@ mod tests {
         let mut snapshot = resolved_snapshot();
         let region = snapshot.comparison.regions[0].clone();
         let resolved = snapshot.merge[0].clone();
-        let unresolved = RegionMerge { choice: Choice::Unresolved, edited: false, output_lines: 0 };
+        let unresolved = RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: false, output_lines: 0 };
         snapshot.merge[0] = unresolved.clone();
         snapshot.output.as_mut().unwrap().text = "x\n".to_string();
         app.tab.mirror = Some(Mirror::from_snapshot(snapshot, false));
@@ -8154,7 +8376,7 @@ mod tests {
     fn app_on_a_conflict_marker() -> (KdiffApp, kdiff4_protocol::HostEndpoint, egui::Context) {
         let (mut app, host, ctx) = app_with_session();
         let mut snapshot = resolved_snapshot();
-        snapshot.merge[0] = kdiff4_protocol::RegionMerge { choice: kdiff4_protocol::Choice::Unresolved, edited: false, output_lines: 0 };
+        snapshot.merge[0] = kdiff4_protocol::RegionMerge { choice: kdiff4_protocol::Choice::Unresolved, edited: false, ai_resolved: false, output_lines: 0 };
         snapshot.output.as_mut().unwrap().text = "x\n".to_string();
         app.tab.mirror = Some(Mirror::from_snapshot(snapshot, false));
         app.tab.panes.set_caret(Document::D, Cursor::at(at(0, 0)), Some(0));

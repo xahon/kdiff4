@@ -25,17 +25,26 @@ pub struct Aligned {
 }
 
 
+pub type AiPairer<'a> = dyn Fn(&[Entity], &[bool], &[Entity], &[bool]) -> Vec<(usize, usize, MatchStage)> + 'a;
+
+
 /// Pairs the entities of 2 or 3 documents, then the children of every pair that has an entity in each document, and so on. The list is depth-first: a pair comes right before its children, and the pairs of each level are ordered by position in the first document. See `align_level` for how a level is paired. Of the blocks among the children of one pair, only the largest set that is in the same order in every document stays.
 pub fn align(documents: &[Vec<Entity>], options: &HeuristicOptions) -> Vec<Aligned> {
+    align_with_ai(documents, options, None)
+}
+
+
+/// Like `align`, optionally calling `ai_pair` on entities left unmatched after the deterministic stages.
+pub fn align_with_ai(documents: &[Vec<Entity>], options: &HeuristicOptions, ai_pair: Option<&AiPairer<'_>>) -> Vec<Aligned> {
     let levels: Vec<&[Entity]> = documents.iter().map(Vec::as_slice).collect();
     let mut result = Vec::new();
-    descend(&levels, options, None, &mut result);
+    descend(&levels, options, ai_pair, None, &mut result);
     result
 }
 
 
-fn descend(levels: &[&[Entity]], options: &HeuristicOptions, parent: Option<usize>, result: &mut Vec<Aligned>) {
-    let aligned = in_order(align_level(levels, options));
+fn descend(levels: &[&[Entity]], options: &HeuristicOptions, ai_pair: Option<&AiPairer<'_>>, parent: Option<usize>, result: &mut Vec<Aligned>) {
+    let aligned = in_order(align_level(levels, options, ai_pair));
     for entry in aligned {
         let index = result.len();
         let children: Option<Vec<&[Entity]>> = entry
@@ -46,7 +55,7 @@ fn descend(levels: &[&[Entity]], options: &HeuristicOptions, parent: Option<usiz
             .collect();
         result.push(Aligned { parent, ..entry });
         if let Some(children) = children {
-            descend(&children, options, Some(index), result);
+            descend(&children, options, ai_pair, Some(index), result);
         }
     }
 }
@@ -77,19 +86,19 @@ fn in_order(aligned: Vec<Aligned>) -> Vec<Aligned> {
 
 
 /// Pairs the entities of 2 or 3 documents, ordered by position in the first document. In 3 documents an entity found in all of them pairs through the first one; an entity one document lacks is aligned at an anchor between its neighbors when `options` allow it and the neighbors are neighbors in that document too.
-fn align_level(documents: &[&[Entity]], options: &HeuristicOptions) -> Vec<Aligned> {
+fn align_level(documents: &[&[Entity]], options: &HeuristicOptions, ai_pair: Option<&AiPairer<'_>>) -> Vec<Aligned> {
     let every = |entities: &[Entity]| vec![true; entities.len()];
     let mut found: Vec<(Vec<Option<usize>>, MatchStage)> = match documents {
-        [a, b] => pair(a, &every(a), b, &every(b), options)
+        [a, b] => pair(a, &every(a), b, &every(b), options, ai_pair)
             .into_iter()
             .map(|(first, second, stage)| (vec![Some(first), Some(second)], stage))
             .collect(),
         [a, b, c] => {
-            let ab: HashMap<usize, (usize, MatchStage)> = pair(a, &every(a), b, &every(b), options)
+            let ab: HashMap<usize, (usize, MatchStage)> = pair(a, &every(a), b, &every(b), options, ai_pair)
                 .into_iter()
                 .map(|(first, second, stage)| (first, (second, stage)))
                 .collect();
-            let ac: HashMap<usize, (usize, MatchStage)> = pair(a, &every(a), c, &every(c), options)
+            let ac: HashMap<usize, (usize, MatchStage)> = pair(a, &every(a), c, &every(c), options, ai_pair)
                 .into_iter()
                 .map(|(first, second, stage)| (first, (second, stage)))
                 .collect();
@@ -112,7 +121,7 @@ fn align_level(documents: &[&[Entity]], options: &HeuristicOptions) -> Vec<Align
                     free_c[index] = false;
                 }
             }
-            found.extend(pair(b, &free_b, c, &free_c, options).into_iter().map(|(b_index, c_index, stage)| (vec![None, Some(b_index), Some(c_index)], stage)));
+            found.extend(pair(b, &free_b, c, &free_c, options, ai_pair).into_iter().map(|(b_index, c_index, stage)| (vec![None, Some(b_index), Some(c_index)], stage)));
             found
         }
         _ => Vec::new(),
@@ -190,6 +199,7 @@ fn rank(stage: &MatchStage) -> u8 {
         MatchStage::Signature => 0,
         MatchStage::Name => 1,
         MatchStage::Similar { .. } => 2,
+        MatchStage::Ai => 3,
     }
 }
 
@@ -206,8 +216,8 @@ fn weakest(first: &MatchStage, second: &MatchStage) -> MatchStage {
 }
 
 
-/// Pairs the free entities of two documents: equal signatures first, then names that are unique among what is left, then similar signatures with similar bodies. Each stage pairs only what is unambiguous, and overloads pair by their signature alone unless `options` take the leftover one.
-fn pair(a: &[Entity], free_a: &[bool], b: &[Entity], free_b: &[bool], options: &HeuristicOptions) -> Vec<(usize, usize, MatchStage)> {
+/// Pairs the free entities of two documents: equal signatures first, then names that are unique among what is left, then similar signatures with similar bodies, and optionally local AI for what remains. Each stage pairs only what is unambiguous, and overloads pair by their signature alone unless `options` take the leftover one.
+fn pair(a: &[Entity], free_a: &[bool], b: &[Entity], free_b: &[bool], options: &HeuristicOptions, ai_pair: Option<&AiPairer<'_>>) -> Vec<(usize, usize, MatchStage)> {
     let mut free_a = free_a.to_vec();
     let mut free_b = free_b.to_vec();
     let mut pairs = Vec::new();
@@ -286,7 +296,12 @@ fn pair(a: &[Entity], free_a: &[bool], b: &[Entity], free_b: &[bool], options: &
                 )
             })
             .collect();
+        take(&similar, &mut free_a, &mut free_b);
         pairs.extend(similar);
+    }
+    if let Some(ai_pair) = ai_pair {
+        let ai_pairs = ai_pair(a, &free_a, b, &free_b);
+        pairs.extend(ai_pairs);
     }
     pairs.sort_by_key(|pair| pair.0.clone());
     pairs
