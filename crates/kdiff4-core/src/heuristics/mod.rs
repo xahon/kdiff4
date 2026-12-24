@@ -1,7 +1,7 @@
 //! Heuristics Alignment: finds the functions, methods, types and blocks of the source documents and pairs them across the documents, so they can be aligned as manual alignments.
 
 pub(crate) mod extract;
-mod matching;
+pub(crate) mod matching;
 
 use std::ops::Range;
 
@@ -38,6 +38,16 @@ pub fn propose(language: &str, documents: &[DocumentLines<'_>], options: &Heuris
 }
 
 
+/// An error if the extractor of `options` can't parse `language`.
+pub(crate) fn check_language(options: &HeuristicOptions, language: &str) -> Result<(), CoreError> {
+    if extract::supports(options.extractor.clone(), language) {
+        Ok(())
+    } else {
+        Err(CoreError::UnsupportedLanguage { language: language.to_string() })
+    }
+}
+
+
 /// Like `propose`, reusing pre-parsed tree-sitter syntax trees from `trees` when provided for matching indices.
 pub(crate) fn propose_with_trees(
     language: &str,
@@ -59,9 +69,7 @@ pub(crate) fn propose_with_trees_and_ai(
     within: Option<&[Range<usize>]>,
     ai_pair: Option<&matching::AiPairer<'_>>,
 ) -> Result<(Vec<Proposed>, Vec<usize>), CoreError> {
-    if !extract::supports(options.extractor.clone(), language) {
-        return Err(CoreError::UnsupportedLanguage { language: language.to_string() });
-    }
+    check_language(options, language)?;
     let kinds: Vec<EntityKind> = [
         (options.functions, EntityKind::Function),
         (options.methods, EntityKind::Method),

@@ -500,6 +500,9 @@ pub struct HeuristicProposal {
     pub found: Vec<usize>,
     /// Matches left out because they collide with a mark the user made.
     pub blocked: usize,
+    /// Why AI did not pair everything it was asked to. The matches found without it are still there.
+    #[serde(default)]
+    pub ai_notice: Option<String>,
 }
 
 /// Where a navigate command moves the current region. A difference is a region whose hunks are not all equal (or that D hand-edits or leaves unresolved); a conflict is one that needs a decision before auto-resolve can merge it, whether or not D has resolved it since, or any other region left unresolved in D.

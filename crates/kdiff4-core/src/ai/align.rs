@@ -1,11 +1,12 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 use kdiff4_protocol::MatchStage;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::AiService;
+use super::{AiError, AiService};
 use crate::heuristics::extract::Entity;
 
 const MAX_UNMATCHED_PER_SIDE: usize = 40;
@@ -26,28 +27,68 @@ struct PairEntry {
 }
 
 
-/// Uses the local AI model to pair remaining free entities of the same `EntityKind` across two documents.
-pub(crate) fn pair_unmatched_entities(
-    ai: &AiService,
-    endpoint: &str,
-    language: &str,
-    left: &[Entity],
-    free_left: &[bool],
-    right: &[Entity],
-    free_right: &[bool],
-    cancel: &AtomicBool,
-) -> Vec<(usize, usize, MatchStage)> {
-    let left_indices: Vec<usize> = left.iter().enumerate().filter(|(index, _)| free_left.get(*index).copied().unwrap_or(false)).map(|(index, _)| index).take(MAX_UNMATCHED_PER_SIDE).collect();
-    let right_indices: Vec<usize> = right.iter().enumerate().filter(|(index, _)| free_right.get(*index).copied().unwrap_or(false)).map(|(index, _)| index).take(MAX_UNMATCHED_PER_SIDE).collect();
-    if left_indices.is_empty() || right_indices.is_empty() {
-        return Vec::new();
+/// Pairs the entities the other stages leave unmatched with the local AI model, and remembers what it could not do.
+pub(crate) struct AiPairing<'a> {
+    ai: &'a AiService,
+    endpoint: &'a str,
+    language: &'a str,
+    cancel: &'a AtomicBool,
+    failure: RefCell<Option<AiError>>,
+    left_out: Cell<usize>,
+}
+
+
+impl<'a> AiPairing<'a> {
+    pub(crate) fn new(ai: &'a AiService, endpoint: &'a str, language: &'a str, cancel: &'a AtomicBool) -> AiPairing<'a> {
+        AiPairing { ai, endpoint, language, cancel, failure: RefCell::new(None), left_out: Cell::new(0) }
     }
-    let has_shared_kind = left_indices.iter().any(|li| right_indices.iter().any(|ri| left[*li].kind == right[*ri].kind));
-    if !has_shared_kind {
-        return Vec::new();
+
+    /// Pairs free entities of the same `EntityKind` across two documents. After a failure that would repeat, the model is not asked again.
+    pub(crate) fn pair(&self, left: &[Entity], free_left: &[bool], right: &[Entity], free_right: &[bool]) -> Vec<(usize, usize, MatchStage)> {
+        if matches!(*self.failure.borrow(), Some(AiError::Unavailable(_) | AiError::DownloadNeeded(_) | AiError::Canceled)) {
+            return Vec::new();
+        }
+        let left_indices = self.candidates(left, free_left, right, free_right);
+        let right_indices = self.candidates(right, free_right, left, free_left);
+        if left_indices.is_empty() || right_indices.is_empty() {
+            return Vec::new();
+        }
+        let user = build_prompt(self.language, left, &left_indices, right, &right_indices);
+        let answer = self
+            .ai
+            .chat_json(self.endpoint, SYSTEM_PROMPT, &user, "entity_alignment", pairs_schema(), self.cancel)
+            .and_then(|raw| validate_pairs(&raw, left, free_left, right, free_right));
+        answer.unwrap_or_else(|error| {
+            log::warn!("ai align: {error}");
+            *self.failure.borrow_mut() = Some(error);
+            Vec::new()
+        })
     }
-    let user = build_prompt(language, left, &left_indices, right, &right_indices);
-    let schema = json!({
+
+    /// The free entities that have a free entity of their kind on the other side, at most `MAX_UNMATCHED_PER_SIDE`.
+    fn candidates(&self, own: &[Entity], free_own: &[bool], other: &[Entity], free_other: &[bool]) -> Vec<usize> {
+        let is_free = |free: &[bool], index: usize| free.get(index).copied().unwrap_or(false);
+        let mut found: Vec<usize> = (0..own.len())
+            .filter(|index| is_free(free_own, *index) && other.iter().enumerate().any(|(other_index, entity)| is_free(free_other, other_index) && entity.kind == own[*index].kind))
+            .collect();
+        self.left_out.set(self.left_out.get() + found.len().saturating_sub(MAX_UNMATCHED_PER_SIDE));
+        found.truncate(MAX_UNMATCHED_PER_SIDE);
+        found
+    }
+
+    /// What the user should know about the pairs AI did not find.
+    pub(crate) fn notice(&self) -> Option<String> {
+        if let Some(error) = self.failure.borrow().as_ref() {
+            return Some(format!("AI did not check every entity: {error}"));
+        }
+        let left_out = self.left_out.get();
+        (left_out > 0).then(|| format!("AI did not check {left_out} entities: it is asked about at most {MAX_UNMATCHED_PER_SIDE} at a time."))
+    }
+}
+
+
+fn pairs_schema() -> Value {
+    json!({
         "type": "object",
         "properties": {
             "pairs": {
@@ -65,15 +106,7 @@ pub(crate) fn pair_unmatched_entities(
         },
         "required": ["pairs"],
         "additionalProperties": false
-    });
-    let raw = match ai.chat_json(endpoint, SYSTEM_PROMPT, &user, "entity_alignment", schema, cancel) {
-        Ok(content) => content,
-        Err(error) => {
-            log::warn!("ai align: request failed: {error}");
-            return Vec::new();
-        }
-    };
-    validate_pairs(&raw, left, free_left, right, free_right)
+    })
 }
 
 
@@ -107,15 +140,9 @@ fn format_entity(out: &mut String, index: usize, entity: &Entity) {
 
 
 /// Strictly validates AI-returned pairs: in bounds, both still free, identical `EntityKind`, and 1-to-1.
-pub(crate) fn validate_pairs(raw: &str, left: &[Entity], free_left: &[bool], right: &[Entity], free_right: &[bool]) -> Vec<(usize, usize, MatchStage)> {
+pub(crate) fn validate_pairs(raw: &str, left: &[Entity], free_left: &[bool], right: &[Entity], free_right: &[bool]) -> Result<Vec<(usize, usize, MatchStage)>, AiError> {
     let cleaned = strip_code_fences(raw);
-    let parsed: PairListResponse = match serde_json::from_str(&cleaned) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            log::warn!("ai align: invalid JSON response: {error}");
-            return Vec::new();
-        }
-    };
+    let parsed: PairListResponse = serde_json::from_str(&cleaned).map_err(|error| AiError::BadAnswer(format!("the model did not answer with a list of pairs: {error}")))?;
     let mut used_left = HashSet::new();
     let mut used_right = HashSet::new();
     let mut accepted = Vec::new();
@@ -133,7 +160,7 @@ pub(crate) fn validate_pairs(raw: &str, left: &[Entity], free_left: &[bool], rig
         }
         accepted.push((pair.left, pair.right, MatchStage::Ai));
     }
-    accepted
+    Ok(accepted)
 }
 
 
@@ -191,7 +218,7 @@ mod tests {
             ]
         }"#;
         let pairs = validate_pairs(raw, &left, &free_left, &right, &free_right);
-        assert_eq!(pairs, vec![(0, 0, MatchStage::Ai)]);
+        assert_eq!(pairs, Ok(vec![(0, 0, MatchStage::Ai)]));
     }
 
     #[test]
@@ -199,6 +226,35 @@ mod tests {
         let left = vec![entity(EntityKind::Function, "a", &["x"])];
         let right = vec![entity(EntityKind::Function, "b", &["x"])];
         let raw = "```json\n{\"pairs\":[{\"left\":0,\"right\":0}]}\n```";
-        assert_eq!(validate_pairs(raw, &left, &[true], &right, &[true]), vec![(0, 0, MatchStage::Ai)]);
+        assert_eq!(validate_pairs(raw, &left, &[true], &right, &[true]), Ok(vec![(0, 0, MatchStage::Ai)]));
+    }
+
+    #[test]
+    fn a_model_that_can_not_be_reached_is_asked_once_and_reported() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("Test: free port");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Test: address"));
+        drop(listener);
+        let ai = AiService::with_mock_endpoint(endpoint.clone()).expect("Test: loopback mock");
+        let cancel = AtomicBool::new(false);
+        let pairing = AiPairing::new(&ai, &endpoint, "Rust", &cancel);
+        let entities = vec![entity(EntityKind::Function, "a", &["x"])];
+        assert_eq!(pairing.notice(), None);
+        for _ in 0..2 {
+            assert_eq!(pairing.pair(&entities, &[true], &entities, &[true]), Vec::new());
+        }
+        assert!(pairing.notice().is_some_and(|notice| notice.starts_with("AI did not check every entity: local AI request failed")));
+    }
+
+    #[test]
+    fn only_entities_with_a_possible_partner_are_asked_about_and_the_rest_is_counted() {
+        let ai = AiService::with_mock_endpoint("http://127.0.0.1:1".to_string()).expect("Test: loopback mock");
+        let cancel = AtomicBool::new(false);
+        let pairing = AiPairing::new(&ai, "http://127.0.0.1:1", "Rust", &cancel);
+        let mut left: Vec<Entity> = (0..MAX_UNMATCHED_PER_SIDE + 3).map(|index| entity(EntityKind::Function, &format!("f{index}"), &["x"])).collect();
+        left.insert(0, entity(EntityKind::Type, "T", &["x"]));
+        let right = vec![entity(EntityKind::Function, "g", &["x"])];
+        let found = pairing.candidates(&left, &vec![true; left.len()], &right, &[true]);
+        assert_eq!(found, (1..=MAX_UNMATCHED_PER_SIDE).collect::<Vec<_>>());
+        assert_eq!(pairing.notice().as_deref(), Some("AI did not check 3 entities: it is asked about at most 40 at a time."));
     }
 }

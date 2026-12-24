@@ -47,6 +47,7 @@ use crate::updater::{UpdateWindow, Updater};
 use crate::window_frame;
 
 const INSIDE_ALIGNMENT_HINT: &str = "Put the caret inside an applied alignment to align inside it";
+const HEURISTICS_WITHOUT_AI_HINT: &str = "The local AI model is not downloaded. Uncheck \"Use AI\" to search without it.";
 /// Distance of the find bar from the top right corner of the panes.
 const FIND_BAR_MARGIN: egui::Vec2 = egui::vec2(24.0, 6.0);
 const MESSAGES_HINT: &str = "Click to show all messages";
@@ -2164,6 +2165,14 @@ Shortcut: {}", link.display()),
                 }
             }
             Pending::ApplyAlignments => self.report_error(format!("Cannot apply the alignments: {}", error.message)),
+            Pending::HeuristicPropose if error.kind == ErrorKind::NeedsConfirmation && self.tab.heuristics.is_some() => {
+                if open_dialog::confirm_ai_download(&error.message) {
+                    self.download_ai();
+                    self.find_heuristic_matches();
+                } else if let Some(dialog) = self.tab.heuristics.as_mut() {
+                    dialog.set_error(HEURISTICS_WITHOUT_AI_HINT.to_string());
+                }
+            }
             Pending::HeuristicPropose => match self.tab.heuristics.as_mut() {
                 Some(dialog) => dialog.set_error(error.message),
                 None => self.report_error(format!("Cannot find heuristic alignments: {}", error.message)),
@@ -3252,6 +3261,7 @@ Shortcut: {}", link.display()),
 
     fn show_heuristics(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.tab.heuristics.as_mut() else { return };
+        dialog.set_waiting_for(if dialog.options.use_ai { ai_loading_text(&self.ai_status.state) } else { None });
         let mut action = None;
         let spec = DialogSpec { id: "heuristics_dialog", title: "Heuristics Alignment", width: heuristics_dialog::DIALOG_WIDTH, closable: true, resizable: None };
         let closed = self.dialogs.show(ctx, &spec, |ui| action = dialog.show(ui));
@@ -3269,7 +3279,12 @@ Shortcut: {}", link.display()),
                 self.tab.heuristics = None;
                 self.apply_heuristics(alignments, within, use_ai);
             }
-            HeuristicsAction::Cancel => self.tab.heuristics = None,
+            HeuristicsAction::Cancel => {
+                let searching = self.tab.heuristics.take().is_some_and(|dialog| dialog.is_searching());
+                if searching {
+                    self.cancel_active_job();
+                }
+            }
         }
     }
 
@@ -4622,17 +4637,24 @@ fn ai_indicator_color(state: &AiState, dark: bool) -> egui::Color32 {
 }
 
 
+/// What is being loaded and how far it is, or `None` if nothing is.
+fn ai_loading_text(state: &AiState) -> Option<String> {
+    let AiState::Loading { model, phase, done, total } = state else { return None };
+    if *total == 0 {
+        return Some(format!("{phase} ({})", model.short_label()));
+    }
+    let percent = (*done as f64 * 100.0 / *total as f64).clamp(0.0, 100.0);
+    Some(format!("{phase} ({percent:.0}%, {})", model.short_label()))
+}
+
+
 fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
     match &status.state {
         AiState::Unloaded => match status.error.as_deref() {
             Some(error) => format!("Local AI is off ({error}). Click to retry loading {}. Right-click to switch model.", model.short_label()),
             None => format!("Local AI is off. Click to load {} into VRAM. Right-click to switch model.", model.short_label()),
         },
-        AiState::Loading { model: loading, phase, done, total } if *total > 0 => {
-            let pct = (*done as f64 * 100.0 / *total as f64).clamp(0.0, 100.0);
-            format!("{phase} ({:.0}%, {}) — click to cancel", pct, loading.short_label())
-        }
-        AiState::Loading { model: loading, phase, .. } => format!("{phase} ({}) — click to cancel", loading.short_label()),
+        AiState::Loading { .. } => format!("{} — click to cancel", ai_loading_text(&status.state).unwrap_or_default()),
         AiState::Loaded { model: loaded, device } => {
             let place = match device {
                 Some(AiDevice::Gpu) => " in VRAM".to_string(),
@@ -4676,6 +4698,12 @@ fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -
         let text_pos = egui::pos2(rect.left() + padding.x + dot_diameter + gap, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(text_pos, galley, visuals.text_color());
     }
+    let state_name = match &status.state {
+        AiState::Unloaded => "off",
+        AiState::Loading { .. } => "loading",
+        AiState::Loaded { .. } => "loaded",
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("AI {}: {state_name}", model.short_label())));
     let mut picked = None;
     response.context_menu(|ui| {
         ui.label(RichText::new("Local AI model").strong());
@@ -7269,6 +7297,7 @@ mod tests {
             }],
             found: vec![1, 1],
             blocked: 0,
+            ai_notice: None,
         };
         app.handle_message(&ctx, HostMessage::Event(Event::HeuristicProposal(proposal(Some(RequestId(id.0 + 100))))));
         assert!(app.tab.heuristics.as_ref().unwrap().checked_parts().is_empty());
@@ -7407,6 +7436,99 @@ mod tests {
         assert_eq!(commands[1], Command::LoadAi { model, download: true });
         assert!(matches!(commands[2], Command::ResolveConflictWithAi { region: 0, .. }));
         assert_eq!(commands.len(), 3);
+    }
+
+    #[test]
+    fn ctrl_4_resolves_the_conflict_with_the_caret_with_ai() {
+        let (mut app, host, ctx) = app_on_a_conflict_marker();
+        press(&mut app, &ctx, Key::Num4, Modifiers::COMMAND);
+        assert!(app.tab.pending.values().any(|kind| *kind == Pending::AiResolve(Some(0))));
+        let language = app.tab.language.current().name().to_string();
+        let base = kdiff4_protocol::Revision(1);
+        assert_eq!(sent(app, host), [Command::ResolveConflictWithAi { base, region: 0, language, model: AiModel::Qwen7B }]);
+    }
+
+    #[test]
+    fn ctrl_4_does_nothing_without_an_output() {
+        let (mut app, host, ctx) = app_with_session();
+        let mut snapshot = resolved_snapshot();
+        snapshot.output = None;
+        snapshot.merge.clear();
+        app.tab.mirror = Some(Mirror::from_snapshot(snapshot, false));
+        press(&mut app, &ctx, Key::Num4, Modifiers::COMMAND);
+        assert_eq!(sent(app, host), []);
+    }
+
+    #[test]
+    fn resolving_all_conflicts_with_ai_needs_an_unresolved_one() {
+        let (mut app, host, ctx) = app_with_session();
+        app.run_command(&ctx, UiCommand::ResolveAllWithAi);
+        assert_eq!(sent(app, host), []);
+        let (mut app, host, ctx) = app_on_a_conflict_marker();
+        app.run_command(&ctx, UiCommand::ResolveAllWithAi);
+        assert!(matches!(sent(app, host).as_slice(), [Command::ResolveAllConflictsWithAi { model: AiModel::Qwen7B, .. }]));
+    }
+
+    fn ai_loaded(model: AiModel) -> AiStatus {
+        AiStatus { state: AiState::Loaded { model, device: Some(AiDevice::Gpu) }, error: None }
+    }
+
+    #[test]
+    fn the_ai_button_loads_and_unloads_the_model_and_its_menu_switches_it() {
+        use egui_kittest::kittest::Queryable;
+
+        let (app, host, ctx) = app_with_session();
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(|ui, app: &mut KdiffApp| app.show_menu(ui), app);
+        harness.run_steps(3);
+        harness.get_by_label("AI 7B: off").click();
+        harness.run_steps(2);
+        harness.state_mut().handle_message(&ctx, HostMessage::Event(Event::AiStatus(ai_loaded(AiModel::Qwen7B))));
+        harness.run_steps(2);
+        harness.get_by_label("AI 7B: loaded").click_secondary();
+        harness.run_steps(2);
+        harness.get_by_label("Qwen2.5-Coder 7B (default)");
+        harness.get_by_label("Qwen2.5-Coder 14B").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().config.view.ai_model, AiModel::Qwen14B);
+        harness.state_mut().handle_message(&ctx, HostMessage::Event(Event::AiStatus(ai_loaded(AiModel::Qwen14B))));
+        harness.run_steps(2);
+        harness.get_by_label("AI 14B: loaded").click();
+        harness.run_steps(2);
+        drop(harness);
+        let commands: Vec<Command> = std::iter::from_fn(|| host.recv()).map(|request| request.command).collect();
+        assert_eq!(
+            commands,
+            [Command::LoadAi { model: AiModel::Qwen7B, download: false }, Command::LoadAi { model: AiModel::Qwen14B, download: false }, Command::UnloadAi]
+        );
+    }
+
+    #[test]
+    fn the_ai_indicator_is_red_then_orange_then_green() {
+        let loading = AiState::Loading { model: AiModel::Qwen7B, phase: "Loading".to_string(), done: 0, total: 0 };
+        for dark in [false, true] {
+            let color = |state: &AiState| ai_indicator_color(state, dark);
+            let (red, orange, green) = (color(&AiState::Unloaded), color(&loading), color(&ai_loaded(AiModel::Qwen7B).state));
+            assert!(red.r() > 2 * red.g() && red.r() > 2 * red.b());
+            assert!(orange.r() > orange.g() && orange.g() > 2 * orange.b());
+            assert!(green.g() > 2 * green.r() && green.g() > 2 * green.b());
+        }
+    }
+
+    #[test]
+    fn closing_heuristics_alignment_while_it_searches_cancels_the_search() {
+        for answered in [false, true] {
+            let (mut app, host, ctx) = app_with_session();
+            app.config.heuristics.use_ai = true;
+            press(&mut app, &ctx, Key::J, Modifiers::COMMAND);
+            if answered {
+                app.tab.heuristics.as_mut().unwrap().set_error("no".to_string());
+            }
+            let events = vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+            ctx.run_pass(egui::RawInput::default(), |ctx| app.show_heuristics(ctx)).drop_without_applying_deltas();
+            ctx.run_pass(egui::RawInput { events, ..Default::default() }, |ctx| app.show_heuristics(ctx)).drop_without_applying_deltas();
+            assert!(app.tab.heuristics.is_none());
+            assert_eq!(sent(app, host).contains(&Command::Cancel), !answered);
+        }
     }
 
     #[test]

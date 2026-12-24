@@ -16,7 +16,7 @@ use crate::ai::{AiError, AiService};
 use crate::ai::resolve::{self, AiResolveWork, ResolveOutcome};
 use crate::engine_registry::EngineRegistry;
 use crate::error::CoreError;
-use crate::session::{AnalysisWork, CharDiffMode, CharDiffWork, Session};
+use crate::session::{AnalysisWork, CharDiffMode, CharDiffWork, HeuristicWork, Session};
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
@@ -110,11 +110,44 @@ impl AnalysisJob {
 }
 
 
+/// What the AI worker of a tab does while the session stays in use.
+enum AiWork {
+    Resolve(AiResolveWork),
+    Heuristics(HeuristicWork),
+}
+
+
+impl AiWork {
+    fn job_kind(&self) -> JobKind {
+        match self {
+            AiWork::Resolve(_) => JobKind::AiResolve,
+            AiWork::Heuristics(_) => JobKind::Heuristics,
+        }
+    }
+
+    fn run(&self, ai: &AiService, model: AiModel, job: &Job<'_>) -> Result<AiOutcome, CoreError> {
+        match self {
+            AiWork::Resolve(work) => {
+                let endpoint = ai.ensure_loaded(model, job.cancel_flag())?;
+                let outcome = resolve::run(ai, &endpoint, work, job)?;
+                Ok(AiOutcome::Resolved { requested: work.targets.len(), outcome })
+            }
+            AiWork::Heuristics(work) => work.propose_with_ai(ai, model, job).map(AiOutcome::Proposed),
+        }
+    }
+}
+
+
+enum AiOutcome {
+    Resolved { requested: usize, outcome: ResolveOutcome },
+    Proposed(HeuristicProposal),
+}
+
+
 struct AiJob {
     id: RequestId,
-    requested: usize,
     cancel: Arc<AtomicBool>,
-    done: Receiver<Result<ResolveOutcome, AiError>>,
+    done: Receiver<Result<AiOutcome, CoreError>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -363,11 +396,11 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             }
             continue;
         }
-        if matches!(request.command, Command::ResolveConflictWithAi { .. } | Command::ResolveAllConflictsWithAi { .. }) {
+        if uses_ai(&request.command) {
             if ai_job.is_some() {
                 let result = Err(ProtocolError {
                     kind: ErrorKind::InvalidRequest,
-                    message: "AI is already resolving a conflict in this tab".to_string(),
+                    message: "AI is already working in this tab".to_string(),
                 });
                 log_result(&request.id, &result);
                 if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
@@ -376,17 +409,16 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 }
                 continue;
             }
-            let (base, target, language, model) = match request.command {
-                Command::ResolveConflictWithAi { base, region, language, model } => (base, Some(region), language, model),
-                Command::ResolveAllConflictsWithAi { base, language, model } => (base, None, language, model),
-                _ => unreachable!("Host: unexpected AI resolve command"),
+            let (prepared, model) = match (session.as_ref(), request.command) {
+                (None, _) => (Err(CoreError::NoSession), AiModel::default()),
+                (Some(session), Command::ResolveConflictWithAi { base, region, language, model }) => (session.ai_resolve_work(&base, Some(region), &language).map(AiWork::Resolve), model),
+                (Some(session), Command::ResolveAllConflictsWithAi { base, language, model }) => (session.ai_resolve_work(&base, None, &language).map(AiWork::Resolve), model),
+                (Some(session), Command::ProposeHeuristicAlignments { language, options, within, model }) => (session.heuristic_work(&language, &options, within).map(AiWork::Heuristics), model),
+                _ => unreachable!("Host: unexpected AI command"),
             };
-            let prepared = match session.as_ref() {
-                Some(active_session) => active_session.ai_resolve_work(&base, target, &language).map_err(ProtocolError::from),
-                None => Err(ProtocolError::from(CoreError::NoSession)),
-            };
+            let prepared = prepared.map_err(ProtocolError::from);
             match prepared {
-                Ok(work) if work.targets.is_empty() => {
+                Ok(AiWork::Resolve(work)) if work.targets.is_empty() => {
                     if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
                         cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                         break;
@@ -468,7 +500,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             let (done_tx, done_rx) = mpsc::channel();
             let mut owned_session = session.take();
             let worker_registry = registry.clone();
-            let worker_ai = ai.clone();
             let worker_sender = sender.clone();
             let worker_cancel = cancel.clone();
             let id = request.id.clone();
@@ -477,7 +508,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 let emitter = ProgressEmitter::new(worker_sender.clone(), id.clone(), kind);
                 let progress = |progress: Progress| emitter.report(progress);
                 let job = Job::new(&worker_cancel, &progress);
-                let (result, char_diff_work) = match handle_heavy(&worker_sender, &worker_registry, &worker_ai, &mut owned_session, id, command, &job) {
+                let (result, char_diff_work) = match handle_heavy(&worker_sender, &worker_registry, &mut owned_session, id, command, &job) {
                     Ok(work) => (Ok(()), work),
                     Err(error) => (Err(error), None),
                 };
@@ -538,7 +569,7 @@ fn control_ai(ai: &AiService, command: &Command, sender: &HostSender) -> Option<
 
 fn spawn_ai_job(
     id: RequestId,
-    work: AiResolveWork,
+    work: AiWork,
     ai: AiService,
     model: AiModel,
     sender: HostSender,
@@ -546,17 +577,15 @@ fn spawn_ai_job(
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let worker_id = id.clone();
-    let requested = work.targets.len();
     let (done_tx, done_rx) = mpsc::channel();
     let spawned = thread::Builder::new().name("kdiff4-ai".to_string()).spawn(move || {
-        let emitter = ProgressEmitter::new(sender, worker_id, JobKind::AiResolve);
+        let emitter = ProgressEmitter::new(sender, worker_id, work.job_kind());
         let progress = |progress: Progress| emitter.report(progress);
         let job = Job::new(&worker_cancel, &progress);
-        let outcome = ai.ensure_loaded(model, &worker_cancel).and_then(|endpoint| resolve::run(&ai, &endpoint, &work, &job));
-        let _ = done_tx.send(outcome);
+        let _ = done_tx.send(work.run(&ai, model, &job));
     });
     match spawned {
-        Ok(handle) => Ok(AiJob { id, requested, cancel, done: done_rx, handle: Some(handle) }),
+        Ok(handle) => Ok(AiJob { id, cancel, done: done_rx, handle: Some(handle) }),
         Err(error) => Err(ProtocolError {
             kind: ErrorKind::Engine,
             message: format!("cannot start AI worker thread: {error}"),
@@ -570,7 +599,7 @@ fn poll_ai_job(ai_job: &mut Option<AiJob>, session: &mut Option<Session>, sender
         Some(job) => match job.done.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return Ok(()),
-            Err(TryRecvError::Disconnected) => Err(AiError::Unavailable("AI worker stopped unexpectedly".to_string())),
+            Err(TryRecvError::Disconnected) => Err(CoreError::Ai("AI worker stopped unexpectedly".to_string())),
         },
         None => return Ok(()),
     };
@@ -579,18 +608,29 @@ fn poll_ai_job(ai_job: &mut Option<AiJob>, session: &mut Option<Session>, sender
         let _ = handle.join();
     }
     let result = outcome
-        .map_err(CoreError::from)
-        .and_then(|outcome| {
-            let active_session = session.as_mut().ok_or(CoreError::NoSession)?;
-            let (change, skipped) = active_session.apply_ai_resolutions(&outcome.resolved)?;
-            if let Some(change) = change {
-                send_delta(sender, active_session.revision(), job.id.clone(), change);
+        .and_then(|outcome| match outcome {
+            AiOutcome::Resolved { requested, outcome } => {
+                let active_session = session.as_mut().ok_or(CoreError::NoSession)?;
+                let (change, skipped) = active_session.apply_ai_resolutions(&outcome.resolved)?;
+                if let Some(change) = change {
+                    send_delta(sender, active_session.revision(), job.id.clone(), change);
+                }
+                check_all_resolved(requested, skipped, &outcome.failures)
             }
-            check_all_resolved(job.requested, skipped, &outcome.failures)
+            AiOutcome::Proposed(proposal) => {
+                send_proposal(sender, job.id.clone(), proposal);
+                Ok(())
+            }
         })
         .map_err(ProtocolError::from);
     log_result(&job.id, &result);
     sender.send(HostMessage::Response(Response { id: job.id, result })).map_err(|_| ())
+}
+
+
+fn send_proposal(sender: &HostSender, id: RequestId, proposal: HeuristicProposal) {
+    log::info!("host: Heuristics Alignment proposes {} alignments", proposal.matches.len());
+    let _ = sender.send(HostMessage::Event(Event::HeuristicProposal(HeuristicProposal { cause: Some(id), ..proposal })));
 }
 
 
@@ -768,6 +808,16 @@ fn drain_char_diffs(char_diff_job: &mut Option<CharDiffJob>, session: &mut Optio
 }
 
 
+/// The command waits for the AI model, so it runs beside the session instead of taking it.
+fn uses_ai(command: &Command) -> bool {
+    match command {
+        Command::ResolveConflictWithAi { .. } | Command::ResolveAllConflictsWithAi { .. } => true,
+        Command::ProposeHeuristicAlignments { options, .. } => options.use_ai,
+        _ => false,
+    }
+}
+
+
 fn replaces_comparison(command: &Command) -> bool {
     matches!(
         command,
@@ -817,7 +867,6 @@ fn job_kind(command: &Command) -> Option<JobKind> {
 fn handle_heavy(
     sender: &HostSender,
     registry: &EngineRegistry,
-    ai: &AiService,
     session: &mut Option<Session>,
     id: RequestId,
     command: Command,
@@ -872,10 +921,9 @@ fn handle_heavy(
             }
             Ok(None)
         }
-        Command::ProposeHeuristicAlignments { language, options, within, model } => {
-            let proposal = active(session)?.propose_heuristic_alignments_with_ai(&language, &options, within, Some(ai), model, job)?;
-            log::info!("host: Heuristics Alignment proposes {} alignments for {language}", proposal.matches.len());
-            let _ = sender.send(HostMessage::Event(Event::HeuristicProposal(HeuristicProposal { cause: Some(id), ..proposal })));
+        Command::ProposeHeuristicAlignments { language, options, within, .. } => {
+            let proposal = active(session)?.propose_heuristic_alignments_with_job(&language, &options, within, job)?;
+            send_proposal(sender, id, proposal);
             Ok(None)
         }
         Command::ApplyHeuristicAlignments { alignments, confirmed, within } => {

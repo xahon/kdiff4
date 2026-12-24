@@ -12,11 +12,14 @@ use kdiff4_protocol::{
     Navigation, OpenFiles, OutputDocument, OutputEdit, OutputReplacement, RegionMerge, Revision, Snapshot,
 };
 
-use crate::ai::AiService;
+use crate::ai::align::AiPairing;
 use crate::ai::resolve::{self, AiConflictTarget, AiResolution, AiResolveWork};
+use crate::ai::{AiError, AiService};
 use crate::alignment_marks::AlignmentMarks;
 use crate::error::CoreError;
 use crate::folding;
+use crate::heuristics::extract::Entity;
+use crate::heuristics::matching::AiPairer;
 use crate::heuristics::{self, DocumentLines, Proposed};
 use crate::merge::{self, Merge, MergeStep, RegionState};
 use crate::normalizer;
@@ -362,6 +365,99 @@ struct Output {
     explicit_final_eol: bool,
     history: History<MergeStep>,
 }
+
+
+/// Owned inputs for proposing heuristic alignments without borrowing `Session`.
+pub(crate) struct HeuristicWork {
+    language: String,
+    options: HeuristicOptions,
+    /// The applied alignment the search is limited to, with its parts.
+    within: Option<(u32, Vec<Range<usize>>)>,
+    documents: Vec<AnalysisDocument>,
+    alignments: AlignmentMarks,
+    parse_cache: Arc<ParseCache>,
+}
+
+
+impl HeuristicWork {
+    /// Finds the matches, with `ai` pairing what the other stages leave unmatched. If AI fails, the other matches are kept and the proposal says so; only a missing download and cancellation are errors.
+    pub(crate) fn propose_with_ai(&self, ai: &AiService, model: AiModel, job: &Job<'_>) -> Result<HeuristicProposal, CoreError> {
+        job.report(0, 0);
+        let endpoint = match ai.ensure_loaded(model, job.cancel_flag()) {
+            Ok(endpoint) => endpoint,
+            Err(error @ (AiError::Canceled | AiError::DownloadNeeded(_))) => return Err(error.into()),
+            Err(error) => {
+                let proposal = self.propose(None, job)?;
+                return Ok(HeuristicProposal { ai_notice: Some(format!("AI was not used: {error}")), ..proposal });
+            }
+        };
+        let pairing = AiPairing::new(ai, &endpoint, &self.language, job.cancel_flag());
+        let proposal = self.propose(Some(&|left: &[Entity], free_left: &[bool], right: &[Entity], free_right: &[bool]| pairing.pair(left, free_left, right, free_right)), job)?;
+        Ok(HeuristicProposal { ai_notice: pairing.notice(), ..proposal })
+    }
+
+    /// Finds the matches. `ai_pair` is asked about the entities that the other stages leave unmatched.
+    pub(crate) fn propose(&self, ai_pair: Option<&AiPairer<'_>>, job: &Job<'_>) -> Result<HeuristicProposal, CoreError> {
+        job.check_canceled()?;
+        job.report(0, if ai_pair.is_some() { 0 } else { 1 });
+        let documents: Vec<DocumentLines<'_>> = self.documents.iter().map(|document| DocumentLines { text: &document.text, lines: &document.lines }).collect();
+        let trees: Vec<Option<parsed::ParsedTree>> = if self.options.extractor == kdiff4_protocol::Extractor::TreeSitter && parsed::supports(&self.language) {
+            self.documents
+                .iter()
+                .map(|document| self.parse_cache.get_or_parse(document.document.clone(), &self.language, &document.text))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let scope = self.within.as_ref().map(|(_, parts)| parts.as_slice());
+        let (proposed, found) = heuristics::propose_with_trees_and_ai(&self.language, &documents, &trees, &self.options, scope, ai_pair)?;
+        job.check_canceled()?;
+        let mut kept: Vec<Proposed> = Vec::with_capacity(proposed.len());
+        let mut new_index: Vec<Option<usize>> = Vec::with_capacity(proposed.len());
+        let mut blocked = 0;
+        for mut entry in proposed {
+            let parent_kept = entry.parent.is_none_or(|parent| new_index[parent].is_some());
+            if !parent_kept || self.alignments.blocks(&entry.parts) {
+                new_index.push(None);
+                blocked += 1;
+                continue;
+            }
+            entry.parent = entry.parent.and_then(|parent| new_index[parent]);
+            new_index.push(Some(kept.len()));
+            kept.push(entry);
+        }
+        let line_counts: Vec<usize> = self.documents.iter().map(|document| document.lines.len()).collect();
+        let mut trial = self.alignments.clone();
+        let parts: Vec<Vec<Range<usize>>> = kept.iter().map(|proposed| proposed.parts.clone()).collect();
+        let numbers = match self.within.as_ref() {
+            Some((number, _)) => trial.replace_heuristic_within(&parts, &line_counts, *number)?,
+            None => trial.replace_heuristic(&parts, &line_counts)?,
+        };
+        let summary = trial.summary(self.documents.len());
+        let moved = |number: &Option<u32>| number.is_some_and(|number| summary.marks.iter().any(|mark| mark.number == number && mark.is_moved()));
+        let matches = kept
+            .into_iter()
+            .zip(numbers.iter())
+            .map(|(proposed, number)| HeuristicMatch {
+                kind: proposed.kind,
+                names: proposed.names,
+                parts: proposed.parts,
+                stage: proposed.stage,
+                parent: proposed.parent,
+                moved: moved(number),
+            })
+            .collect();
+        job.report(1, 1);
+        Ok(HeuristicProposal {
+            cause: None,
+            matches,
+            found,
+            blocked,
+            ai_notice: None,
+        })
+    }
+}
+
 
 /// One open comparison: the source documents, their regions and rows, and, for a merge, the merge state and D.
 #[derive(Debug)]
@@ -863,100 +959,34 @@ impl Session {
     }
 
 
-    /// Like `propose_heuristic_alignments`, checking `job` for cancellation and reporting progress.
+    /// Like `propose_heuristic_alignments`, checking `job` for cancellation and reporting progress. Doesn't use AI, whatever `options` says.
     pub fn propose_heuristic_alignments_with_job(&self, language: &str, options: &HeuristicOptions, within: Option<u32>, job: &Job<'_>) -> Result<HeuristicProposal, CoreError> {
-        self.propose_heuristic_alignments_with_ai(language, options, within, None, AiModel::default(), job)
+        self.heuristic_work(language, options, within)?.propose(None, job)
     }
 
 
-    /// Like `propose_heuristic_alignments_with_job`, optionally using `ai` (`model`) to pair remaining unmatched entities when `options.use_ai` is true.
-    pub fn propose_heuristic_alignments_with_ai(
-        &self,
-        language: &str,
-        options: &HeuristicOptions,
-        within: Option<u32>,
-        ai: Option<&AiService>,
-        model: AiModel,
-        job: &Job<'_>,
-    ) -> Result<HeuristicProposal, CoreError> {
-        job.check_canceled()?;
-        job.report(0, 1);
-        let scope = match within {
-            Some(number) => Some(self.alignments.applied_parts(number, self.sources.len()).ok_or(CoreError::NotApplied { number })?),
+    /// Everything the search for heuristic alignments needs from the session, so that it can run while the session is in use.
+    pub(crate) fn heuristic_work(&self, language: &str, options: &HeuristicOptions, within: Option<u32>) -> Result<HeuristicWork, CoreError> {
+        let within = match within {
+            Some(number) => Some((number, self.alignments.applied_parts(number, self.sources.len()).ok_or(CoreError::NotApplied { number })?)),
             None => None,
         };
-        let documents: Vec<DocumentLines<'_>> = self
-            .sources
-            .iter()
-            .map(|source| DocumentLines {
-                text: &source.text.text,
-                lines: &source.text.lines,
-            })
-            .collect();
-        let trees: Vec<Option<parsed::ParsedTree>> = if options.extractor == kdiff4_protocol::Extractor::TreeSitter && parsed::supports(language) {
-            self.sources
+        heuristics::check_language(options, language)?;
+        Ok(HeuristicWork {
+            language: language.to_string(),
+            options: options.clone(),
+            within,
+            documents: self
+                .sources
                 .iter()
-                .map(|source| self.parse_cache.get_or_parse(source.document.clone(), language, &source.text.text))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let ai_endpoint = if options.use_ai {
-            let service = ai.ok_or_else(|| CoreError::Ai("local AI service is not available".to_string()))?;
-            Some((service, service.ensure_loaded(model, job.cancel_flag())?))
-        } else {
-            None
-        };
-        let (proposed, found) = if let Some((service, endpoint)) = ai_endpoint.as_ref() {
-            let cancel = job.cancel_flag();
-            let pairer = |left: &[heuristics::extract::Entity], free_left: &[bool], right: &[heuristics::extract::Entity], free_right: &[bool]| {
-                crate::ai::align::pair_unmatched_entities(service, endpoint, language, left, free_left, right, free_right, cancel)
-            };
-            heuristics::propose_with_trees_and_ai(language, &documents, &trees, options, scope.as_deref(), Some(&pairer))?
-        } else {
-            heuristics::propose_with_trees(language, &documents, &trees, options, scope.as_deref())?
-        };
-        job.check_canceled()?;
-        let mut kept: Vec<Proposed> = Vec::with_capacity(proposed.len());
-        let mut new_index: Vec<Option<usize>> = Vec::with_capacity(proposed.len());
-        let mut blocked = 0;
-        for mut entry in proposed {
-            let parent_kept = entry.parent.is_none_or(|parent| new_index[parent].is_some());
-            if !parent_kept || self.alignments.blocks(&entry.parts) {
-                new_index.push(None);
-                blocked += 1;
-                continue;
-            }
-            entry.parent = entry.parent.and_then(|parent| new_index[parent]);
-            new_index.push(Some(kept.len()));
-            kept.push(entry);
-        }
-        let mut trial = self.alignments.clone();
-        let parts: Vec<Vec<Range<usize>>> = kept.iter().map(|proposed| proposed.parts.clone()).collect();
-        let numbers = match within {
-            Some(number) => trial.replace_heuristic_within(&parts, &self.line_counts(), number)?,
-            None => trial.replace_heuristic(&parts, &self.line_counts())?,
-        };
-        let summary = trial.summary(self.sources.len());
-        let moved = |number: &Option<u32>| number.is_some_and(|number| summary.marks.iter().any(|mark| mark.number == number && mark.is_moved()));
-        let matches = kept
-            .into_iter()
-            .zip(numbers.iter())
-            .map(|(proposed, number)| HeuristicMatch {
-                kind: proposed.kind,
-                names: proposed.names,
-                parts: proposed.parts,
-                stage: proposed.stage,
-                parent: proposed.parent,
-                moved: moved(number),
-            })
-            .collect();
-        job.report(1, 1);
-        Ok(HeuristicProposal {
-            cause: None,
-            matches,
-            found,
-            blocked,
+                .map(|source| AnalysisDocument {
+                    document: source.document.clone(),
+                    text: source.text.text.clone(),
+                    lines: source.text.lines.clone(),
+                })
+                .collect(),
+            alignments: self.alignments.clone(),
+            parse_cache: self.parse_cache.clone(),
         })
     }
 

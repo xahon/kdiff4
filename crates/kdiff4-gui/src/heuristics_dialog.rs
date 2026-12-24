@@ -38,6 +38,8 @@ pub struct HeuristicsDialog {
     /// The options the proposal was found with. The list is stale when the options differ.
     found_with: Option<HeuristicOptions>,
     searching: bool,
+    /// What the search is waiting for, when that is not the search itself.
+    waiting_for: Option<String>,
     error: Option<String>,
 }
 
@@ -52,6 +54,7 @@ impl HeuristicsDialog {
             checked: Vec::new(),
             found_with: None,
             searching: false,
+            waiting_for: None,
             error: None,
         }
     }
@@ -74,6 +77,14 @@ impl HeuristicsDialog {
     pub fn start_search(&mut self) {
         self.searching = true;
         self.error = None;
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.searching
+    }
+
+    pub fn set_waiting_for(&mut self, waiting_for: Option<String>) {
+        self.waiting_for = waiting_for;
     }
 
     pub fn set_proposal(&mut self, proposal: HeuristicProposal) {
@@ -137,6 +148,9 @@ impl HeuristicsDialog {
             }
             self.summary(ui);
         });
+        if let Some(notice) = self.ai_notice() {
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
         ui.add_space(4.0);
         self.table(ui, width);
         ui.add_space(6.0);
@@ -213,7 +227,7 @@ impl HeuristicsDialog {
     fn summary(&self, ui: &mut Ui) {
         if self.searching {
             ui.spinner();
-            ui.label("Finding matches…");
+            ui.label(self.waiting_for.as_deref().unwrap_or("Finding matches…"));
             return;
         }
         if let Some(error) = self.error.as_ref() {
@@ -226,6 +240,14 @@ impl HeuristicsDialog {
             return;
         }
         ui.label(summary_text(proposal));
+    }
+
+
+    fn ai_notice(&self) -> Option<&str> {
+        if self.searching || self.error.is_some() || self.is_stale() {
+            return None;
+        }
+        self.proposal.as_ref()?.ai_notice.as_deref()
     }
 
 
@@ -383,6 +405,7 @@ mod tests {
             matches: vec![found("trim", 0..3, true), found("split", 4..9, false)],
             found: vec![2, 2, 0],
             blocked: 1,
+            ai_notice: None,
         }
     }
 
@@ -404,6 +427,27 @@ mod tests {
 
 
     #[test]
+    fn the_window_says_what_it_waits_for_and_what_ai_could_not_do() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = dialog();
+        let notice = "AI was not used: no";
+        harness.state_mut().0.start_search();
+        harness.state_mut().0.set_waiting_for(Some("Loading (7B)".to_string()));
+        harness.run_steps(2);
+        harness.get_by_label("Loading (7B)");
+        harness.state_mut().0.set_waiting_for(None);
+        harness.run_steps(2);
+        harness.get_by_label("Finding matches…");
+        harness.state_mut().0.set_proposal(HeuristicProposal { ai_notice: Some(notice.to_string()), ..proposal() });
+        harness.run_steps(2);
+        harness.get_by_label(notice);
+        harness.state_mut().0.options.types ^= true;
+        harness.run_steps(2);
+        assert!(harness.query_by_label(notice).is_none(), "the notice belongs to an older search");
+    }
+
+    #[test]
     fn labels_name_lines_anchors_and_stages() {
         let found = found("trim", 0..3, false);
         assert_eq!(part_label(&found, 0), "trim  1–3");
@@ -418,7 +462,7 @@ mod tests {
         let long = "n".repeat(400);
         let mut dialog = HeuristicsDialog::new(HeuristicOptions::default(), "C++", 3);
         dialog.start_search();
-        dialog.set_proposal(HeuristicProposal { cause: None, matches: vec![found(&long, 0..3, false)], found: vec![1, 1, 0], blocked: 0 });
+        dialog.set_proposal(HeuristicProposal { cause: None, matches: vec![found(&long, 0..3, false)], found: vec![1, 1, 0], blocked: 0, ai_notice: None });
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(2400.0, 700.0)).build_ui_state(
             |ui, (dialog, width, action): &mut (HeuristicsDialog, f32, Option<HeuristicsAction>)| {
                 if let Some(given) = dialog.show(ui) {
@@ -504,6 +548,7 @@ mod tests {
             ],
             found: vec![4, 4, 0],
             blocked: 0,
+            ai_notice: None,
         }
     }
 
