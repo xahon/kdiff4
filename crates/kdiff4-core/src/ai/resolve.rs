@@ -1,8 +1,8 @@
 use std::sync::atomic::AtomicBool;
 
-use imara_diff::{Algorithm, Diff, InternedInput};
+use imara_diff::{Algorithm, Diff, InternedInput, Interner};
 use kdiff4_protocol::engine::Job;
-use kdiff4_protocol::{Labels, Revision};
+use kdiff4_protocol::Labels;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -34,7 +34,6 @@ pub(crate) struct AiConflictTarget {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AiResolveWork {
-    pub base: Revision,
     pub language: String,
     pub labels: Labels,
     pub three_way: bool,
@@ -234,7 +233,10 @@ fn summarize_side(label: &str, base: &str, other: &str) -> Vec<String> {
     let other_lines: Vec<&str> = split_content_lines(other);
     let base_trimmed: Vec<&str> = base_lines.iter().map(|line| line.trim_start()).collect();
     let other_trimmed: Vec<&str> = other_lines.iter().map(|line| line.trim_start()).collect();
-    let input = InternedInput::new(base_trimmed.as_slice(), other_trimmed.as_slice());
+    let mut interner = Interner::new(base_trimmed.len() + other_trimmed.len());
+    let before = base_trimmed.iter().map(|line| interner.intern(*line)).collect();
+    let after = other_trimmed.iter().map(|line| interner.intern(*line)).collect();
+    let input = InternedInput { before, after, interner };
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     diff.postprocess_lines(&input);
 
@@ -424,7 +426,6 @@ mod tests {
         let endpoint = mock_chat_server(vec![r#"{"merged_code":"testFuncHandler(b)","explanation":"Combined rename and arg change."}"#]);
         let ai = AiService::with_mock_endpoint(endpoint.clone()).expect("Test: loopback mock");
         let work = AiResolveWork {
-            base: Revision(1),
             language: "Rust".to_string(),
             labels: Labels::default(),
             three_way: true,
@@ -456,7 +457,6 @@ mod tests {
         ]);
         let ai = AiService::with_mock_endpoint(endpoint.clone()).expect("Test: loopback mock");
         let work = AiResolveWork {
-            base: Revision(1),
             language: "Rust".to_string(),
             labels: Labels::default(),
             three_way: true,

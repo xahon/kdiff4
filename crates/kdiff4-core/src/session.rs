@@ -1398,7 +1398,6 @@ impl Session {
             });
         }
         Ok(AiResolveWork {
-            base: base.clone(),
             language: language.to_string(),
             labels,
             three_way,

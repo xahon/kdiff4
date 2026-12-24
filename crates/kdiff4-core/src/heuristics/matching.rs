@@ -29,7 +29,8 @@ pub type AiPairer<'a> = dyn Fn(&[Entity], &[bool], &[Entity], &[bool]) -> Vec<(u
 
 
 /// Pairs the entities of 2 or 3 documents, then the children of every pair that has an entity in each document, and so on. The list is depth-first: a pair comes right before its children, and the pairs of each level are ordered by position in the first document. See `align_level` for how a level is paired. Of the blocks among the children of one pair, only the largest set that is in the same order in every document stays.
-pub fn align(documents: &[Vec<Entity>], options: &HeuristicOptions) -> Vec<Aligned> {
+#[cfg(test)]
+fn align(documents: &[Vec<Entity>], options: &HeuristicOptions) -> Vec<Aligned> {
     align_with_ai(documents, options, None)
 }
 

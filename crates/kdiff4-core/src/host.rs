@@ -330,10 +330,11 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
         if matches!(request.command, Command::Cancel) {
             if let Some(job) = ai_job.take() {
                 log::debug!("host: cancel AI worker");
+                let id = job.id.clone();
                 job.cancel_and_join();
                 let result = Err(ProtocolError::from(CoreError::Engine(EngineError::Canceled)));
-                log_result(&job.id, &result);
-                if sender.send(HostMessage::Response(Response { id: job.id, result })).is_err() {
+                log_result(&id, &result);
+                if sender.send(HostMessage::Response(Response { id, result })).is_err() {
                     cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job);
                     break;
                 }
@@ -1048,7 +1049,7 @@ mod tests {
         let (client, endpoint) = in_process();
         let handle = thread::Builder::new()
             .name("kdiff4-host-test".to_string())
-            .spawn(move || run_host_loop(endpoint, EngineRegistry::default(), Some(session)))
+            .spawn(move || run_host_loop(endpoint, EngineRegistry::default(), AiService::new(), Some(session)))
             .unwrap();
         (client, handle)
     }

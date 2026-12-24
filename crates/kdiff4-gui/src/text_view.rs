@@ -3410,11 +3410,12 @@ mod tests {
     fn ai_stars_emit_three_diamond_triangle_fans() {
         let ctx = egui::Context::default();
         let mut shapes = Vec::new();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
             paint_ai_stars(painter, Rect::from_min_size(pos2(0.0, 0.0), vec2(18.0, 18.0)), LIGHT.ai.gutter_border);
-            shapes = ui.ctx().graphics(|graphics| graphics.list(painter.layer_id()).map(|layer| layer.all_entries().cloned().collect::<Vec<_>>()).unwrap_or_default());
+            shapes = ui.ctx().graphics(|graphics| graphics.get(painter.layer_id()).map(|layer| layer.all_entries().cloned().collect::<Vec<_>>()).unwrap_or_default());
         });
+        output.textures_delta.clear();
         assert!(
             shapes.iter().any(|entry| matches!(&entry.shape, Shape::Mesh(mesh) if mesh.indices.len() == 3 * 8 * 3)),
             "expected a single mesh containing 3 eight-triangle diamond stars"

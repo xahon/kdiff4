@@ -90,7 +90,9 @@ impl AiService {
             inner.subscribers.push(sender.clone());
             inner.status.clone()
         };
-        let _ = sender.send(HostMessage::Event(Event::AiStatus(status)));
+        if status != AiStatus::default() {
+            let _ = sender.send(HostMessage::Event(Event::AiStatus(status)));
+        }
     }
 
     pub fn status(&self) -> AiStatus {
@@ -161,7 +163,7 @@ impl AiService {
                 let server_exe = ensure_runtime(&ai_dir, &cancel, report)?;
                 let model_file = ensure_model(&ai_dir, model.clone(), &cancel, report)?;
                 report(format!("Loading {} into VRAM…", model.short_label()), 0, 0);
-                ManagedServer::start(&server_exe, &model_file, model.clone(), &cancel)
+                ManagedServer::start(&server_exe, &model_file, &cancel)
             })();
             let mut inner = service.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if inner.load_generation != generation {

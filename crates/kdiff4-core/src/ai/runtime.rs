@@ -380,16 +380,11 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
 pub(crate) struct ManagedServer {
     child: Child,
     port: u16,
-    model: AiModel,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 
 impl ManagedServer {
-    pub(crate) fn model(&self) -> AiModel {
-        self.model.clone()
-    }
-
     pub(crate) fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
@@ -399,13 +394,13 @@ impl ManagedServer {
     }
 
     /// Starts `llama-server` on an ephemeral loopback port, trying GPU offload first and automatically falling back to CPU (`--n-gpu-layers 0`) if the GPU startup crashes.
-    pub(crate) fn start(server_exe: &Path, model_file: &Path, model: AiModel, cancel: &AtomicBool) -> Result<Self, String> {
-        match start_with_gpu_layers(server_exe, model_file, model.clone(), "99", cancel) {
+    pub(crate) fn start(server_exe: &Path, model_file: &Path, cancel: &AtomicBool) -> Result<Self, String> {
+        match start_with_gpu_layers(server_exe, model_file, "99", cancel) {
             Ok(server) => Ok(server),
             Err(error) if error == "canceled" => Err(error),
             Err(gpu_error) => {
                 log::warn!("ai: GPU startup failed ({gpu_error}); retrying with CPU");
-                start_with_gpu_layers(server_exe, model_file, model, "0", cancel)
+                start_with_gpu_layers(server_exe, model_file, "0", cancel)
             }
         }
     }
@@ -425,7 +420,7 @@ impl Drop for ManagedServer {
 }
 
 
-fn start_with_gpu_layers(server_exe: &Path, model_file: &Path, model: AiModel, gpu_layers: &str, cancel: &AtomicBool) -> Result<ManagedServer, String> {
+fn start_with_gpu_layers(server_exe: &Path, model_file: &Path, gpu_layers: &str, cancel: &AtomicBool) -> Result<ManagedServer, String> {
     if cancel.load(Ordering::Acquire) {
         return Err("canceled".to_string());
     }
@@ -473,7 +468,7 @@ fn start_with_gpu_layers(server_exe: &Path, model_file: &Path, model: AiModel, g
             }
         });
     }
-    let mut server = ManagedServer { child, port, model, stderr_tail };
+    let mut server = ManagedServer { child, port, stderr_tail };
     wait_for_health(&mut server, cancel)?;
     Ok(server)
 }
