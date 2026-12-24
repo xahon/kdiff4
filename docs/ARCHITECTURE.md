@@ -54,7 +54,7 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | core | `normalizer.rs` | turns the lines of all source documents into tokens |
 | core | `error.rs` | core's errors and their conversion to protocol errors |
 | core | `builtin_engine.rs` | the built-in engine: rows, regions and statuses on top of `imara-diff`, and the character-level diffs of a row |
-| core | `similar_lines.rs` | pairing the lines of a changed chunk by how alike they are (character pairs of the trimmed lines), with the lines between similar pairs paired by position, and the score of a row that decides whether a region keeps those rows |
+| core | `similar_lines.rs` | pairing the lines of a changed chunk by how alike they are (character pairs of the trimmed lines): `chunk_rows` for 2-way hunks and `best_row_pairs` for placing unanchored lines in 3-way combined regions, breaking ties toward non-equal rows |
 | core | `whitespace_char_diff.rs` | the character-level diff of one chunk with whitespace ignored: each document's lines joined without whitespace, diffed by the engine as one line, and mapped back to runs per line with whitespace plain |
 | core | `fine_diff.rs` | the changed columns of two lines, found the way kdiff3 does (its own match search and the merging of short matches; unlike kdiff3, a change starts at its first differing character), for the built-in engine's character-level diffs |
 | core | `engine_registry.rs` | the engine registry |
@@ -368,24 +368,23 @@ The sections below, from 2-way diff through Regions and rows, describe the built
 
 ### 2-way diff
 
-A thin wrapper over `imara-diff`: it diffs the token sequences of two documents with the configured algorithm and returns the changed ranges. Histogram is the default; Myers with try hard is the minimal Myers variant, and try hard does nothing for Histogram.
+A thin wrapper over `imara-diff`: it diffs the token sequences of two documents with the configured algorithm and returns the changed ranges. Histogram is the default; Myers with try hard is the minimal Myers variant, and try hard does nothing for Histogram. Hunks are postprocessed with `imara_diff::IndentHeuristic` (using each line's indentation level with tab width 4) so ambiguous deletion and insertion boundaries stay aligned with code blocks instead of sliding blindly downward.
 
-The diff of A and B gives its rows directly: equal lines share a row, the lines of one changed range are paired by position, and the rest of the longer side gets rows of its own.
+Equal stretches between changed hunks become Unchanged regions with one-to-one rows. Inside each changed hunk, lines are paired by similarity (`similar_lines::chunk_rows`) when `pair_similar_lines` is on, or by position otherwise, and the rest of the longer side gets rows of its own.
 
 ### Regions and rows
 
-3-way mode builds rows from two 2-way diffs, then regions from the rows:
+3-way mode segments documents from the two 2-way diffs before building rows inside each segment:
 
-1. Diff A with B and A with C, and pair their lines as in 2-way mode. Every line of A now has a partner in B and in C, or none.
-2. Each line of A gets one row with both partners. Lines of B and C without a line of A, which come between the same two lines of A, are diffed with each other and paired the same way, so equal lines of B and C share a row instead of being stacked. They are placed before the next line of A.
-3. A row whose lines are equal in every document is stable. Runs of stable rows become Unchanged regions; the runs between them become changed regions. So changes from B and C that overlap, or meet at the same position of A, join into one region.
-4. The status of each region follows from comparing its hunks. A conflict is a whitespace conflict when hunks B and C are equal once all whitespace, line breaks included, is removed.
+1. Diff A with B and A with C (with `IndentHeuristic` postprocessing).
+2. Walk both hunk lists in order and separate disjoint hunks (matching kdiff3): a change that touches only B or only C forms its own `Changed in B` or `Changed in C` region, even when adjacent to a non-overlapping change on the other side (a pure deletion touching a pure insertion stays separate, while a modification touching a pure insertion merges so equal lines can align). Only hunks that overlap on A (transitively) merge into a combined region.
+3. For an Unchanged segment, emit one-to-one rows. For a one-sided segment (`OnlyB` or `OnlyC`), pair A with the changed side (`similar_lines::chunk_rows` when `pair_similar_lines` is on, or by position) and mirror A into the unchanged side.
+4. For a combined segment (`Both`), build an anchor-first skeleton from the exact equal pairs of A with B, A with C, and monotonic exact equal pairs of B with C whose A-index windows overlap (so off-by-one equal lines of B and C align across rows that also hold A). Then fill remaining unanchored lines in two phases for A, C, then B: Phase 1 skips spans that contain any equal pair of the other two documents so adjacent unanchored lines get rows first, and Phase 2 fills the rest. With `pair_similar_lines` on, `similar_lines::best_row_pairs` anchors missing lines to their best matching rows (breaking ties toward non-equal rows), and gaps preserve void rows on equal pairs of the other two documents.
+5. The status of each region follows from comparing its hunks. A conflict is a whitespace conflict when hunks B and C are equal once all whitespace, line breaks included, is removed.
 
-2-way mode builds its regions from its rows the same way.
+`similar_lines` pairs lines in order so that pairs at least 50% alike (twice the common pairs of adjacent characters over all of them, leading and trailing whitespace left out) are as alike as possible in total. Chunks of more than 250,000 line pairs fall back to positional pairing.
 
-With `pair_similar_lines` (on by default), every changed region is paired again from its hunks alone, the same way, except that the lines of a changed chunk are paired by how alike they are: in order, so that the pairs at least 50% alike (twice the common pairs of adjacent characters over all of them, leading and trailing whitespace left out) are as alike as possible in total. The lines between such pairs are paired by position, so a chunk without similar lines keeps its rows. The region takes the new rows only when they score higher than its rows by position, counting 1000 for each two equal lines in a row and the similarity for each two lines at least 50% alike, and when none of them is equal in every document. Hunks and statuses never change, only the rows inside a region: a line that changed a little keeps its partner even when lines were added before it, and equal lines of B and C still share a row before any similar ones do, as in kdiff3. Chunks of more than 250,000 line pairs are paired by position.
-
-Pairing B and C across rows that also hold a line of A (kdiff3 `Diff3AlignBC`) is not implemented yet; the built-in engine reports that option as not honored.
+Monotonic B-vs-C alignment inside combined conflict regions is always active in the built-in engine; the optional `align_b_with_c` toggle (`ComparisonOptions::align_b_with_c`, kdiff3 `Diff3AlignBC`) is not exposed by the built-in engine's capabilities.
 
 Character-level diffs are computed by the session with the comparison (on open, reload and new comparison options) for every row whose lines are not all present and equal, and sent in the snapshot, per source document and line. Rows depend only on the comparison, so edits of D, which only join regions and keep their rows, never make them stale. Each line of a row is diffed by characters with every other line in the row, the way kdiff3 does it (`fine_diff.rs`: its own match search, not an LCS, short matches merged into the change next to them, and, unlike kdiff3, each change starting at its first differing character when the lines have a long match; the pairs are A with B, B with C and C with A, because the result depends on the direction), and the result is a list of char runs covering the line: each run says in which documents of the row its characters are the same. A void is never the same. Above the line length limit two different lines are different as a whole. An engine without character-level diffs, or one that fails, leaves every line unmarked.
 

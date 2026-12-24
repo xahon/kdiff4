@@ -1,9 +1,9 @@
 use std::ops::Range;
 
-use imara_diff::{Algorithm, Diff, Hunk, InternedInput, Interner};
+use imara_diff::{Algorithm, Diff, IndentHeuristic, IndentLevel, InternedInput, Interner};
 use kdiff4_protocol::engine::{
     CharDiff, CharRun, CompareInput, Comparison, ComparisonEngine, ComparisonOptions, DiffAlgorithm, EngineCapabilities, EngineError, HunkChange, Job, MergeStatus, Region,
-    RegionStatus, Row, SourceLines, Token,
+    RegionStatus, Row, SourceLines,
 };
 
 use crate::fine_diff;
@@ -40,24 +40,11 @@ impl ComparisonEngine for BuiltinEngine {
         }
         let algorithm = algorithm(input.options);
         let steps = input.sources.len() as u64;
-        let rows = match input.sources.as_slice() {
-            [a, b] => {
-                job.check_canceled()?;
-                let rows = pairs(algorithm, a, b, false);
-                job.report(1, steps);
-                rows.into_iter().map(|(line_a, line_b)| vec![line_a, line_b]).collect()
-            }
-            [a, b, c] => three_way_rows(algorithm, a, b, c, false, Some((job, steps)))?,
+        let regions = match input.sources.as_slice() {
+            [a, b] => self.compare_two_way(algorithm, a, b, input.options.pair_similar_lines, job, steps)?,
+            [a, b, c] => self.compare_three_way(algorithm, a, b, c, input.options.pair_similar_lines, job, steps)?,
             sources => return Err(EngineError::InvalidInput(format!("{} source documents, expected 2 or 3", sources.len()))),
         };
-        job.check_canceled()?;
-        let mut regions = self.regions(input, rows)?;
-        if input.options.pair_similar_lines {
-            for region in regions.iter_mut().filter(|region| !matches!(region.status, RegionStatus::Diff(HunkChange::Unchanged) | RegionStatus::Merge(MergeStatus::Unchanged))) {
-                job.check_canceled()?;
-                pair_similar_rows(algorithm, input, region)?;
-            }
-        }
         job.report(steps, steps);
         Ok(Comparison { regions })
     }
@@ -113,42 +100,100 @@ impl ComparisonEngine for BuiltinEngine {
 }
 
 impl BuiltinEngine {
-    /// Runs of rows where every document has an equal line become unchanged regions; the runs between them are changed regions.
-    fn regions(&self, input: &CompareInput<'_>, rows: Vec<Vec<Option<usize>>>) -> Result<Vec<Region>, EngineError> {
+    fn compare_two_way(&self, algorithm: Algorithm, a: &SourceLines<'_>, b: &SourceLines<'_>, similar: bool, job: &Job<'_>, steps: u64) -> Result<Vec<Region>, EngineError> {
+        job.check_canceled()?;
+        let hunks = diff_hunks(algorithm, a, b);
+        job.report(1, steps);
         let mut regions = Vec::new();
-        let mut cursor = vec![0; input.sources.len()];
-        let mut run: Vec<Row> = Vec::new();
-        let mut run_stable = false;
-        for lines in rows {
-            let stable = is_stable(input, &lines);
-            if !run.is_empty() && stable != run_stable {
-                regions.push(self.region(input, std::mem::take(&mut run), &mut cursor)?);
+        let (mut cur_a, mut cur_b) = (0, 0);
+        for (ha, hb) in hunks {
+            if cur_a < ha.start {
+                let len = ha.start - cur_a;
+                let rows = (0..len).map(|offset| Row { lines: vec![Some(cur_a + offset), Some(cur_b + offset)] }).collect();
+                regions.push(Region {
+                    hunks: vec![cur_a..ha.start, cur_b..cur_b + len],
+                    status: RegionStatus::Diff(HunkChange::Unchanged),
+                    rows,
+                });
             }
-            run_stable = stable;
-            run.push(Row { lines });
+            let rows = two_way_chunk_rows(a, b, &ha, &hb, similar)
+                .into_iter()
+                .map(|(line_a, line_b)| Row { lines: vec![line_a, line_b] })
+                .collect();
+            let status = self.classify(&[a.slice(ha.clone()), b.slice(hb.clone())])?;
+            regions.push(Region { hunks: vec![ha.clone(), hb.clone()], status, rows });
+            cur_a = ha.end;
+            cur_b = hb.end;
         }
-        if !run.is_empty() {
-            regions.push(self.region(input, run, &mut cursor)?);
+        if cur_a < a.len() {
+            let len = a.len() - cur_a;
+            let rows = (0..len).map(|offset| Row { lines: vec![Some(cur_a + offset), Some(cur_b + offset)] }).collect();
+            regions.push(Region {
+                hunks: vec![cur_a..a.len(), cur_b..cur_b + len],
+                status: RegionStatus::Diff(HunkChange::Unchanged),
+                rows,
+            });
         }
         Ok(regions)
     }
 
-    fn region(&self, input: &CompareInput<'_>, rows: Vec<Row>, cursor: &mut [usize]) -> Result<Region, EngineError> {
-        let hunks: Vec<Range<usize>> = cursor
-            .iter_mut()
-            .enumerate()
-            .map(|(document, start)| {
-                let count = rows.iter().filter(|row| row.lines[document].is_some()).count();
-                let hunk = start.clone()..start.clone() + count;
-                *start += count;
-                hunk
-            })
-            .collect();
-        let lines: Vec<SourceLines<'_>> = input.sources.iter().zip(&hunks).map(|(source, hunk)| source.slice(hunk.clone())).collect();
-        let status = self.classify(&lines)?;
-        Ok(Region { hunks, status, rows })
+    fn compare_three_way(&self, algorithm: Algorithm, a: &SourceLines<'_>, b: &SourceLines<'_>, c: &SourceLines<'_>, similar: bool, job: &Job<'_>, steps: u64) -> Result<Vec<Region>, EngineError> {
+        job.check_canceled()?;
+        let hunks_ab = diff_hunks(algorithm, a, b);
+        job.report(1, steps);
+        job.check_canceled()?;
+        let hunks_ac = diff_hunks(algorithm, a, c);
+        job.report(2, steps);
+        job.check_canceled()?;
+        let segments = three_way_segments(a.len(), &hunks_ab, &hunks_ac);
+        let mut regions = Vec::with_capacity(segments.len());
+        for segment in segments {
+            match segment {
+                ThreeWaySegment::Unchanged { a: ha, b: hb, c: hc } => {
+                    let rows = (0..ha.len())
+                        .map(|offset| Row {
+                            lines: vec![Some(ha.start + offset), Some(hb.start + offset), Some(hc.start + offset)],
+                        })
+                        .collect();
+                    regions.push(Region {
+                        hunks: vec![ha, hb, hc],
+                        status: RegionStatus::Merge(MergeStatus::Unchanged),
+                        rows,
+                    });
+                }
+                ThreeWaySegment::OnlyB { a: ha, b: hb, c: hc } => {
+                    let rows = two_way_chunk_rows(a, b, &ha, &hb, similar)
+                        .into_iter()
+                        .map(|(line_a, line_b)| {
+                            let line_c = line_a.clone().map(|line| hc.start + (line - ha.start));
+                            Row { lines: vec![line_a, line_b, line_c] }
+                        })
+                        .collect();
+                    let status = self.classify(&[a.slice(ha.clone()), b.slice(hb.clone()), c.slice(hc.clone())])?;
+                    regions.push(Region { hunks: vec![ha, hb, hc], status, rows });
+                }
+                ThreeWaySegment::OnlyC { a: ha, b: hb, c: hc } => {
+                    let rows = two_way_chunk_rows(a, c, &ha, &hc, similar)
+                        .into_iter()
+                        .map(|(line_a, line_c)| {
+                            let line_b = line_a.clone().map(|line| hb.start + (line - ha.start));
+                            Row { lines: vec![line_a, line_b, line_c] }
+                        })
+                        .collect();
+                    let status = self.classify(&[a.slice(ha.clone()), b.slice(hb.clone()), c.slice(hc.clone())])?;
+                    regions.push(Region { hunks: vec![ha, hb, hc], status, rows });
+                }
+                ThreeWaySegment::Both { a: ha, b: hb, c: hc, ab, ac } => {
+                    let rows = three_way_rows_aligned(algorithm, a, b, c, &ha, &hb, &hc, &hunks_ab[ab], &hunks_ac[ac], similar);
+                    let status = self.classify(&[a.slice(ha.clone()), b.slice(hb.clone()), c.slice(hc.clone())])?;
+                    regions.push(Region { hunks: vec![ha, hb, hc], status, rows });
+                }
+            }
+        }
+        Ok(regions)
     }
 }
+
 
 fn algorithm(options: &ComparisonOptions) -> Algorithm {
     match (options.algorithm, options.try_hard) {
@@ -158,157 +203,428 @@ fn algorithm(options: &ComparisonOptions) -> Algorithm {
     }
 }
 
-fn diff_hunks(algorithm: Algorithm, before: Vec<u32>, after: Vec<u32>) -> Vec<Hunk> {
+
+fn intern_source(interner: &mut Interner<u32>, indents: &mut Vec<IndentLevel>, source: &SourceLines<'_>, target: &mut Vec<imara_diff::Token>) {
+    target.reserve(source.len());
+    for (line, token) in source.lines.iter().zip(source.tokens.iter()) {
+        let id = interner.intern(token.0.clone());
+        if id.0 as usize == indents.len() {
+            indents.push(IndentLevel::for_line(line.chars(), 4));
+        }
+        target.push(id);
+    }
+}
+
+
+fn diff_hunks(algorithm: Algorithm, before: &SourceLines<'_>, after: &SourceLines<'_>) -> Vec<(Range<usize>, Range<usize>)> {
     let mut input = InternedInput {
         before: Vec::new(),
         after: Vec::new(),
         interner: Interner::new(before.len() + after.len()),
     };
-    input.update_before(before.into_iter());
-    input.update_after(after.into_iter());
+    let mut indents = Vec::with_capacity(before.len() + after.len());
+    intern_source(&mut input.interner, &mut indents, before, &mut input.before);
+    intern_source(&mut input.interner, &mut indents, after, &mut input.after);
     let mut diff = Diff::compute(algorithm, &input);
-    diff.postprocess_no_heuristic(&input);
-    diff.hunks().collect()
+    diff.postprocess_with_heuristic(&input, IndentHeuristic::new(|token: imara_diff::Token| indents[token.0 as usize]));
+    diff.hunks().map(|hunk| (range(&hunk.before), range(&hunk.after))).collect()
 }
+
 
 fn range(range: &Range<u32>) -> Range<usize> {
     range.start as usize..range.end as usize
 }
 
-/// Rows of a 2-way alignment of `left` and `right`: equal lines share a row, the lines of a changed chunk are paired by how alike they are with `similar`, otherwise by position, and the rest of the longer side gets rows of its own.
-fn pairs(algorithm: Algorithm, left: &SourceLines<'_>, right: &SourceLines<'_>, similar: bool) -> Vec<(Option<usize>, Option<usize>)> {
-    let values = |tokens: &[Token]| tokens.iter().map(|token| token.0.clone()).collect::<Vec<u32>>();
-    let mut rows = Vec::with_capacity(left.len().max(right.len()));
-    let (left_lines, right_lines) = (left.lines, right.lines);
-    let (left, right) = (left.tokens, right.tokens);
-    let (mut next_left, mut next_right) = (0, 0);
-    let equal_rows = |rows: &mut Vec<(Option<usize>, Option<usize>)>, next_left: &mut usize, next_right: &mut usize, end_left: usize| {
-        while *next_left < end_left {
-            rows.push((Some(next_left.clone()), Some(next_right.clone())));
-            *next_left += 1;
-            *next_right += 1;
-        }
-    };
-    for hunk in diff_hunks(algorithm, values(left), values(right)) {
-        let (before, after) = (range(&hunk.before), range(&hunk.after));
-        equal_rows(&mut rows, &mut next_left, &mut next_right, before.start.clone());
-        if similar {
-            let chunk = similar_lines::chunk_rows(left_lines.get(before.clone()).unwrap_or(&[]), right_lines.get(after.clone()).unwrap_or(&[]));
-            rows.extend(chunk.into_iter().map(|(line_before, line_after)| (line_before.map(|line| line + before.start), line_after.map(|line| line + after.start))));
-        } else {
-            let paired = before.len().min(after.len());
-            rows.extend((0..paired).map(|offset| (Some(before.start + offset), Some(after.start + offset))));
-            rows.extend((before.start + paired..before.end).map(|line| (Some(line), None)));
-            rows.extend((after.start + paired..after.end).map(|line| (None, Some(line))));
-        }
-        next_left = before.end;
-        next_right = after.end;
-    }
-    equal_rows(&mut rows, &mut next_left, &mut next_right, left.len());
-    rows
-}
 
-/// How the lines of B or C relate to the lines of A.
-struct Pairing {
-    /// Per line of A, the line in the same row.
-    partners: Vec<Option<usize>>,
-    /// Per line of A, and once more after the last one: the lines with no line of A in their row that come right before it.
-    unpaired: Vec<Range<usize>>,
-}
-
-impl Pairing {
-    fn new(rows: Vec<(Option<usize>, Option<usize>)>, a_count: usize) -> Pairing {
-        let mut partners = vec![None; a_count];
-        let mut unpaired = vec![0..0; a_count + 1];
-        let mut pending: Option<Range<usize>> = None;
-        for (line_a, line) in rows {
-            match line_a {
-                Some(line_a) => {
-                    unpaired[line_a] = pending.take().unwrap_or(0..0);
-                    partners[line_a] = line;
-                }
-                None => {
-                    let Some(line) = line else { continue };
-                    pending = Some(pending.map_or(line..line + 1, |range| range.start..line + 1));
-                }
-            }
-        }
-        unpaired[a_count] = pending.unwrap_or(0..0);
-        Pairing { partners, unpaired }
-    }
-}
-
-/// B and C are each aligned with A. Lines of B and C between the same two lines of A are aligned with each other, so equal ones share a row.
-fn three_way_rows(algorithm: Algorithm, a: &SourceLines<'_>, b: &SourceLines<'_>, c: &SourceLines<'_>, similar: bool, job: Option<(&Job<'_>, u64)>) -> Result<Vec<Vec<Option<usize>>>, EngineError> {
-    let step = |done: u64| -> Result<(), EngineError> {
-        if let Some((job, steps)) = job {
-            job.check_canceled()?;
-            job.report(done, steps.clone());
-        }
-        Ok(())
-    };
-    let with_b = Pairing::new(pairs(algorithm, a, b, similar), a.len());
-    step(1)?;
-    let with_c = Pairing::new(pairs(algorithm, a, c, similar), a.len());
-    step(2)?;
-    let mut rows = Vec::new();
-    for line_a in 0..=a.len() {
-        let (run_b, run_c) = (with_b.unpaired[line_a].clone(), with_c.unpaired[line_a].clone());
-        if !run_b.is_empty() || !run_c.is_empty() {
-            for (line_b, line_c) in pairs(algorithm, &b.slice(run_b.clone()), &c.slice(run_c.clone()), similar) {
-                rows.push(vec![None, line_b.map(|line| line + run_b.start), line_c.map(|line| line + run_c.start)]);
-            }
-        }
-        if line_a < a.len() {
-            rows.push(vec![Some(line_a.clone()), with_b.partners[line_a].clone(), with_c.partners[line_a].clone()]);
-        }
-    }
-    Ok(rows)
-}
-
-/// Pairs the rows of a changed region again, from its hunks alone, by how alike their lines are. The new rows are kept when they score higher (see `similar_lines::row_score`) and no row of them has an equal line in every document, so the region keeps its hunks and status and only its rows change.
-fn pair_similar_rows(algorithm: Algorithm, input: &CompareInput<'_>, region: &mut Region) -> Result<(), EngineError> {
-    let hunks: Vec<SourceLines<'_>> = input.sources.iter().zip(region.hunks.iter()).map(|(source, hunk)| source.slice(hunk.clone())).collect();
-    let relative = match hunks.as_slice() {
-        [a, b] => pairs(algorithm, a, b, true).into_iter().map(|(line_a, line_b)| vec![line_a, line_b]).collect(),
-        [a, b, c] => three_way_rows(algorithm, a, b, c, true, None)?,
-        _ => return Ok(()),
-    };
-    let texts = |row: &[Option<usize>], base: &dyn Fn(usize) -> usize| -> Vec<Option<&str>> {
-        row.iter()
-            .enumerate()
-            .map(|(document, line)| line.and_then(|line| input.sources[document].lines.get(base(document) + line).copied()))
+fn two_way_chunk_rows(left: &SourceLines<'_>, right: &SourceLines<'_>, before: &Range<usize>, after: &Range<usize>, similar: bool) -> Vec<(Option<usize>, Option<usize>)> {
+    if similar {
+        let chunk = similar_lines::chunk_rows(left.lines.get(before.clone()).unwrap_or(&[]), right.lines.get(after.clone()).unwrap_or(&[]));
+        chunk
+            .into_iter()
+            .map(|(line_before, line_after)| (line_before.map(|line| line + before.start), line_after.map(|line| line + after.start)))
             .collect()
-    };
-    let starts: Vec<usize> = region.hunks.iter().map(|hunk| hunk.start.clone()).collect();
-    let current: u32 = region.rows.iter().map(|row| similar_lines::row_score(&texts(&row.lines, &|_| 0))).sum();
-    let candidate: u32 = relative.iter().map(|row| similar_lines::row_score(&texts(row, &|document| starts[document]))).sum();
-    let all_equal = |row: &Vec<Option<usize>>| {
-        let lines = texts(row, &|document| starts[document]);
-        lines.iter().all(Option::is_some) && lines.windows(2).all(|pair| pair[0] == pair[1])
-    };
-    if candidate <= current || relative.iter().any(all_equal) {
-        return Ok(());
+    } else {
+        let paired = before.len().min(after.len());
+        let mut rows: Vec<(Option<usize>, Option<usize>)> = (0..paired).map(|offset| (Some(before.start + offset), Some(after.start + offset))).collect();
+        rows.extend((before.start + paired..before.end).map(|line| (Some(line), None)));
+        rows.extend((after.start + paired..after.end).map(|line| (None, Some(line))));
+        rows
     }
-    region.rows = relative
+}
+
+
+enum ThreeWaySegment {
+    Unchanged { a: Range<usize>, b: Range<usize>, c: Range<usize> },
+    OnlyB { a: Range<usize>, b: Range<usize>, c: Range<usize> },
+    OnlyC { a: Range<usize>, b: Range<usize>, c: Range<usize> },
+    Both { a: Range<usize>, b: Range<usize>, c: Range<usize>, ab: Range<usize>, ac: Range<usize> },
+}
+
+
+fn hunks_overlap(first: &(Range<usize>, Range<usize>), second: &(Range<usize>, Range<usize>)) -> bool {
+    let (a1, o1) = first;
+    let (a2, o2) = second;
+    match (a1.is_empty(), a2.is_empty()) {
+        (true, true) => a1.start == a2.start,
+        (false, false) => a1.start < a2.end && a2.start < a1.end,
+        (true, false) => (a2.start < a1.start && a1.start < a2.end) || ((a1.start == a2.start || a1.start == a2.end) && !o2.is_empty()),
+        (false, true) => (a1.start < a2.start && a2.start < a1.end) || ((a2.start == a1.start || a2.start == a1.end) && !o1.is_empty()),
+    }
+}
+
+
+fn three_way_segments(a_len: usize, hunks_ab: &[(Range<usize>, Range<usize>)], hunks_ac: &[(Range<usize>, Range<usize>)]) -> Vec<ThreeWaySegment> {
+    let mut segments = Vec::new();
+    let (mut cur_a, mut cur_b, mut cur_c) = (0, 0, 0);
+    let (mut ib, mut ic) = (0, 0);
+    let push_unchanged = |segments: &mut Vec<ThreeWaySegment>, cur_a: &mut usize, cur_b: &mut usize, cur_c: &mut usize, target_a: usize| {
+        if target_a > *cur_a {
+            let len = target_a - *cur_a;
+            segments.push(ThreeWaySegment::Unchanged {
+                a: cur_a.clone()..target_a,
+                b: cur_b.clone()..cur_b.clone() + len,
+                c: cur_c.clone()..cur_c.clone() + len,
+            });
+            *cur_a += len;
+            *cur_b += len;
+            *cur_c += len;
+        }
+    };
+    while ib < hunks_ab.len() || ic < hunks_ac.len() {
+        if ib < hunks_ab.len() && ic < hunks_ac.len() && hunks_overlap(&hunks_ab[ib], &hunks_ac[ic]) {
+            let (mut end_ib, mut end_ic) = (ib + 1, ic + 1);
+            loop {
+                if end_ib < hunks_ab.len() && hunks_overlap(&hunks_ab[end_ib], &hunks_ac[end_ic - 1]) {
+                    end_ib += 1;
+                } else if end_ic < hunks_ac.len() && hunks_overlap(&hunks_ab[end_ib - 1], &hunks_ac[end_ic]) {
+                    end_ic += 1;
+                } else {
+                    break;
+                }
+            }
+            let a_start = hunks_ab[ib].0.start.min(hunks_ac[ic].0.start);
+            let a_end = hunks_ab[end_ib - 1].0.end.max(hunks_ac[end_ic - 1].0.end);
+            push_unchanged(&mut segments, &mut cur_a, &mut cur_b, &mut cur_c, a_start);
+            let b_end = hunks_ab[end_ib - 1].1.end + (a_end - hunks_ab[end_ib - 1].0.end);
+            let c_end = hunks_ac[end_ic - 1].1.end + (a_end - hunks_ac[end_ic - 1].0.end);
+            segments.push(ThreeWaySegment::Both {
+                a: cur_a..a_end,
+                b: cur_b..b_end,
+                c: cur_c..c_end,
+                ab: ib..end_ib,
+                ac: ic..end_ic,
+            });
+            cur_a = a_end;
+            cur_b = b_end;
+            cur_c = c_end;
+            ib = end_ib;
+            ic = end_ic;
+            continue;
+        }
+        let take_b = match (ib < hunks_ab.len(), ic < hunks_ac.len()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => (hunks_ab[ib].0.start, !hunks_ab[ib].0.is_empty()) <= (hunks_ac[ic].0.start, !hunks_ac[ic].0.is_empty()),
+        };
+        if take_b {
+            let (ha, hb) = &hunks_ab[ib];
+            push_unchanged(&mut segments, &mut cur_a, &mut cur_b, &mut cur_c, ha.start);
+            let c_end = cur_c + ha.len();
+            segments.push(ThreeWaySegment::OnlyB {
+                a: ha.clone(),
+                b: hb.clone(),
+                c: cur_c..c_end,
+            });
+            cur_a = ha.end;
+            cur_b = hb.end;
+            cur_c = c_end;
+            ib += 1;
+        } else {
+            let (ha, hc) = &hunks_ac[ic];
+            push_unchanged(&mut segments, &mut cur_a, &mut cur_b, &mut cur_c, ha.start);
+            let b_end = cur_b + ha.len();
+            segments.push(ThreeWaySegment::OnlyC {
+                a: ha.clone(),
+                b: cur_b..b_end,
+                c: hc.clone(),
+            });
+            cur_a = ha.end;
+            cur_b = b_end;
+            cur_c = hc.end;
+            ic += 1;
+        }
+    }
+    push_unchanged(&mut segments, &mut cur_a, &mut cur_b, &mut cur_c, a_len);
+    segments
+}
+
+
+fn extract_equal_maps(a_len: usize, other_len: usize, a_base: usize, other_base: usize, hunks: &[(Range<usize>, Range<usize>)]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut eq_other = vec![None; a_len];
+    let mut eq_a = vec![None; other_len];
+    let (mut ia, mut io) = (0, 0);
+    for (ha, ho) in hunks {
+        let a_start = ha.start - a_base;
+        let a_end = ha.end - a_base;
+        let o_end = ho.end - other_base;
+        while ia < a_start {
+            eq_other[ia] = Some(io.clone());
+            eq_a[io] = Some(ia.clone());
+            ia += 1;
+            io += 1;
+        }
+        ia = a_end;
+        io = o_end;
+    }
+    while ia < a_len {
+        eq_other[ia] = Some(io.clone());
+        eq_a[io] = Some(ia.clone());
+        ia += 1;
+        io += 1;
+    }
+    (eq_other, eq_a)
+}
+
+
+fn equal_pairs(before_len: usize, after_len: usize, hunks: &[(Range<usize>, Range<usize>)]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::with_capacity(before_len.min(after_len));
+    let (mut ib, mut ia) = (0, 0);
+    for (hb, ha) in hunks {
+        while ib < hb.start {
+            pairs.push((ib.clone(), ia.clone()));
+            ib += 1;
+            ia += 1;
+        }
+        ib = hb.end;
+        ia = ha.end;
+    }
+    while ib < before_len && ia < after_len {
+        pairs.push((ib.clone(), ia.clone()));
+        ib += 1;
+        ia += 1;
+    }
+    pairs
+}
+
+
+fn a_bounds(eq_a: &[Option<usize>], a_len: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut lo = vec![0; eq_a.len()];
+    let mut hi = vec![a_len; eq_a.len()];
+    let mut last = 0;
+    for (idx, mapped) in eq_a.iter().enumerate() {
+        if let Some(ia) = mapped {
+            lo[idx] = ia.clone();
+            last = ia + 1;
+        } else {
+            lo[idx] = last;
+        }
+    }
+    let mut next = a_len;
+    for (idx, mapped) in eq_a.iter().enumerate().rev() {
+        if let Some(ia) = mapped {
+            hi[idx] = ia.clone();
+            next = ia.clone();
+        } else {
+            hi[idx] = next;
+        }
+    }
+    (lo, hi)
+}
+
+
+fn three_way_rows_aligned(
+    algorithm: Algorithm,
+    a: &SourceLines<'_>,
+    b: &SourceLines<'_>,
+    c: &SourceLines<'_>,
+    ha: &Range<usize>,
+    hb: &Range<usize>,
+    hc: &Range<usize>,
+    hunks_ab: &[(Range<usize>, Range<usize>)],
+    hunks_ac: &[(Range<usize>, Range<usize>)],
+    similar: bool,
+) -> Vec<Row> {
+    let a_seg = a.slice(ha.clone());
+    let b_seg = b.slice(hb.clone());
+    let c_seg = c.slice(hc.clone());
+    let (eq_b, eq_a_of_b) = extract_equal_maps(a_seg.len(), b_seg.len(), ha.start, hb.start, hunks_ab);
+    let (eq_c, eq_a_of_c) = extract_equal_maps(a_seg.len(), c_seg.len(), ha.start, hc.start, hunks_ac);
+    let bc_hunks = diff_hunks(algorithm, &b_seg, &c_seg);
+    let (a_lo_b, a_hi_b) = a_bounds(&eq_a_of_b, a_seg.len());
+    let (a_lo_c, a_hi_c) = a_bounds(&eq_a_of_c, a_seg.len());
+    let bc_anchors: Vec<(usize, usize, usize)> = equal_pairs(b_seg.len(), c_seg.len(), &bc_hunks)
         .into_iter()
-        .map(|row| Row {
-            lines: row.into_iter().enumerate().map(|(document, line)| line.map(|line| line + starts[document])).collect(),
+        .filter_map(|(ib, ic)| {
+            if eq_a_of_b[ib].is_some() || eq_a_of_c[ic].is_some() {
+                return None;
+            }
+            let lo = a_lo_b[ib].max(a_lo_c[ic]);
+            let hi = a_hi_b[ib].min(a_hi_c[ic]);
+            (lo <= hi).then_some((lo, ib, ic))
         })
         .collect();
-    Ok(())
+    let mut rows: Vec<[Option<usize>; 3]> = Vec::new();
+    let mut bc_idx = 0;
+    for ia in 0..=a_seg.len() {
+        while bc_idx < bc_anchors.len() && bc_anchors[bc_idx].0 == ia {
+            let (_, ib, ic) = bc_anchors[bc_idx];
+            rows.push([None, Some(ib), Some(ic)]);
+            bc_idx += 1;
+        }
+        if ia < a_seg.len() && (eq_b[ia].is_some() || eq_c[ia].is_some()) {
+            rows.push([Some(ia), eq_b[ia].clone(), eq_c[ia].clone()]);
+        }
+    }
+    let seg_sources = [a_seg, b_seg, c_seg];
+    for skip_equal_pair_spans in [true, false] {
+        for doc in [0, 2, 1] {
+            fill_column(&mut rows, doc, &seg_sources, similar, skip_equal_pair_spans);
+        }
+    }
+    rows.into_iter()
+        .map(|row| Row {
+            lines: vec![
+                row[0].map(|line| line + ha.start),
+                row[1].map(|line| line + hb.start),
+                row[2].map(|line| line + hc.start),
+            ],
+        })
+        .collect()
 }
 
-fn is_stable(input: &CompareInput<'_>, lines: &[Option<usize>]) -> bool {
-    let tokens: Option<Vec<Token>> = input
-        .sources
+
+fn fill_column(rows: &mut Vec<[Option<usize>; 3]>, doc: usize, sources: &[SourceLines<'_>; 3], similar: bool, skip_equal_pair_spans: bool) {
+    let doc_len = sources[doc].len();
+    let (other_first, other_second) = match doc {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let mut out: Vec<[Option<usize>; 3]> = Vec::with_capacity(rows.len().max(doc_len));
+    let mut prev_row = 0;
+    let mut prev_line = 0;
+    for row_idx in 0..=rows.len() {
+        let (next_row, next_line) = if row_idx < rows.len() {
+            let Some(line) = rows[row_idx][doc] else { continue };
+            (row_idx, line)
+        } else {
+            (rows.len(), doc_len)
+        };
+        fill_span(&mut out, &rows[prev_row..next_row], prev_line..next_line, doc, other_first, other_second, sources, similar, skip_equal_pair_spans);
+        if row_idx < rows.len() {
+            out.push(rows[row_idx].clone());
+            prev_row = row_idx + 1;
+            prev_line = next_line + 1;
+        }
+    }
+    *rows = out;
+}
+
+
+fn fill_span(
+    out: &mut Vec<[Option<usize>; 3]>,
+    span: &[[Option<usize>; 3]],
+    missing: Range<usize>,
+    doc: usize,
+    other_first: usize,
+    other_second: usize,
+    sources: &[SourceLines<'_>; 3],
+    similar: bool,
+    skip_equal_pair_spans: bool,
+) {
+    if missing.is_empty() {
+        out.extend_from_slice(span);
+        return;
+    }
+    if span.is_empty() {
+        for line in missing {
+            let mut row = [None; 3];
+            row[doc] = Some(line);
+            out.push(row);
+        }
+        return;
+    }
+    let row_equal_pair: Vec<bool> = span
         .iter()
-        .zip(lines)
-        .map(|(source, line)| line.and_then(|line| source.tokens.get(line).cloned()))
+        .map(|row| match (row[other_first], row[other_second]) {
+            (Some(first), Some(second)) => sources[other_first].tokens[first] == sources[other_second].tokens[second],
+            _ => false,
+        })
         .collect();
-    match tokens {
-        Some(tokens) => tokens.iter().all(|token| *token == tokens[0]),
-        None => false,
+    if skip_equal_pair_spans && row_equal_pair.iter().any(|equal| *equal) {
+        out.extend_from_slice(span);
+        return;
+    }
+    let anchors = if similar {
+        let missing_lines: Vec<&str> = missing.clone().map(|line| sources[doc].lines[line]).collect();
+        let row_texts: Vec<Vec<&str>> = span
+            .iter()
+            .map(|row| {
+                [other_first, other_second]
+                    .into_iter()
+                    .filter_map(|other| row[other].map(|line| sources[other].lines[line]))
+                    .collect()
+            })
+            .collect();
+        similar_lines::best_row_pairs(&missing_lines, &row_texts, &row_equal_pair)
+    } else {
+        Vec::new()
+    };
+    let mut next_missing = missing.start;
+    let mut next_row = 0;
+    for (mi, ri) in anchors {
+        let line = missing.start + mi;
+        fill_subspan(out, &span[next_row..ri], &row_equal_pair[next_row..ri], next_missing..line, doc);
+        let mut row = span[ri].clone();
+        row[doc] = Some(line);
+        out.push(row);
+        next_missing = line + 1;
+        next_row = ri + 1;
+    }
+    fill_subspan(out, &span[next_row..], &row_equal_pair[next_row..], next_missing..missing.end, doc);
+}
+
+
+fn fill_subspan(out: &mut Vec<[Option<usize>; 3]>, span: &[[Option<usize>; 3]], equal_pair: &[bool], missing: Range<usize>, doc: usize) {
+    if missing.is_empty() {
+        out.extend_from_slice(span);
+        return;
+    }
+    let open_non_equal: Vec<usize> = equal_pair.iter().enumerate().filter_map(|(idx, equal)| (!equal).then_some(idx)).collect();
+    if !open_non_equal.is_empty() && open_non_equal.len() < span.len() {
+        let paired = missing.len().min(open_non_equal.len());
+        let last_target = open_non_equal[paired - 1];
+        let mut target_idx = 0;
+        for (row_idx, source_row) in span.iter().enumerate() {
+            if target_idx < paired && row_idx == open_non_equal[target_idx] {
+                let mut row = source_row.clone();
+                row[doc] = Some(missing.start + target_idx);
+                out.push(row);
+                target_idx += 1;
+                if row_idx == last_target {
+                    for line in missing.start + paired..missing.end {
+                        let mut extra = [None; 3];
+                        extra[doc] = Some(line);
+                        out.push(extra);
+                    }
+                }
+            } else {
+                out.push(source_row.clone());
+            }
+        }
+        return;
+    }
+    let paired = missing.len().min(span.len());
+    for offset in 0..paired {
+        let mut row = span[offset].clone();
+        row[doc] = Some(missing.start + offset);
+        out.push(row);
+    }
+    out.extend_from_slice(&span[paired..]);
+    for line in missing.start + paired..missing.end {
+        let mut row = [None; 3];
+        row[doc] = Some(line);
+        out.push(row);
     }
 }
 
@@ -366,7 +682,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
-    use kdiff4_protocol::engine::{ManualAlignment, Progress, run_comparison};
+    use kdiff4_protocol::engine::{ManualAlignment, Progress, Token, run_comparison};
     use proptest::collection::vec;
     use proptest::prelude::*;
     use proptest::sample::select;
@@ -511,10 +827,285 @@ mod tests {
     }
 
     #[test]
-    fn adjacent_changes_join() {
+    fn adjacent_non_overlapping_changes_stay_separate() {
         let comparison = Documents::new(&[&["x", "y"], &["X", "y"], &["x", "Y"]]).compare(&[]);
-        assert_eq!(summary(&comparison), [(vec![0..2, 0..2, 0..2], RegionStatus::Merge(MergeStatus::Conflict))]);
+        assert_eq!(
+            summary(&comparison),
+            [
+                (vec![0..1, 0..1, 0..1], RegionStatus::Merge(MergeStatus::ChangedInB)),
+                (vec![1..2, 1..2, 1..2], RegionStatus::Merge(MergeStatus::ChangedInC)),
+            ]
+        );
         assert_eq!(rows(&comparison), [vec![Some(0), Some(0), Some(0)], vec![Some(1), Some(1), Some(1)]]);
+    }
+
+
+    #[test]
+    fn deleted_block_in_b_and_adjacent_change_in_c_form_separate_regions() {
+        let documents = Documents::new(&[
+            &["Some big", "block", "of", "text", "Target line(A)"],
+            &["Target line(A)"],
+            &["Some big", "block", "of", "text", "Target line(C)"],
+        ]);
+        for algorithm in [DiffAlgorithm::Histogram, DiffAlgorithm::Myers] {
+            for pair_similar_lines in [true, false] {
+                let options = ComparisonOptions {
+                    algorithm,
+                    pair_similar_lines,
+                    ..ComparisonOptions::default()
+                };
+                let comparison = documents.compare_with(&[], &options).unwrap();
+                assert_eq!(
+                    summary(&comparison),
+                    [
+                        (vec![0..4, 0..0, 0..4], RegionStatus::Merge(MergeStatus::ChangedInB)),
+                        (vec![4..5, 0..1, 4..5], RegionStatus::Merge(MergeStatus::ChangedInC)),
+                    ],
+                    "{algorithm:?}, pair_similar_lines={pair_similar_lines}"
+                );
+                assert_eq!(
+                    rows(&comparison),
+                    [
+                        vec![Some(0), None, Some(0)],
+                        vec![Some(1), None, Some(1)],
+                        vec![Some(2), None, Some(2)],
+                        vec![Some(3), None, Some(3)],
+                        vec![Some(4), Some(0), Some(4)],
+                    ],
+                    "{algorithm:?}, pair_similar_lines={pair_similar_lines}"
+                );
+            }
+        }
+    }
+
+
+    #[test]
+    fn deleted_block_in_c_and_adjacent_change_in_b_form_separate_regions() {
+        let documents = Documents::new(&[
+            &["Some big", "block", "of", "text", "Target line(A)"],
+            &["Some big", "block", "of", "text", "Target line(B)"],
+            &["Target line(A)"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [
+                (vec![0..4, 0..4, 0..0], RegionStatus::Merge(MergeStatus::ChangedInC)),
+                (vec![4..5, 4..5, 0..1], RegionStatus::Merge(MergeStatus::ChangedInB)),
+            ]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [
+                vec![Some(0), Some(0), None],
+                vec![Some(1), Some(1), None],
+                vec![Some(2), Some(2), None],
+                vec![Some(3), Some(3), None],
+                vec![Some(4), Some(4), Some(0)],
+            ]
+        );
+    }
+
+
+    #[test]
+    fn cpp_repeated_block_header_stays_aligned_with_indent_heuristic() {
+        let documents = Documents::new(&[
+            &["void f() {", "    if (cond) {", "        oldWork();", "    }", "    if (cond) {", "        targetA();", "    }", "}"],
+            &["void f() {", "    if (cond) {", "        targetA();", "    }", "}"],
+            &["void f() {", "    if (cond) {", "        oldWork();", "    }", "    if (cond) {", "        targetC();", "    }", "}"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [
+                (vec![0..1, 0..1, 0..1], UNCHANGED_3),
+                (vec![1..4, 1..1, 1..4], RegionStatus::Merge(MergeStatus::ChangedInB)),
+                (vec![4..5, 1..2, 4..5], UNCHANGED_3),
+                (vec![5..6, 2..3, 5..6], RegionStatus::Merge(MergeStatus::ChangedInC)),
+                (vec![6..8, 3..5, 6..8], UNCHANGED_3),
+            ]
+        );
+    }
+
+
+    #[test]
+    fn deleted_block_in_b_stays_aligned_when_b_also_changes_target_line() {
+        let documents = Documents::new(&[
+            &["Some big", "block", "of", "text", "Target line(A)"],
+            &["Target line(B)"],
+            &["Some big", "block", "of", "text", "Target line(C)"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [(vec![0..5, 0..1, 0..5], RegionStatus::Merge(MergeStatus::Conflict))]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [
+                vec![Some(0), None, Some(0)],
+                vec![Some(1), None, Some(1)],
+                vec![Some(2), None, Some(2)],
+                vec![Some(3), None, Some(3)],
+                vec![Some(4), Some(0), Some(4)],
+            ]
+        );
+    }
+
+
+    #[test]
+    fn shared_block_in_b_and_c_aligns_even_when_target_line_differs_completely() {
+        let documents = Documents::new(&[
+            &["alpha"],
+            &["Some big", "block", "of", "text", "beta"],
+            &["Some big", "block", "of", "text", "gamma"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [(vec![0..1, 0..5, 0..5], RegionStatus::Merge(MergeStatus::Conflict))]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [
+                vec![None, Some(0), Some(0)],
+                vec![None, Some(1), Some(1)],
+                vec![None, Some(2), Some(2)],
+                vec![None, Some(3), Some(3)],
+                vec![Some(0), Some(4), Some(4)],
+            ]
+        );
+    }
+
+
+    #[test]
+    fn shared_block_in_b_and_c_after_target_line_aligns_cleanly() {
+        let documents = Documents::new(&[
+            &["alpha"],
+            &["beta", "Some big", "block", "of", "text"],
+            &["gamma", "Some big", "block", "of", "text"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [(vec![0..1, 0..5, 0..5], RegionStatus::Merge(MergeStatus::Conflict))]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [
+                vec![Some(0), Some(0), Some(0)],
+                vec![None, Some(1), Some(1)],
+                vec![None, Some(2), Some(2)],
+                vec![None, Some(3), Some(3)],
+                vec![None, Some(4), Some(4)],
+            ]
+        );
+    }
+
+
+    #[test]
+    fn shared_block_in_b_and_c_with_extra_base_lines_preserves_voids() {
+        let documents = Documents::new(&[
+            &["alpha", "omega"],
+            &["Some big", "block", "of", "text", "beta"],
+            &["Some big", "block", "of", "text", "gamma"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [(vec![0..2, 0..5, 0..5], RegionStatus::Merge(MergeStatus::Conflict))]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [
+                vec![None, Some(0), Some(0)],
+                vec![None, Some(1), Some(1)],
+                vec![None, Some(2), Some(2)],
+                vec![None, Some(3), Some(3)],
+                vec![Some(0), Some(4), Some(4)],
+                vec![Some(1), None, None],
+            ]
+        );
+    }
+
+
+    #[test]
+    fn off_by_one_equal_lines_in_b_and_c_align_inside_conflict() {
+        let documents = Documents::new(&[
+            &["a", "m", "b"],
+            &["x", "shared", "b"],
+            &["a", "shared", "y"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [(vec![0..3, 0..3, 0..3], RegionStatus::Merge(MergeStatus::Conflict))]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [
+                vec![Some(0), Some(0), Some(0)],
+                vec![Some(1), Some(1), Some(1)],
+                vec![Some(2), Some(2), Some(2)],
+            ]
+        );
+    }
+
+
+    #[test]
+    fn pure_deletion_touching_pure_insertion_stays_separate() {
+        let documents = Documents::new(&[
+            &["del1", "del2", "tail"],
+            &["tail"],
+            &["del1", "del2", "ins", "tail"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [
+                (vec![0..2, 0..0, 0..2], RegionStatus::Merge(MergeStatus::ChangedInB)),
+                (vec![2..2, 0..0, 2..3], RegionStatus::Merge(MergeStatus::ChangedInC)),
+                (vec![2..3, 0..1, 3..4], UNCHANGED_3),
+            ]
+        );
+    }
+
+
+    #[test]
+    fn modification_touching_pure_insertion_stays_merged() {
+        let documents = Documents::new(&[
+            &["aaa"],
+            &["bbb", "    aaa"],
+            &["aaa", "    aaa"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [(vec![0..1, 0..2, 0..2], RegionStatus::Merge(MergeStatus::Conflict))]
+        );
+        assert_eq!(
+            rows(&comparison),
+            [vec![Some(0), Some(0), Some(0)], vec![None, Some(1), Some(1)]]
+        );
+    }
+
+
+    #[test]
+    fn overlapping_deletion_and_inner_edit_stay_one_conflict() {
+        let documents = Documents::new(&[
+            &["keep", "line1", "line2", "line3", "end"],
+            &["keep", "end"],
+            &["keep", "line1", "LINE2", "line3", "end"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [
+                (vec![0..1, 0..1, 0..1], UNCHANGED_3),
+                (vec![1..4, 1..1, 1..4], RegionStatus::Merge(MergeStatus::Conflict)),
+                (vec![4..5, 1..2, 4..5], UNCHANGED_3),
+            ]
+        );
     }
 
     #[test]

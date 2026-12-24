@@ -26,7 +26,7 @@ Status: planned backlog. This document captures the remaining improvement findin
 - **Remaining kdiff3 CLI options** (`src/main.rs`):
   - Implement `--auto` / `--noauto` (headless auto-merge and save when no conflicts remain, falling back to GUI when unresolved conflicts exist), `-m` / `--merge`, `--cs KEY=VALUE`, `--config FILE`, `--confighelp`, and the ignorable compatibility flags (`-u`, `--query`, `--html`, `--abort`) documented in `docs/ARCHITECTURE.md`.
 - **3-way B-vs-C alignment** (`crates/kdiff4-core/src/builtin_engine.rs`):
-  - Implement `ComparisonOptions::align_b_with_c` (kdiff3 `Diff3AlignBC`) so equal lines introduced in both B and C inside a conflict region pair cleanly instead of opposing each other as unrelated changes.
+  - Monotonic B-vs-C alignment inside combined conflict regions is now enabled by default in the built-in engine. Only exposing an optional `ComparisonOptions::align_b_with_c` toggle (kdiff3 `Diff3AlignBC`) remains if needed.
 
 ---
 

@@ -53,21 +53,53 @@ pub fn chunk_rows(before: &[&str], after: &[&str]) -> Vec<(Option<usize>, Option
 }
 
 
-/// How good a row is for a reader, as the sum over each two lines it shows: 1000 for equal lines, their similarity for lines at least `MIN_SIMILARITY` alike, and nothing otherwise. Equal lines outweigh any number of similar ones, so rows that keep equal lines of two documents together win, like kdiff3's.
-pub fn row_score(lines: &[Option<&str>]) -> u32 {
-    let present: Vec<&str> = lines.iter().flatten().copied().collect();
-    let mut score = 0;
-    for (index, first) in present.iter().enumerate() {
-        for second in present[index + 1..].iter() {
-            score += if first == second {
-                1000
-            } else {
-                let alike = similarity(first, &bigrams(first), second, &bigrams(second));
-                if alike >= MIN_SIMILARITY { alike } else { 0 }
-            };
+/// Pairs lines of `missing` with `rows` in order to maximize similarity (at least `MIN_SIMILARITY`), breaking ties in favor of rows where `!row_equal_pair[j]`. Returns strictly increasing `(missing_idx, row_idx)` pairs.
+pub fn best_row_pairs(missing: &[&str], rows: &[Vec<&str>], row_equal_pair: &[bool]) -> Vec<(usize, usize)> {
+    if missing.is_empty() || rows.is_empty() || missing.len().saturating_mul(rows.len()) > MAX_CELLS {
+        return Vec::new();
+    }
+    let missing_grams: Vec<Vec<u32>> = missing.iter().map(|line| bigrams(line)).collect();
+    let row_grams: Vec<Vec<Vec<u32>>> = rows.iter().map(|row| row.iter().map(|line| bigrams(line)).collect()).collect();
+    let weight = |i: usize, j: usize| -> u32 {
+        let alike = rows[j]
+            .iter()
+            .zip(&row_grams[j])
+            .map(|(line, grams)| similarity(missing[i], &missing_grams[i], line, grams))
+            .max()
+            .unwrap_or(0);
+        if alike >= MIN_SIMILARITY {
+            alike * 2 + u32::from(!row_equal_pair.get(j).copied().unwrap_or(false))
+        } else {
+            0
+        }
+    };
+    let columns = rows.len() + 1;
+    let mut best = vec![0u32; (missing.len() + 1) * columns];
+    for i in 1..=missing.len() {
+        for j in 1..=rows.len() {
+            let skip = best[(i - 1) * columns + j].max(best[i * columns + j - 1]);
+            let w = weight(i - 1, j - 1);
+            let pair = if w > 0 { best[(i - 1) * columns + j - 1] + w } else { 0 };
+            best[i * columns + j] = skip.max(pair);
         }
     }
-    score
+    let mut anchors = Vec::new();
+    let (mut i, mut j) = (missing.len(), rows.len());
+    while i > 0 && j > 0 {
+        let here = best[i * columns + j];
+        let w = weight(i - 1, j - 1);
+        if w > 0 && here == best[(i - 1) * columns + j - 1] + w {
+            anchors.push((i - 1, j - 1));
+            i -= 1;
+            j -= 1;
+        } else if here == best[(i - 1) * columns + j] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    anchors.reverse();
+    anchors
 }
 
 
@@ -166,19 +198,34 @@ mod tests {
 
 
     #[test]
-    fn equal_lines_outweigh_similar_ones() {
-        assert_eq!(row_score(&[Some("aaa"), None, Some("aaa")]), 1000);
-        assert_eq!(row_score(&[Some("x = 1;"), Some("x = 2;")]), 60);
-        assert_eq!(row_score(&[Some("alpha"), Some("omega")]), 0);
-        assert_eq!(row_score(&[Some("aaa")]), 0);
-    }
-
-
-    #[test]
     fn huge_chunks_are_paired_by_position() {
         let before = vec!["x"; 600];
         let after = vec!["y"; 600];
         assert_eq!(rows(&before, &after).len(), 600);
         assert!(rows(&before, &after).iter().all(|(first, second)| first == second));
+    }
+
+
+    #[test]
+    fn best_row_pairs_matches_most_similar_row() {
+        let missing = ["return compute(x, y, z);"];
+        let rows = vec![vec!["Some big block"], vec!["return compute(x, y);"]];
+        assert_eq!(best_row_pairs(&missing, &rows, &[false, false]), [(0, 1)]);
+    }
+
+
+    #[test]
+    fn best_row_pairs_breaks_ties_toward_non_equal_rows() {
+        let missing = ["Target line(A)"];
+        let rows = vec![vec!["Target line(A)", "Target line(A)"], vec!["Target line(A)"]];
+        assert_eq!(best_row_pairs(&missing, &rows, &[true, false]), [(0, 1)]);
+    }
+
+
+    #[test]
+    fn best_row_pairs_returns_empty_above_max_cells() {
+        let missing = vec!["x"; 600];
+        let rows = vec![vec!["x"]; 600];
+        assert!(best_row_pairs(&missing, &rows, &vec![false; 600]).is_empty());
     }
 }

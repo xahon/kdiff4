@@ -272,9 +272,9 @@ fn moved_and_changed_cpp() {
     check_case(
         "moved_and_changed_cpp",
         Counts {
-            differences: 8,
-            conflicts: 2,
-            unresolved: 2,
+            differences: 9,
+            conflicts: 1,
+            unresolved: 1,
         },
     );
 }
