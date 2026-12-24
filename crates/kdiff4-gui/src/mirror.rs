@@ -97,6 +97,7 @@ pub struct Mirror {
     /// Per region, its merge state; empty without D.
     merge: Vec<RegionMerge>,
     conflicts: ConflictCounts,
+    differences: DifferenceCounts,
     /// D's rows: its lines and the placeholders of unresolved conflicts, without folds.
     output_rows: RowMap,
     /// `output_rows` with D's folds folded.
@@ -142,6 +143,7 @@ impl Mirror {
             folded_row_maps: Vec::new(),
             merge: snapshot.merge,
             conflicts: ConflictCounts::default(),
+            differences: DifferenceCounts::default(),
             output_rows: RowMap::default(),
             folded_output_rows: RowMap::default(),
             folds: Default::default(),
@@ -156,6 +158,7 @@ impl Mirror {
             alignments: snapshot.alignments,
         };
         mirror.refresh_conflicts();
+        mirror.refresh_differences();
         mirror.refresh_rows();
         mirror
     }
@@ -196,6 +199,7 @@ impl Mirror {
         let fits = current.revision == self.revision && current.region.is_none_or(|region| region < self.comparison.regions.len());
         if fits {
             self.current_region = current.region.clone();
+            self.refresh_differences();
         }
         fits
     }
@@ -435,8 +439,13 @@ impl Mirror {
 
     /// Where the current region is among the regions that differ; `None` for a merge, which counts its conflicts instead.
     pub fn difference_counts(&self) -> Option<DifferenceCounts> {
+        (!self.is_merge()).then_some(self.differences.clone())
+    }
+
+    fn refresh_differences(&mut self) {
         if self.is_merge() {
-            return None;
+            self.differences = DifferenceCounts::default();
+            return;
         }
         let regions = &self.comparison.regions;
         let total = regions
@@ -447,7 +456,7 @@ impl Mirror {
             .current_region
             .filter(|index| regions.get(*index).is_some_and(differs))
             .map(|index| regions[..=index].iter().filter(|region| differs(region)).count());
-        Some(DifferenceCounts { current, total })
+        self.differences = DifferenceCounts { current, total };
     }
 
     fn refresh_conflicts(&mut self) {
@@ -501,6 +510,7 @@ impl Mirror {
         self.merge.splice(range, update.merge);
         self.refresh_conflicts();
         self.current_region = Some(update.at);
+        self.refresh_differences();
         self.refresh_rows();
         true
     }

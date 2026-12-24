@@ -12,7 +12,10 @@ pub struct Folds {
 
 impl Folds {
     /// Takes the ranges the engine found, sorted by start. Folds that are no longer a range are unfolded.
-    pub fn set_ranges(&mut self, ranges: Vec<Range<usize>>) {
+    pub fn set_ranges(&mut self, mut ranges: Vec<Range<usize>>) {
+        if !ranges.is_sorted_by_key(|range| range.start.clone()) {
+            ranges.sort_by_key(|range| (range.start.clone(), std::cmp::Reverse(range.end.clone())));
+        }
         self.folded.retain(|fold| ranges.contains(fold));
         self.ranges = ranges;
     }
@@ -32,13 +35,15 @@ impl Folds {
 
     /// The range whose header is `line`.
     pub fn range_at(&self, line: usize) -> Option<Range<usize>> {
-        self.ranges.iter().find(|range| range.start == line).cloned()
+        let index = self.ranges.partition_point(|range| range.start < line);
+        self.ranges.get(index).filter(|range| range.start == line).cloned()
     }
 
 
     /// Whether the range whose header is `line` is folded.
     pub fn is_folded(&self, line: usize) -> bool {
-        self.folded.iter().any(|fold| fold.start == line)
+        let index = self.folded.partition_point(|fold| fold.start < line);
+        self.folded.get(index).is_some_and(|fold| fold.start == line)
     }
 
 
@@ -331,5 +336,21 @@ mod tests {
         folds.edited(1, 5, 1);
         assert_eq!(folds.folded(), [8..10]);
         assert_eq!(folds.ranges(), [8..10]);
+    }
+
+
+    #[test]
+    fn range_at_and_is_folded_handle_unsorted_ranges_and_missing_lines() {
+        let mut folds = folds(&[10..15, 2..6, 2..4, 20..25]);
+        assert_eq!(folds.range_at(2), Some(2..6));
+        assert_eq!(folds.range_at(10), Some(10..15));
+        assert_eq!(folds.range_at(20), Some(20..25));
+        assert_eq!(folds.range_at(3), None);
+        assert_eq!(folds.range_at(100), None);
+        assert!(!folds.is_folded(10));
+        assert!(folds.fold(10..15));
+        assert!(folds.is_folded(10));
+        assert!(!folds.is_folded(2));
+        assert!(!folds.is_folded(11));
     }
 }

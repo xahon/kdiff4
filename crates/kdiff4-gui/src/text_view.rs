@@ -54,7 +54,7 @@ pub const FOLD_ELLIPSIS: &str = "...";
 const FOLD_ELLIPSIS_GAP: f32 = 0.5;
 const FOLD_ELLIPSIS_PADDING: f32 = 0.25;
 /// Maximum number of shaped row galleys kept per pane cache before evicting the least recently used half.
-const MAX_GALLEY_CACHE_ENTRIES: usize = 512;
+const MAX_GALLEY_CACHE_ENTRIES: usize = 1024;
 
 
 /// Bumps the font generation counter stored in egui context data so cached row galleys rebuild after monospace font family changes.
@@ -72,8 +72,94 @@ fn font_generation_id() -> Id {
 }
 
 
-fn font_generation(ctx: &egui::Context) -> u64 {
+pub(crate) fn font_generation(ctx: &egui::Context) -> u64 {
     ctx.data(|data| data.get_temp::<u64>(font_generation_id()).unwrap_or(0))
+}
+
+
+struct MarginGlyphs {
+    digits: [Arc<Galley>; 10],
+    marks: [Arc<Galley>; 4],
+    char_width: f32,
+    uniform_digits: bool,
+}
+
+
+impl MarginGlyphs {
+    fn mark(&self, mark: Mark) -> Arc<Galley> {
+        let index = match mark {
+            Mark::Source(Document::A) => 0,
+            Mark::Source(Document::B) => 1,
+            Mark::Source(Document::C) => 2,
+            Mark::Source(Document::D) | Mark::Modified => 3,
+        };
+        self.marks[index].clone()
+    }
+}
+
+
+#[derive(PartialEq, Eq)]
+struct MarginGlyphsKey {
+    font_gen: u64,
+    pixels_per_point_bits: u32,
+    font_size_bits: u32,
+    font_family: egui::FontFamily,
+    weak_text: Color32,
+    text: Color32,
+}
+
+
+struct MarginGlyphsEntry {
+    key: MarginGlyphsKey,
+    glyphs: Arc<MarginGlyphs>,
+}
+
+
+fn margin_glyphs_id() -> Id {
+    Id::unique("kdiff4_margin_glyphs")
+}
+
+
+fn cached_margin_glyphs(ui: &Ui, font_id: &FontId, palette: &Palette) -> Arc<MarginGlyphs> {
+    let slot: Arc<Mutex<Option<MarginGlyphsEntry>>> = ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_insert_with(margin_glyphs_id(), || Arc::new(Mutex::new(None)))
+            .clone()
+    });
+    let key = MarginGlyphsKey {
+        font_gen: font_generation(ui.ctx()),
+        pixels_per_point_bits: ui.ctx().pixels_per_point().to_bits(),
+        font_size_bits: font_id.size.to_bits(),
+        font_family: font_id.family.clone(),
+        weak_text: palette.weak_text.clone(),
+        text: palette.text.clone(),
+    };
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = guard.as_ref()
+        && entry.key == key
+    {
+        return entry.glyphs.clone();
+    }
+    let painter = ui.painter();
+    let digits: [Arc<Galley>; 10] = std::array::from_fn(|digit| {
+        painter.layout_no_wrap(digit.to_string(), font_id.clone(), palette.weak_text.clone())
+    });
+    let marks = [
+        painter.layout_no_wrap("A".to_string(), font_id.clone(), palette.text.clone()),
+        painter.layout_no_wrap("B".to_string(), font_id.clone(), palette.text.clone()),
+        painter.layout_no_wrap("C".to_string(), font_id.clone(), palette.text.clone()),
+        painter.layout_no_wrap("M".to_string(), font_id.clone(), palette.text.clone()),
+    ];
+    let char_width = digits[0].size().x;
+    let uniform_digits = digits.iter().all(|galley| (galley.size().x - char_width).abs() < 0.01);
+    let glyphs = Arc::new(MarginGlyphs { digits, marks, char_width, uniform_digits });
+    *guard = Some(MarginGlyphsEntry { key, glyphs: glyphs.clone() });
+    glyphs
+}
+
+
+/// Cached width of one monospace `'0'` digit cell for `font_id`.
+pub(crate) fn char_width(ui: &Ui, font_id: &FontId, palette: &Palette) -> f32 {
+    cached_margin_glyphs(ui, font_id, palette).char_width
 }
 
 
@@ -348,6 +434,55 @@ impl Whitespace {
     }
 }
 
+
+/// Up to two line-ending whitespace markers (e.g. CR+LF) stored inline without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Terminators {
+    items: [Whitespace; 2],
+    len: u8,
+}
+
+
+impl Default for Terminators {
+    fn default() -> Self {
+        Terminators { items: [Whitespace::LineFeed; 2], len: 0 }
+    }
+}
+
+
+impl Terminators {
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    pub fn as_slice(&self) -> &[Whitespace] {
+        &self.items[..self.len()]
+    }
+
+    fn push(&mut self, whitespace: Whitespace) {
+        if usize::from(self.len) < self.items.len() {
+            self.items[usize::from(self.len)] = whitespace;
+            self.len += 1;
+        }
+    }
+}
+
+
+impl std::ops::Deref for Terminators {
+    type Target = [Whitespace];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+
+impl<const N: usize> PartialEq<[Whitespace; N]> for Terminators {
+    fn eq(&self, other: &[Whitespace; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// The caret and selection, in lines, and the void row the caret sits on, if it is in a void.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caret {
@@ -416,7 +551,7 @@ struct MenuTarget {
     marks: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewResponse {
     pub pointer: Option<PointerAction>,
     pub menu: Option<MenuAction>,
@@ -430,6 +565,28 @@ pub struct ViewResponse {
     pub text_rect: Option<Rect>,
     /// Width of one monospace character cell in this view.
     pub char_width: f32,
+    /// Clipped screen rectangle of this view, used to pre-consume vertical wheel input on the next frame.
+    pub pane_rect: Rect,
+    /// Layer containing this view, so foreground popups block wheel pre-consumption.
+    pub pane_layer: LayerId,
+}
+
+
+impl Default for ViewResponse {
+    fn default() -> Self {
+        ViewResponse {
+            pointer: None,
+            menu: None,
+            page_rows: 0,
+            viewport: Viewport::default(),
+            wheel: Wheel::default(),
+            horizontal: HorizontalScroll::default(),
+            text_rect: None,
+            char_width: 0.0,
+            pane_rect: Rect::NOTHING,
+            pane_layer: LayerId::background(),
+        }
+    }
 }
 
 /// Where a view ended a frame sideways, and how far its longest line lets it go.
@@ -516,6 +673,7 @@ impl Margin {
 }
 
 /// Draws `rows` of `lines` in a scroll area, laying out only the visible rows: text with its char diff from `char_runs`, or hatching for a void, behind a margin of line numbers and gutters, with a bordered box around each region that differs and the current region's background. `caret` is drawn if it is in this view; `reveal_caret` scrolls it into view. `offset` forces the vertical scroll offset and `offset_x` the horizontal one, so several views can scroll together; the view still scrolls sideways itself, and reports where it ended. Vertical wheel scrolling is not applied but reported, for the caller to scroll with. With `folds`, a fold column right of the line numbers has a button for each fold range, shown while the pointer is over the margin and always for a fold, and a folded header row ends in the Fold Ellipsis.
+#[cfg(test)]
 pub fn show(
     ui: &mut Ui,
     id_salt: &str,
@@ -532,6 +690,28 @@ pub fn show(
     folds: Option<&Folds>,
     syntax: Option<&LineSyntaxSpans>,
 ) -> ViewResponse {
+    show_pane(ui, id_salt, lines, rows, char_runs, caret, reveal_caret, offset, offset_x, style, marks, find, folds, syntax, false)
+}
+
+
+/// Like [`show`], skipping vertical wheel extraction when the caller already applied this frame's vertical wheel events before rendering.
+pub fn show_pane(
+    ui: &mut Ui,
+    id_salt: &str,
+    lines: Lines<'_>,
+    rows: Rows<'_>,
+    char_runs: Option<CharRuns<'_>>,
+    caret: Option<Caret>,
+    reveal_caret: bool,
+    offset: Option<f32>,
+    offset_x: Option<f32>,
+    style: &ViewStyle<'_>,
+    marks: PaneMarks<'_>,
+    find: Option<FindHits<'_>>,
+    folds: Option<&Folds>,
+    syntax: Option<&LineSyntaxSpans>,
+    vertical_wheel_taken: bool,
+) -> ViewResponse {
     let palette = style.palette;
     let font_id = TextStyle::Monospace.resolve(ui.style());
     let row_height = row_height(ui);
@@ -541,7 +721,8 @@ pub fn show(
         cursor: editing::clamp_cursor(lines, caret.cursor),
         void_row: caret.void_row.filter(|row| rows.row(*row).is_some_and(|pane_row| pane_row.line.is_none())),
     });
-    let char_width = ui.painter().layout_no_wrap("0".to_string(), font_id.clone(), palette.pane_text).size().x;
+    let margin_glyphs = cached_margin_glyphs(ui, &font_id, palette);
+    let char_width = margin_glyphs.char_width;
     let alignment_geometry = cached_alignment_geometry(ui, id_salt, marks.marks, rows, lines.count(), style.alignment_color.is_some());
     let places = &alignment_geometry.places;
     let arrows = &alignment_geometry.arrows;
@@ -579,77 +760,112 @@ pub fn show(
     if let Some(x) = autoscrolled_x.or(offset_x) {
         area = area.horizontal_scroll_offset(x);
     }
-    let mut wheel = take_vertical_wheel(ui, row_height, viewport_height, style.scroll_step_rows);
-    let wheel_x = match ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+    let pane_rect = ui.clip_rect().intersect(ui.available_rect_before_wrap());
+    let pane_layer = ui.layer_id();
+    let mut wheel = if vertical_wheel_taken {
+        clear_vertical_scroll_delta_for_rect(ui.ctx(), pane_layer, pane_rect);
+        Wheel::default()
+    } else {
+        take_vertical_wheel_for_rect(ui.ctx(), pane_layer, pane_rect, row_height, viewport_height, style.scroll_step_rows)
+    };
+    let wheel_x = match ui.ctx().rect_contains_pointer(pane_layer, pane_rect) {
         true => -ui.input(|input| input.smooth_scroll_delta.x),
         false => 0.0,
     };
     // One target for the whole visible pane, so empty space, the margin and the space right of a line take the mouse too. It goes in before the scroll area, so the scroll bars floating over the text are on top of it and can be grabbed.
     let response = ui.interact(ui.available_rect_before_wrap(), ui.make_persistent_id((id_salt, "pointer")), Sense::click_and_drag());
 
+    struct VisibleRow {
+        row: usize,
+        pane_row: PaneRow,
+        rect: Rect,
+        text_rect: Rect,
+        segments: Vec<(Range<usize>, CharStyle)>,
+        galley: Option<Arc<Galley>>,
+        terminator: Terminators,
+        text_width: f32,
+        closing: Option<(usize, Range<usize>)>,
+        caret_on_void: bool,
+    }
+
     let output = ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         area.show_rows(ui, row_height, rows.len(), |ui, visible| {
             let viewport = ui.clip_rect();
             let text_clip = Rect::from_min_max(pos2(viewport.left() + margin.total(), viewport.top()), viewport.max);
-            let text_painter = ui.painter().with_clip_rect(text_clip);
             let mut boxes = Vec::new();
             let mut previous_region = None;
-            let mut galleys = galley_cache.lock().unwrap_or_else(PoisonError::into_inner);
-            for row in visible {
-                let pane_row = rows.row(row).unwrap_or_default();
-                let segments = pane_row
-                    .line
-                    .zip(char_runs)
-                    .map(|(line, runs)| char_diff::segments(runs.document.clone(), runs.lines.line(line), runs.sources.clone()))
-                    .unwrap_or_default();
-                let line_syntax = pane_row
-                    .line
-                    .filter(|_| style.syntax_highlighting)
-                    .and_then(|line| syntax.map(|spans| spans.line(line)))
-                    .unwrap_or(&[]);
-                let galley = pane_row
-                    .line
-                    .map(|line| galleys.get_or_insert(ui, font_gen, pixels_per_point_bits, lines.line(line), &segments, line_syntax, &font_id, palette));
-                let terminator = pane_row.line.map(|line| shown_terminator(lines, line, &style.whitespace)).unwrap_or_default();
-                let text_width = galley.as_ref().map_or(0.0, |galley| galley.size().x) + terminator.len() as f32 * char_width;
-                let closing = pane_row.line.filter(|_| pane_row.folded).and_then(|line| shown_closing(folds, lines, line));
-                let closing_width = closing.as_ref().map_or(0.0, |(_, token)| (FOLD_ELLIPSIS_GAP + token.len() as f32) * char_width);
-                let ellipsis_space = if pane_row.folded { FOLD_ELLIPSIS_GAP * char_width + ellipsis_width + closing_width } else { 0.0 };
-                let width = (margin.total() + text_width + ellipsis_space + CARET_WIDTH * 2.0).max(ui.available_width());
-                let (rect, _) = ui.allocate_exact_size(vec2(width, row_height), Sense::hover());
-                let text_rect = Rect::from_min_max(pos2(rect.left() + margin.total(), rect.top()), pos2(rect.right().max(viewport.right()), rect.bottom()));
-                if let Some(region) = pane_row.region
-                    && pane_row.region != previous_region
-                    && let Some(region_rect) = rows
-                        .region_rows(region)
-                        .and_then(|range| region_box(range, row, rect.top(), row_height, viewport.x_range()))
-                {
-                    if pane_row.region == style.current_region {
-                        ui.painter().rect_filled(region_rect, style.region_corner_radius, style.current_region_color);
+            let mut visible_rows = Vec::with_capacity(visible.len());
+            {
+                let mut galleys = galley_cache.lock().unwrap_or_else(PoisonError::into_inner);
+                for row in visible {
+                    let pane_row = rows.row(row).unwrap_or_default();
+                    let segments = pane_row
+                        .line
+                        .zip(char_runs)
+                        .map(|(line, runs)| char_diff::segments(runs.document.clone(), runs.lines.line(line), runs.sources.clone()))
+                        .unwrap_or_default();
+                    let line_syntax = pane_row
+                        .line
+                        .filter(|_| style.syntax_highlighting)
+                        .and_then(|line| syntax.map(|spans| spans.line(line)))
+                        .unwrap_or(&[]);
+                    let galley = pane_row
+                        .line
+                        .map(|line| galleys.get_or_insert(ui, font_gen, pixels_per_point_bits, lines.line(line), &segments, line_syntax, &font_id, palette));
+                    let terminator = pane_row.line.map(|line| shown_terminator(lines, line, &style.whitespace)).unwrap_or_default();
+                    let text_width = galley.as_ref().map_or(0.0, |galley| galley.size().x) + terminator.len() as f32 * char_width;
+                    let closing = pane_row.line.filter(|_| pane_row.folded).and_then(|line| shown_closing(folds, lines, line));
+                    let closing_width = closing.as_ref().map_or(0.0, |(_, token)| (FOLD_ELLIPSIS_GAP + token.len() as f32) * char_width);
+                    let ellipsis_space = if pane_row.folded { FOLD_ELLIPSIS_GAP * char_width + ellipsis_width + closing_width } else { 0.0 };
+                    let width = (margin.total() + text_width + ellipsis_space + CARET_WIDTH * 2.0).max(ui.available_width());
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, row_height), Sense::hover());
+                    let text_rect = Rect::from_min_max(pos2(rect.left() + margin.total(), rect.top()), pos2(rect.right().max(viewport.right()), rect.bottom()));
+                    if let Some(region) = pane_row.region
+                        && pane_row.region != previous_region
+                        && let Some(region_rect) = rows
+                            .region_rows(region)
+                            .and_then(|range| region_box(range, row, rect.top(), row_height, viewport.x_range()))
+                    {
+                        if pane_row.region == style.current_region {
+                            ui.painter().rect_filled(region_rect, style.region_corner_radius, style.current_region_color);
+                        }
+                        if pane_row.boxed {
+                            boxes.push((region_rect, pane_row.region == style.current_region));
+                        }
                     }
-                    if pane_row.boxed {
-                        boxes.push((region_rect, pane_row.region == style.current_region));
-                    }
+                    previous_region = pane_row.region;
+                    let caret_on_void = caret.and_then(|caret| caret.void_row) == Some(row);
+                    visible_rows.push(VisibleRow { row, pane_row, rect, text_rect, segments, galley, terminator, text_width, closing, caret_on_void });
                 }
-                previous_region = pane_row.region;
-                paint_margin(ui, rows, row, &pane_row, viewport.left(), rect, margin, style, &font_id);
-                if let (Some(folds), Some(line)) = (folds, pane_row.line)
+            }
+
+            // Pass 1: margins, fold buttons, alignment gutter, and a single full-height divider on `viewport` clip rect.
+            let margin_painter = ui.painter();
+            if let (Some(first), Some(last)) = (visible_rows.first(), visible_rows.last())
+                && margin.gutter_left() + margin.column > 0.0
+            {
+                let x = viewport.left() + margin.gutter_left() + margin.column + TEXT_GAP / 2.0;
+                margin_painter.vline(x, Rangef::new(first.rect.top(), last.rect.bottom()), Stroke::new(1.0, palette.void_hatch));
+            }
+            for item in &visible_rows {
+                paint_margin_row(margin_painter, rows, item.row, &item.pane_row, viewport.left(), item.rect, margin, style, &font_id, &margin_glyphs);
+                if (item.pane_row.folded || margin_hovered)
+                    && let (Some(folds), Some(line)) = (folds, item.pane_row.line)
                     && folds.range_at(line).is_some()
-                    && (pane_row.folded || margin_hovered)
                 {
-                    paint_fold_button(ui.painter(), viewport.left() + margin.fold_left(), margin.fold, rect, pane_row.folded, palette);
+                    paint_fold_button(margin_painter, viewport.left() + margin.fold_left(), margin.fold, item.rect, item.pane_row.folded, palette);
                 }
                 if let Some(color) = style.alignment_color {
-                    alignment_gutter::paint_arrows(ui.painter(), arrows, lanes, row, rows.len(), rect, viewport.left(), margin.arrows, style.inset_arrow_gap, color);
+                    alignment_gutter::paint_arrows(margin_painter, arrows, lanes, item.row, rows.len(), item.rect, viewport.left(), margin.arrows, style.inset_arrow_gap, color);
                     alignment_gutter::paint_row(
-                        ui.painter(),
+                        margin_painter,
                         marks.marks,
                         places,
                         depths,
-                        row,
+                        item.row,
                         rows.len(),
-                        rect,
+                        item.rect,
                         viewport.left() + margin.alignment_left(),
                         bar_width,
                         color,
@@ -657,55 +873,91 @@ pub fn show(
                         &font_id,
                     );
                 }
-                let caret_on_void = caret.and_then(|caret| caret.void_row) == Some(row);
-                let (Some(line), Some(galley)) = (pane_row.line, galley) else {
-                    if pane_row.conflict_marker {
+            }
+
+            // Pass 2: all row contents on `text_clip` so `clip_rect` stays constant across every row.
+            let text_painter = ui.painter().with_clip_rect(text_clip);
+            let mut pending_void: Option<(Rect, Option<Document>)> = None;
+            let mut pending_void_carets: Vec<(f32, Rect)> = Vec::new();
+            let flush_void = |pending: &mut Option<(Rect, Option<Document>)>, carets: &mut Vec<(f32, Rect)>| {
+                if let Some((void_rect, source)) = pending.take() {
+                    paint_void(&text_painter, void_rect, palette, source);
+                }
+                for (x, caret_rect) in carets.drain(..) {
+                    paint_caret(&text_painter, x, caret_rect, palette);
+                }
+            };
+            for item in visible_rows {
+                let (Some(line), Some(galley)) = (item.pane_row.line, item.galley) else {
+                    if item.pane_row.conflict_marker {
+                        flush_void(&mut pending_void, &mut pending_void_carets);
                         text_painter.text(
-                            pos2(text_rect.left(), text_rect.center().y),
+                            pos2(item.text_rect.left(), item.text_rect.center().y),
                             Align2::LEFT_CENTER,
                             CONFLICT_MARKER,
                             font_id.clone(),
                             palette.red(),
                         );
+                        if item.caret_on_void {
+                            paint_caret(&text_painter, item.text_rect.left() + CARET_WIDTH / 2.0, item.rect, palette);
+                        }
                     } else {
-                        paint_void(&text_painter, text_rect, palette, pane_row.void_source.or(char_runs.map(|runs| runs.document)));
-                    }
-                    if caret_on_void {
-                        paint_caret(&text_painter, text_rect.left() + CARET_WIDTH / 2.0, rect, palette);
+                        let source = item.pane_row.void_source.or(char_runs.map(|runs| runs.document.clone()));
+                        match &mut pending_void {
+                            Some((pending_rect, pending_source))
+                                if *pending_source == source
+                                    && (pending_rect.bottom() - item.text_rect.top()).abs() <= 0.5
+                                    && (pending_rect.left() - item.text_rect.left()).abs() <= 0.5 =>
+                            {
+                                pending_rect.max.x = pending_rect.max.x.max(item.text_rect.max.x);
+                                pending_rect.max.y = item.text_rect.max.y;
+                            }
+                            _ => {
+                                flush_void(&mut pending_void, &mut pending_void_carets);
+                                pending_void = Some((item.text_rect, source));
+                            }
+                        }
+                        if item.caret_on_void {
+                            pending_void_carets.push((item.text_rect.left() + CARET_WIDTH / 2.0, item.rect));
+                        }
                     }
                     continue;
                 };
-                let text_origin = text_rect.min + vec2(0.0, (row_height - galley.size().y) / 2.0);
-                paint_char_backgrounds(&text_painter, &segments, &galley, text_origin.x, rect, palette);
+                flush_void(&mut pending_void, &mut pending_void_carets);
+                let text_origin = item.text_rect.min + vec2(0.0, (row_height - galley.size().y) / 2.0);
+                paint_char_backgrounds(&text_painter, &item.segments, &galley, text_origin.x, item.rect, palette);
                 if let Some(find) = find {
-                    paint_find(&text_painter, find, line, &galley, text_origin.x, rect);
+                    paint_find(&text_painter, find, line, &galley, text_origin.x, item.rect);
                 }
                 if let Some(caret) = caret {
-                    paint_selection(&text_painter, lines, line, text_rect, &galley, caret.cursor, row_height, palette);
+                    paint_selection(&text_painter, lines, line, item.text_rect, &galley, caret.cursor, row_height, palette);
                 }
-                let closing_left = text_origin.x + text_width + (2.0 * FOLD_ELLIPSIS_GAP) * char_width + ellipsis_width;
+                let closing_left = text_origin.x + item.text_width + (2.0 * FOLD_ELLIPSIS_GAP) * char_width + ellipsis_width;
                 let caret_x = caret.filter(|caret| caret.void_row.is_none()).and_then(|caret| {
                     let head = caret.cursor.head;
-                    match &closing {
+                    match &item.closing {
                         _ if head.line == line => Some(text_origin.x + galley.pos_from_cursor(CCursor::new(head.column)).min.x),
                         Some((last, token)) if head.line == *last && token.start <= head.column && head.column <= token.end => Some(closing_left + (head.column - token.start) as f32 * char_width),
                         _ => None,
                     }
                 });
-                paint_whitespace(&text_painter, lines.line(line), &terminator, &galley, text_origin.x, rect, char_width, style);
-                if pane_row.folded {
-                    let left = text_origin.x + text_width + FOLD_ELLIPSIS_GAP * char_width;
-                    paint_fold_ellipsis(&text_painter, left, ellipsis_width, rect, &font_id, palette);
+                paint_whitespace(&text_painter, lines.line(line), &item.terminator, &galley, text_origin.x, item.rect, char_width, style);
+                if item.pane_row.folded {
+                    let left = text_origin.x + item.text_width + FOLD_ELLIPSIS_GAP * char_width;
+                    paint_fold_ellipsis(&text_painter, left, ellipsis_width, item.rect, &font_id, palette);
                 }
-                if let Some((last, token)) = &closing {
+                if let Some((last, token)) = &item.closing {
                     let text: String = lines.line(*last).chars().skip(token.start.clone()).take(token.len()).collect();
-                    text_painter.text(pos2(closing_left, rect.center().y), Align2::LEFT_CENTER, text, font_id.clone(), palette.pane_text);
+                    text_painter.text(pos2(closing_left, item.rect.center().y), Align2::LEFT_CENTER, text, font_id.clone(), palette.pane_text);
                 }
                 text_painter.galley(text_origin, galley, palette.pane_text);
                 if let Some(x) = caret_x {
-                    paint_caret(&text_painter, x, rect, palette);
+                    paint_caret(&text_painter, x, item.rect, palette);
                 }
             }
+            flush_void(&mut pending_void, &mut pending_void_carets);
+
+            // Pass 3: region box borders on `viewport` clip rect.
             for (region_rect, current) in boxes {
                 let color = if current {
                     palette.region_border
@@ -1008,6 +1260,8 @@ pub fn show(
         horizontal: HorizontalScroll { offset: scroll.x, max: (output.content_size.x - output.inner_rect.width()).max(0.0), wheel: wheel_x },
         text_rect: Some(text_rect),
         char_width,
+        pane_rect,
+        pane_layer,
     }
 }
 
@@ -1111,12 +1365,12 @@ pub fn row_height(ui: &Ui) -> f32 {
     ui.fonts_mut(|fonts| fonts.row_height(&font_id)) + ROW_PADDING
 }
 
-/// The vertical wheel scrolling over the view this frame, taken from egui so its scroll area doesn't apply it too. A line of a mouse wheel scrolls `step_rows` rows; trackpads scroll by their pixels. With Ctrl (zoom) or Shift (sideways) held, egui keeps the wheel.
-fn take_vertical_wheel(ui: &mut Ui, row_height: f32, page_height: f32, step_rows: usize) -> Wheel {
-    if !ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+/// The vertical wheel scrolling over `rect` on `layer_id` this frame, taken from egui so its scroll area doesn't apply it too. A line of a mouse wheel scrolls `step_rows` rows; trackpads scroll by their pixels. With Ctrl (zoom) or Shift (sideways) held, egui keeps the wheel.
+pub fn take_vertical_wheel_for_rect(ctx: &egui::Context, layer_id: LayerId, rect: Rect, row_height: f32, page_height: f32, step_rows: usize) -> Wheel {
+    if !ctx.rect_contains_pointer(layer_id, rect) {
         return Wheel::default();
     }
-    ui.input_mut(|input| {
+    ctx.input_mut(|input| {
         let mut wheel = Wheel::default();
         for event in &input.events {
             if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event
@@ -1135,6 +1389,19 @@ fn take_vertical_wheel(ui: &mut Ui, row_height: f32, page_height: f32, step_rows
         }
         wheel
     })
+}
+
+
+/// Zeroes egui's smoothed vertical scroll delta when the pointer is over `rect` on `layer_id` without Ctrl/Shift, so leftover wheel smoothing never double-scrolls the `ScrollArea`.
+pub fn clear_vertical_scroll_delta_for_rect(ctx: &egui::Context, layer_id: LayerId, rect: Rect) {
+    if !ctx.rect_contains_pointer(layer_id, rect) {
+        return;
+    }
+    ctx.input_mut(|input| {
+        if !input.modifiers.command && !input.modifiers.shift {
+            input.smooth_scroll_delta.y = 0.0;
+        }
+    });
 }
 
 /// Pixels to scroll down for `lines` wheel units down.
@@ -1251,19 +1518,46 @@ pub fn digits(line_count: usize) -> usize {
     line_count.max(1).to_string().len()
 }
 
-/// The line number, then the gutter block, labeled with its origin in D, drawn at the left edge of the view whatever the sideways scroll.
-fn paint_margin(ui: &Ui, rows: Rows<'_>, row: usize, pane_row: &PaneRow, left: f32, rect: Rect, margin: Margin, style: &ViewStyle<'_>, font_id: &FontId) {
+/// Paints a right-aligned line number at `(right_x, center_y)` using cached single-digit galleys when digit advances are uniform.
+fn paint_line_number(painter: &Painter, right_x: f32, center_y: f32, number: usize, glyphs: &MarginGlyphs, font_id: &FontId, color: Color32) {
+    if !glyphs.uniform_digits {
+        painter.text(pos2(right_x, center_y), Align2::RIGHT_CENTER, number.to_string(), font_id.clone(), color);
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    let mut value = number;
+    loop {
+        digits[count] = (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let mut x = right_x;
+    for &digit in &digits[..count] {
+        let galley = &glyphs.digits[usize::from(digit)];
+        x -= galley.size().x;
+        painter.galley(pos2(x, center_y - galley.size().y / 2.0), galley.clone(), color.clone());
+    }
+}
+
+
+/// The line number, then the gutter block, labeled with its origin in D, drawn at the left edge of the view whatever the sideways scroll. The vertical divider is painted once per pane by the caller so shapes stay batched.
+fn paint_margin_row(painter: &Painter, rows: Rows<'_>, row: usize, pane_row: &PaneRow, left: f32, rect: Rect, margin: Margin, style: &ViewStyle<'_>, font_id: &FontId, glyphs: &MarginGlyphs) {
     let palette = style.palette;
-    let painter = ui.painter();
     if margin.numbers > 0.0
         && let Some(line) = pane_row.line
     {
-        painter.text(
-            pos2(left + margin.fold_left() - MARGIN_PADDING, rect.center().y),
-            Align2::RIGHT_CENTER,
-            (line + 1).to_string(),
-            font_id.clone(),
-            palette.weak_text,
+        paint_line_number(
+            painter,
+            left + margin.fold_left() - MARGIN_PADDING,
+            rect.center().y,
+            line + 1,
+            glyphs,
+            font_id,
+            palette.weak_text.clone(),
         );
     }
     let column_left = left + margin.gutter_left();
@@ -1277,18 +1571,10 @@ fn paint_margin(ui: &Ui, rows: Rows<'_>, row: usize, pane_row: &PaneRow, left: f
         if style.margin == MarginKind::Marks
             && let Some(origin) = pane_row.origin
         {
-            painter.text(
-                pos2(column_left + margin.column / 2.0, rect.center().y),
-                Align2::CENTER_CENTER,
-                mark_letter(origin),
-                font_id.clone(),
-                palette.text,
-            );
+            let galley = glyphs.mark(origin);
+            let pos = pos2(column_left + (margin.column - galley.size().x) / 2.0, rect.center().y - galley.size().y / 2.0);
+            painter.galley(pos, galley, palette.text.clone());
         }
-    }
-    if margin.gutter_left() + margin.column > 0.0 {
-        let x = left + margin.gutter_left() + margin.column + TEXT_GAP / 2.0;
-        painter.vline(x, rect.y_range(), Stroke::new(1.0, palette.void_hatch));
     }
 }
 
@@ -1337,6 +1623,7 @@ pub(crate) fn paint_gutter_block(
     }
 }
 
+#[cfg(test)]
 pub fn mark_letter(mark: Mark) -> &'static str {
     match mark {
         Mark::Source(document) => document.letter(),
@@ -1358,15 +1645,22 @@ fn region_box(rows: Range<usize>, row: usize, row_top: f32, row_height: f32, x_r
     Some(Rect::from_x_y_ranges(x_range, Rangef::new(top, bottom)))
 }
 
-/// Diagonal stripes anchored to the screen, so the stripes of consecutive void rows join up.
+/// Diagonal stripes anchored to the screen, analytically clipped to `rect.intersect(painter.clip_rect())` so no extra clip rect splits the draw batch.
 pub fn paint_void(painter: &Painter, rect: Rect, palette: &Palette, document: Option<Document>) {
-    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let clipped = rect.intersect(painter.clip_rect());
+    if !clipped.is_positive() {
+        return;
+    }
     let stroke = Stroke::new(1.0, palette.void_hatch_of(document));
-    let first = ((rect.left() + rect.top()) / HATCH_SPACING).floor() as i64;
-    let last = ((rect.right() + rect.bottom()) / HATCH_SPACING).ceil() as i64;
+    let first = ((clipped.left() + clipped.top()) / HATCH_SPACING).floor() as i64;
+    let last = ((clipped.right() + clipped.bottom()) / HATCH_SPACING).ceil() as i64;
     for stripe in first..=last {
         let sum = stripe as f32 * HATCH_SPACING;
-        painter.line_segment([pos2(sum - rect.bottom(), rect.bottom()), pos2(sum - rect.top(), rect.top())], stroke);
+        let x0 = clipped.left().max(sum - clipped.bottom());
+        let x1 = clipped.right().min(sum - clipped.top());
+        if x0 < x1 {
+            painter.line_segment([pos2(x0, sum - x0), pos2(x1, sum - x1)], stroke);
+        }
     }
 }
 
@@ -1375,33 +1669,68 @@ fn layout(ui: &Ui, lines: Lines<'_>, row: usize, font_id: &FontId, palette: &Pal
 }
 
 /// The characters ending `line` that the whitespace settings mark: none, a line feed, a carriage return, or both.
-pub fn shown_terminator(lines: Lines<'_>, line: usize, config: &WhitespaceConfig) -> Vec<Whitespace> {
-    lines
-        .terminator(line)
-        .chars()
-        .filter_map(Whitespace::of)
-        .filter(|whitespace| whitespace.is_shown(config))
-        .collect()
+pub fn shown_terminator(lines: Lines<'_>, line: usize, config: &WhitespaceConfig) -> Terminators {
+    let mut terminators = Terminators::default();
+    if !config.render {
+        return terminators;
+    }
+    for character in lines.terminator(line).chars() {
+        if let Some(whitespace) = Whitespace::of(character)
+            && whitespace.is_shown(config)
+        {
+            terminators.push(whitespace);
+        }
+    }
+    terminators
 }
 
-/// Marks the shown whitespace inside `text`, laid out as `galley` from `left`, and then `terminator` in cells of `char_width` after the text.
+/// Marks the shown whitespace inside `text`, laid out as `galley` from `left`, and then `terminator` in cells of `char_width` after the text, skipping glyphs outside `painter.clip_rect()`.
 pub fn paint_whitespace(painter: &Painter, text: &str, terminator: &[Whitespace], galley: &Galley, left: f32, rect: Rect, char_width: f32, style: &ViewStyle<'_>) {
     if !style.whitespace.render {
         return;
     }
     let color = style.palette.weak_text.gamma_multiply(WHITESPACE_OPACITY);
-    let x_of = |column: usize| left + galley.pos_from_cursor(CCursor::new(column)).min.x;
-    for (column, character) in text.chars().enumerate() {
-        let whitespace = match Whitespace::of(character) {
-            Some(whitespace) if whitespace.is_shown(&style.whitespace) => whitespace,
-            _ => continue,
-        };
-        let cell = Rect::from_min_max(pos2(x_of(column), rect.top()), pos2(x_of(column + 1), rect.bottom()));
-        paint_whitespace_mark(painter, whitespace, cell, color);
+    let clip_x = painter.clip_rect().x_range();
+    if galley.rows.len() == 1 {
+        let row = &galley.rows[0];
+        let row_left = left + row.pos.x;
+        let glyphs = &row.glyphs;
+        let start = glyphs.partition_point(|glyph| row_left + glyph.pos.x + glyph.advance_width < clip_x.min);
+        for glyph in &glyphs[start..] {
+            let cell_left = row_left + glyph.pos.x;
+            if cell_left > clip_x.max {
+                break;
+            }
+            if let Some(whitespace) = Whitespace::of(glyph.chr).filter(|whitespace| whitespace.is_shown(&style.whitespace)) {
+                let cell = Rect::from_min_max(pos2(cell_left, rect.top()), pos2(cell_left + glyph.advance_width, rect.bottom()));
+                paint_whitespace_mark(painter, whitespace, cell, color);
+            }
+        }
+    } else {
+        let x_of = |column: usize| left + galley.pos_from_cursor(CCursor::new(column)).min.x;
+        for (column, character) in text.chars().enumerate() {
+            let whitespace = match Whitespace::of(character) {
+                Some(whitespace) if whitespace.is_shown(&style.whitespace) => whitespace,
+                _ => continue,
+            };
+            let cell_left = x_of(column);
+            if cell_left > clip_x.max {
+                break;
+            }
+            let cell_right = x_of(column + 1);
+            if cell_right < clip_x.min {
+                continue;
+            }
+            let cell = Rect::from_min_max(pos2(cell_left, rect.top()), pos2(cell_right, rect.bottom()));
+            paint_whitespace_mark(painter, whitespace, cell, color);
+        }
     }
     let end = left + galley.size().x;
     for (index, whitespace) in terminator.iter().enumerate() {
         let cell_left = end + index as f32 * char_width;
+        if cell_left + char_width < clip_x.min || cell_left > clip_x.max {
+            continue;
+        }
         let cell = Rect::from_min_max(pos2(cell_left, rect.top()), pos2(cell_left + char_width, rect.bottom()));
         paint_whitespace_mark(painter, whitespace.clone(), cell, color);
     }
@@ -1534,12 +1863,18 @@ fn char_background(style: &CharStyle, palette: &Palette) -> Color32 {
 
 /// Fills the background of each char-diff segment, over the full height of the row `rect`; the text starts at `text_left`.
 pub fn paint_char_backgrounds(painter: &Painter, segments: &[(Range<usize>, CharStyle)], galley: &Galley, text_left: f32, rect: Rect, palette: &Palette) {
+    let clip_x = painter.clip_rect().x_range();
     for (columns, char_style) in segments {
         if columns.is_empty() {
             continue;
         }
         let left = text_left + galley.pos_from_cursor(CCursor::new(columns.start.clone())).min.x;
         let right = text_left + galley.pos_from_cursor(CCursor::new(columns.end.clone())).min.x;
+        if right <= left || right < clip_x.min || left > clip_x.max {
+            continue;
+        }
+        let left = left.max(clip_x.min);
+        let right = right.min(clip_x.max);
         if right <= left {
             continue;
         }
@@ -3000,6 +3335,124 @@ mod tests {
             moved_marks[0].lines = 2..5;
             let after_move = cached_alignment_geometry(ui, "pane_a", &moved_marks, Rows::Mapped(&rows_a), 10, true);
             assert!(!Arc::ptr_eq(&first, &after_move), "changed marks must invalidate cached geometry");
+        });
+        output.textures_delta.clear();
+    }
+
+
+    #[test]
+    fn rendering_many_rows_and_voids_batches_into_a_few_clipped_primitives() {
+        let mut text = String::new();
+        let mut map_rows = Vec::new();
+        let mut line_index = 0usize;
+        for row in 0..60 {
+            let is_void = (5..15).contains(&row) || (25..28).contains(&row) || (40..50).contains(&row);
+            if is_void {
+                map_rows.push(PaneRow {
+                    region: Some(row / 10),
+                    boxed: true,
+                    block: Some(Block { index: row / 10, origin: Some(Mark::Source(Document::A)), style: Some(CharStyle::Red) }),
+                    ..PaneRow::default()
+                });
+            } else {
+                text.push_str(&format!("fn row_{row}(x: i32) {{ return x + 1; }}\n"));
+                map_rows.push(PaneRow {
+                    line: Some(line_index),
+                    region: Some(row / 10),
+                    boxed: row % 2 == 0,
+                    block: (row % 2 == 0).then_some(Block { index: row / 10, origin: Some(Mark::Source(Document::A)), style: None }),
+                    folded: row == 2,
+                    ..PaneRow::default()
+                });
+                line_index += 1;
+            }
+        }
+        let ranges = editing::editor_lines(&text);
+        let map = RowMap::from_rows(map_rows);
+        let mut folds = Folds::default();
+        folds.set_ranges(vec![1..4, 10..20]);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 900.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let lines = Lines { text: &text, ranges: &ranges };
+            let style = ViewStyle {
+                current_region: Some(1),
+                current_region_color: Color32::from_rgba_unmultiplied(100, 100, 200, 40),
+                alignment_color: Some(Color32::BLUE),
+                ..style(true, MarginKind::Gutters)
+            };
+            let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
+            show(ui, "batch_pane", lines, Rows::Mapped(&map), None, None, false, Some(0.0), None, &style, marks, None, Some(&folds), None);
+        });
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        output.textures_delta.clear();
+        assert!(primitives.len() <= 8, "expected <= 8 clipped primitives for one pane, got {}", primitives.len());
+    }
+
+
+    #[test]
+    fn paint_void_clips_segments_analytically_without_adding_clip_rects() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(20.0, 20.0), pos2(120.0, 80.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(clip);
+            paint_void(&painter, Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 50.0)), &LIGHT, Some(Document::B));
+            paint_void(&painter, Rect::from_min_max(pos2(30.0, 50.0), pos2(180.0, 120.0)), &LIGHT, Some(Document::B));
+            paint_void(&painter, Rect::from_min_max(pos2(300.0, 300.0), pos2(400.0, 400.0)), &LIGHT, Some(Document::B));
+        });
+        assert!(output.shapes.iter().all(|clipped| clipped.clip_rect == clip));
+        for clipped in &output.shapes {
+            if let Shape::LineSegment { points, .. } = &clipped.shape {
+                for point in points {
+                    assert!(
+                        point.x >= clip.left() - 0.01 && point.x <= clip.right() + 0.01 && point.y >= clip.top() - 0.01 && point.y <= clip.bottom() + 0.01,
+                        "segment endpoint {point:?} escaped clip {clip:?}"
+                    );
+                }
+            }
+        }
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        output.textures_delta.clear();
+        assert_eq!(primitives.len(), 1);
+    }
+
+
+    #[test]
+    fn paint_whitespace_skips_offscreen_glyphs_on_long_lines() {
+        let ctx = egui::Context::default();
+        let text = " ".repeat(400);
+        let clip = Rect::from_min_max(pos2(100.0, 0.0), pos2(200.0, 20.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = TextStyle::Monospace.resolve(ui.style());
+            let galley = ui.painter().layout_no_wrap(text.clone(), font_id, PLAIN);
+            let painter = ui.painter().with_clip_rect(clip);
+            let style = style(true, MarginKind::Nothing);
+            paint_whitespace(&painter, &text, &[], &galley, 0.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(4000.0, 20.0)), 8.0, &style);
+        });
+        output.textures_delta.clear();
+        assert!(output.shapes.len() < 40, "expected off-screen whitespace to be culled, got {} shapes", output.shapes.len());
+        assert!(!output.shapes.is_empty(), "visible whitespace marks should still be emitted");
+    }
+
+
+    #[test]
+    fn margin_glyphs_cache_reuses_digits_and_invalidates_on_font_or_palette_change() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = TextStyle::Monospace.resolve(ui.style());
+            let g1 = cached_margin_glyphs(ui, &font_id, &LIGHT);
+            let g2 = cached_margin_glyphs(ui, &font_id, &LIGHT);
+            assert!(Arc::ptr_eq(&g1, &g2));
+
+            let g_dark = cached_margin_glyphs(ui, &font_id, &DARK);
+            assert!(!Arc::ptr_eq(&g1, &g_dark));
+
+            invalidate_font_cache(ui.ctx());
+            let g_font = cached_margin_glyphs(ui, &font_id, &DARK);
+            assert!(!Arc::ptr_eq(&g_dark, &g_font));
         });
         output.textures_delta.clear();
     }

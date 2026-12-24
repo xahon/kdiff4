@@ -181,7 +181,7 @@ fn strip(ui: &mut Ui, lenses: &[Lens<'_>], sources: usize, state: &PaneState, st
     let palette = style.palette;
     let font_id = TextStyle::Monospace.resolve(ui.style());
     let row_height = text_view::row_height(ui);
-    let char_width = ui.painter().layout_no_wrap("0".to_string(), font_id.clone(), palette.pane_text).size().x;
+    let char_width = text_view::char_width(ui, &font_id, palette);
     let letter_width = char_width + LABEL_PADDING * 2.0;
     let longest = lenses.iter().map(|lens| lens.lines.count()).max().unwrap_or(0);
     let number_width = if style.line_numbers {
@@ -239,7 +239,7 @@ fn paint_lines(
     caret_moved: bool,
 ) -> Vec<Option<Arc<Galley>>> {
     let palette = style.palette;
-    let laid_out: Vec<(Option<Arc<Galley>>, Vec<(std::ops::Range<usize>, char_diff::CharStyle)>, Vec<text_view::Whitespace>)> = lenses
+    let laid_out: Vec<(Option<Arc<Galley>>, Vec<(std::ops::Range<usize>, char_diff::CharStyle)>, text_view::Terminators)> = lenses
         .iter()
         .map(|lens| match lens.line() {
             Some(line) => {
@@ -252,7 +252,7 @@ fn paint_lines(
                 let terminator = text_view::shown_terminator(lens.lines, line, &style.whitespace);
                 (Some(galley), segments, terminator)
             }
-            None => (None, Vec::new(), Vec::new()),
+            None => (None, Vec::new(), text_view::Terminators::default()),
         })
         .collect();
     let widest = laid_out

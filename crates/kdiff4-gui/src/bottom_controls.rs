@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use egui::{CursorIcon, Image, Popup, PopupCloseBehavior, Rect, RectAlign, Role, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText, pos2, vec2};
 
 use crate::theme;
@@ -34,21 +37,57 @@ pub struct SwitchPopup<'a> {
 }
 
 
+#[derive(Clone, Copy)]
+struct CachedEntriesWidth {
+    key: u64,
+    width: f32,
+}
+
+
+fn entries_width_key(ui: &Ui, font: &egui::FontId, entries: impl IntoIterator<Item = impl AsRef<str>>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    crate::text_view::font_generation(ui.ctx()).hash(&mut hasher);
+    ui.ctx().pixels_per_point().to_bits().hash(&mut hasher);
+    font.size.to_bits().hash(&mut hasher);
+    font.family.hash(&mut hasher);
+    let mut count = 0usize;
+    for entry in entries {
+        let text = entry.as_ref();
+        text.len().hash(&mut hasher);
+        text.hash(&mut hasher);
+        count += 1;
+    }
+    count.hash(&mut hasher);
+    hasher.finish()
+}
+
+
 pub fn bottom_switch<R>(
-    ui: &mut Ui, hint: &str, selected: WidgetText, entries: impl IntoIterator<Item = impl AsRef<str>>, icon: Option<(Image<'_>, Vec2)>,
+    ui: &mut Ui, hint: &str, selected: WidgetText, entries: impl IntoIterator<Item = impl AsRef<str>> + Clone, icon: Option<(Image<'_>, Vec2)>,
     popup: SwitchPopup<'_>, contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let value = selected.text().to_owned();
     let font = TextStyle::Button.resolve(ui.style());
     let galley = selected.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, font.clone());
-    let width = ui.fonts_mut(|fonts| entries.into_iter().fold(galley.size().x, |width, entry| {
-        width.max(fonts.layout_no_wrap(entry.as_ref().to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x)
-    }));
+    let switch_id = ui.make_persistent_id(popup.title.unwrap_or(hint));
+    let cache_id = switch_id.with("entries_width");
+    let key = entries_width_key(ui, &font, entries.clone());
+    let entries_width = match ui.data(|data| data.get_temp::<CachedEntriesWidth>(cache_id)) {
+        Some(cached) if cached.key == key => cached.width,
+        _ => {
+            let measured = ui.fonts_mut(|fonts| entries.into_iter().fold(0.0_f32, |width, entry| {
+                width.max(fonts.layout_no_wrap(entry.as_ref().to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x)
+            }));
+            ui.data_mut(|data| data.insert_temp(cache_id, CachedEntriesWidth { key, width: measured }));
+            measured
+        }
+    };
+    let width = entries_width.max(galley.size().x);
     let (icon_size, icon_gap) = icon.as_ref().map_or((Vec2::ZERO, 0.0), |(_, size)| (size.clone(), ui.spacing().icon_spacing));
     let padding = ui.spacing().button_padding;
     let size = vec2(width + icon_size.x + icon_gap, galley.size().y.max(icon_size.y)) + padding * 2.0;
     let (_, rect) = ui.allocate_space(vec2(size.x, size.y.max(ui.spacing().interact_size.y)));
-    let response = ui.interact(rect, ui.make_persistent_id(popup.title.unwrap_or(hint)), Sense::click());
+    let response = ui.interact(rect, switch_id, Sense::click());
     response.widget_info(|| {
         let mut info = WidgetInfo::labeled(Role::ComboBox, response.enabled(), hint);
         info.current_text_value = Some(value.clone());
@@ -163,5 +202,36 @@ mod tests {
         }));
         assert!(harness.output().shapes.iter().any(|shape| matches!(&shape.shape,
             Shape::LineSegment { points, .. } if points[0].y == points[1].y && points[0].y > title.bottom() && points[0].y < choice.top())));
+    }
+
+
+    #[test]
+    fn bottom_switch_caches_width_and_updates_when_entries_or_font_size_change() {
+        struct SwitchState {
+            entries: Vec<&'static str>,
+            font_size: f32,
+        }
+        let mut harness = Harness::builder().with_step_dt(0.01).build_ui_state(
+            |ui, state: &mut SwitchState| {
+                ui.style_mut().text_styles.insert(TextStyle::Button, egui::FontId::proportional(state.font_size.clone()));
+                let popup = SwitchPopup { title: Some("Switch"), close_behavior: PopupCloseBehavior::CloseOnClick, max_height: None };
+                bottom_switch(ui, "Switch value", "A".into(), state.entries.clone(), None, popup, |ui| ui.label("Choice"));
+            },
+            SwitchState { entries: vec!["A", "BB"], font_size: 14.0 },
+        );
+        harness.run_steps(2);
+        let initial_width = harness.get_by_label("Switch value").rect().width();
+        harness.run_steps(2);
+        assert_eq!(harness.get_by_label("Switch value").rect().width(), initial_width);
+
+        harness.state_mut().entries = vec!["A", "A much longer entry label"];
+        harness.run_steps(2);
+        let wider = harness.get_by_label("Switch value").rect().width();
+        assert!(wider > initial_width, "width grew for longer entry: {wider} vs {initial_width}");
+
+        harness.state_mut().font_size = 24.0;
+        harness.run_steps(2);
+        let taller_font_width = harness.get_by_label("Switch value").rect().width();
+        assert!(taller_font_width > wider, "width grew for larger font: {taller_font_width} vs {wider}");
     }
 }

@@ -24,17 +24,16 @@ pub fn char_style(document: Document, same: SameIn) -> Option<CharStyle> {
     if document == Document::D {
         return None;
     }
-    let others: Vec<(Document, bool)> = [(Document::A, Some(same.a)), (Document::B, Some(same.b)), (Document::C, same.c)]
-        .into_iter()
-        .filter(|(other, _)| *other != document)
-        .filter_map(|(other, same)| same.map(|same| (other, same)))
-        .collect();
-    let different: Vec<Document> = others.iter().filter(|(_, same)| !same).map(|(other, _)| other.clone()).collect();
-    match different.as_slice() {
-        [] => None,
-        [other] => Some(CharStyle::Document(other.clone())),
-        _ => Some(CharStyle::Red),
+    let mut different: Option<Document> = None;
+    for (other, is_same) in [(Document::A, Some(same.a)), (Document::B, Some(same.b)), (Document::C, same.c)] {
+        if other != document && is_same == Some(false) {
+            if different.is_some() {
+                return Some(CharStyle::Red);
+            }
+            different = Some(other);
+        }
     }
+    different.map(CharStyle::Document)
 }
 
 /// Which hunks of a region are equal: A and B, A and C, B and C.

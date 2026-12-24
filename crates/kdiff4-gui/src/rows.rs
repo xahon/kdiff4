@@ -50,8 +50,8 @@ pub struct RowMap {
     id: u64,
     rows: Vec<PaneRow>,
     row_of_line: Vec<usize>,
-    /// Per region: the row it starts at, or would start at if it has no rows.
-    region_starts: Vec<usize>,
+    /// Per region: its range of rows in `rows` (empty when it has none in this pane).
+    region_ranges: Vec<Range<usize>>,
     /// With folds: for each row, the row it is in the rows without folds, and how many rows those are.
     unfolded: Option<(Vec<usize>, usize)>,
 }
@@ -59,7 +59,7 @@ pub struct RowMap {
 
 impl PartialEq for RowMap {
     fn eq(&self, other: &Self) -> bool {
-        self.rows == other.rows && self.row_of_line == other.row_of_line && self.region_starts == other.region_starts && self.unfolded == other.unfolded
+        self.rows == other.rows && self.row_of_line == other.row_of_line && self.region_ranges == other.region_ranges && self.unfolded == other.unfolded
     }
 }
 
@@ -79,9 +79,9 @@ impl RowMap {
         let mut rows = Vec::new();
         let mut row_of_line = vec![usize::MAX; line_count];
         let mut shown = 0;
-        let mut region_starts = Vec::with_capacity(comparison.regions.len());
+        let mut region_ranges = Vec::with_capacity(comparison.regions.len());
         for (index, region) in comparison.regions.iter().enumerate() {
-            region_starts.push(rows.len());
+            let start = rows.len();
             let boxed = stands_out(region, merge.get(index));
             let document = Document::ALL.get(document_index).cloned();
             let style = document.and_then(|document| char_diff::region_style(document, equal(region), region.hunks.len()));
@@ -107,7 +107,8 @@ impl RowMap {
                     ..PaneRow::default()
                 });
             }
-            pad(&mut rows, index, region_starts[index], heights, boxed, block, None);
+            pad(&mut rows, index, start.clone(), heights, boxed, block, None);
+            region_ranges.push(start..rows.len());
         }
         if shown != line_count {
             return RowMap::fallback(line_count, "lines missing");
@@ -116,7 +117,7 @@ impl RowMap {
             id: next_row_map_id(),
             rows,
             row_of_line,
-            region_starts,
+            region_ranges,
             unfolded: None,
         }
     }
@@ -125,9 +126,9 @@ impl RowMap {
     pub fn for_output(merge: &[RegionMerge], regions: &[Region], line_count: usize, heights: Option<&[usize]>) -> RowMap {
         let mut rows = Vec::with_capacity(line_count + merge.len());
         let mut row_of_line = Vec::with_capacity(line_count);
-        let mut region_starts = Vec::with_capacity(merge.len());
+        let mut region_ranges = Vec::with_capacity(merge.len());
         for (index, state) in merge.iter().enumerate() {
-            region_starts.push(rows.len());
+            let start = rows.len();
             let boxed = regions.get(index).is_some_and(|region| stands_out(region, Some(state)));
             let block = boxed.then(|| Block {
                 index: index.clone(),
@@ -161,7 +162,8 @@ impl RowMap {
                     ..PaneRow::default()
                 });
             }
-            pad(&mut rows, index, region_starts[index], heights, boxed, block, void_source);
+            pad(&mut rows, index, start.clone(), heights, boxed, block, void_source);
+            region_ranges.push(start..rows.len());
         }
         while row_of_line.len() < line_count {
             row_of_line.push(rows.len());
@@ -174,7 +176,7 @@ impl RowMap {
             id: next_row_map_id(),
             rows,
             row_of_line,
-            region_starts,
+            region_ranges,
             unfolded: None,
         }
     }
@@ -195,7 +197,7 @@ impl RowMap {
             id: next_row_map_id(),
             rows,
             row_of_line,
-            region_starts: Vec::new(),
+            region_ranges: Vec::new(),
             unfolded: None,
         }
     }
@@ -232,12 +234,16 @@ impl RowMap {
         }
         let kept_before = |row: usize| kept.partition_point(|kept_row| *kept_row < row);
         let row_of_line = self.row_of_line.iter().map(|row| display_of.get(*row).cloned().unwrap_or(0)).collect();
-        let region_starts = self.region_starts.iter().map(|start| kept_before(start.clone())).collect();
+        let region_ranges = self
+            .region_ranges
+            .iter()
+            .map(|range| kept_before(range.start.clone())..kept_before(range.end.clone()))
+            .collect();
         RowMap {
             id: next_row_map_id(),
             rows,
             row_of_line,
-            region_starts,
+            region_ranges,
             unfolded: Some((kept, self.rows.len())),
         }
     }
@@ -255,7 +261,7 @@ impl RowMap {
             id: next_row_map_id(),
             rows,
             row_of_line: (0..line_count).collect(),
-            region_starts: Vec::new(),
+            region_ranges: Vec::new(),
             unfolded: None,
         }
     }
@@ -439,7 +445,7 @@ impl Rows<'_> {
     pub fn region_start(&self, region: usize) -> Option<usize> {
         match self {
             Rows::PerLine(_) => None,
-            Rows::Mapped(map) => map.region_starts.get(region).map(|row| (*row).min(map.rows.len().saturating_sub(1))),
+            Rows::Mapped(map) => map.region_ranges.get(region).map(|range| range.start.min(map.rows.len().saturating_sub(1))),
         }
     }
 
@@ -448,9 +454,7 @@ impl Rows<'_> {
         let Rows::Mapped(map) = self else {
             return None;
         };
-        let start = map.region_starts.get(region).cloned()?.min(map.rows.len());
-        let length = map.rows[start..].iter().take_while(|row| row.region == Some(region)).count();
-        Some(start..start + length)
+        map.region_ranges.get(region).cloned()
     }
 
     /// The region of `row`, if it has one.
@@ -1047,5 +1051,31 @@ mod tests {
     fn empty_comparison_of_empty_documents() {
         let map = RowMap::for_source(&Comparison::default(), &[], 0, 0, None, None);
         assert_eq!(Rows::Mapped(&map).len(), 0);
+    }
+
+    #[test]
+    fn region_ranges_match_empty_padded_and_folded_regions() {
+        let comparison = Comparison {
+            regions: vec![
+                region(&[0..1, 0..1], RegionStatus::Diff(HunkChange::Unchanged), &[&[Some(0), Some(0)]]),
+                region(&[1..1, 1..1], RegionStatus::Diff(HunkChange::Modified), &[]),
+                region(&[1..4, 1..4], RegionStatus::Diff(HunkChange::Modified), &[&[Some(1), Some(1)], &[Some(2), Some(2)], &[Some(3), Some(3)]]),
+                region(&[4..6, 4..6], RegionStatus::Diff(HunkChange::Unchanged), &[&[Some(4), Some(4)], &[Some(5), Some(5)]]),
+            ],
+        };
+        let map = RowMap::for_source(&comparison, &[], 0, 6, Some(&[2, 0, 3, 2]), None);
+        let rows = Rows::Mapped(&map);
+        assert_eq!(rows.region_rows(0), Some(0..2));
+        assert_eq!(rows.region_rows(1), Some(2..2));
+        assert_eq!(rows.region_rows(2), Some(2..5));
+        assert_eq!(rows.region_rows(3), Some(5..7));
+        assert_eq!(rows.region_rows(4), None);
+
+        let folded = map.folded(&[1..5]);
+        let folded_rows = Rows::Mapped(&folded);
+        assert_eq!(folded_rows.region_rows(0), Some(0..2));
+        assert_eq!(folded_rows.region_rows(1), Some(2..2));
+        assert_eq!(folded_rows.region_rows(2), Some(2..3));
+        assert_eq!(folded_rows.region_rows(3), Some(3..4));
     }
 }

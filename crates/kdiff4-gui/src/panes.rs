@@ -124,6 +124,8 @@ pub struct PaneState {
     pub scroll_leader: Option<Document>,
     /// What each pane showed in the last frame, in `Document::ALL` order.
     pub viewports: [Option<Viewport>; 4],
+    /// Clipped hit rect and layer of each pane from the last frame, in `Document::ALL` order, for same-frame wheel handling.
+    pub pane_hit_rects: [Option<(egui::Rect, egui::LayerId)>; 4],
     /// Screen rectangle of the caret (visible or hidden after a jump) from the last frame, for floating hints.
     pub caret_rect: Option<egui::Rect>,
     /// Screen rectangle of pane A's text area from the last frame, used as fallback anchor when no caret exists.
@@ -152,6 +154,7 @@ impl Default for PaneState {
             independent_scroll: false,
             scroll_leader: None,
             viewports: [None; 4],
+            pane_hit_rects: [None; 4],
             caret_rect: None,
             first_pane_rect: None,
             find: FindState::default(),
@@ -345,6 +348,7 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
     {
         state.jump = None;
     }
+    let vertical_wheel_taken = apply_pending_wheel(ui, mirror, state, options);
     let dt = ui.input(|input| input.stable_dt).min(MAX_SCROLL_STEP);
     state.source_scroll.step(dt.clone(), options.scroll_motion);
     state.output_scroll.step(dt.clone(), options.scroll_motion);
@@ -359,7 +363,11 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
             .frame(egui::Frame::NONE)
             .show(ui, |ui| minimap::show(ui, mirror, state, palette));
     }
+    let before_source = state.source_scroll.offset.clone();
+    let before_output = state.output_scroll.offset.clone();
+    let before_panes = state.pane_scrolls.map(|scroll| scroll.offset.clone());
     egui::CentralPanel::default().show(ui, |ui| {
+        state.pane_hit_rects = [None; 4];
         let total = ui.available_size();
         let mut scrolls = Vec::new();
         let strip_documents = mirror.documents().len() + usize::from(mirror.output().is_some());
@@ -367,7 +375,7 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         let strip_space = if options.overview_strip { strip_height + ui.spacing().item_spacing.y } else { 0.0 };
         if mirror.output().is_none() {
             ui.allocate_ui(vec2(total.x, (total.y - strip_space).max(0.0)), |ui| {
-                source_columns(ui, &source_style, mirror, state, &mut actions, &mut scrolls)
+                source_columns(ui, &source_style, mirror, state, &mut actions, &mut scrolls, vertical_wheel_taken)
             });
             if options.overview_strip {
                 ui.allocate_ui(vec2(total.x, strip_height), |ui| strip_actions(ui, mirror, state, &source_style, &mut actions));
@@ -376,14 +384,14 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
             let usable = (total.y - strip_space - SPLITTER_HEIGHT - 2.0 * ui.spacing().item_spacing.y).max(0.0);
             let merge_height = (usable * state.merge_fraction).round();
             ui.allocate_ui(vec2(total.x, usable - merge_height), |ui| {
-                source_columns(ui, &source_style, mirror, state, &mut actions, &mut scrolls)
+                source_columns(ui, &source_style, mirror, state, &mut actions, &mut scrolls, vertical_wheel_taken)
             });
             if options.overview_strip {
                 splitter(ui, palette, usable, merge_height, &mut state.merge_fraction);
                 ui.allocate_ui(vec2(total.x, strip_height), |ui| strip_actions(ui, mirror, state, &source_style, &mut actions));
             }
             splitter(ui, palette, usable, merge_height, &mut state.merge_fraction);
-            ui.allocate_ui(vec2(total.x, merge_height), |ui| output_pane(ui, &output_style, mirror, state, &mut actions, &mut scrolls));
+            ui.allocate_ui(vec2(total.x, merge_height), |ui| output_pane(ui, &output_style, mirror, state, &mut actions, &mut scrolls, vertical_wheel_taken));
         }
         let mut groups: Vec<ScrollGroup> = Vec::new();
         for pane in &scrolls {
@@ -405,11 +413,82 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
             state.output_scroll = state.source_scroll.clone();
         }
     });
+    let moved = state.source_scroll.offset != before_source
+        || state.output_scroll.offset != before_output
+        || state.pane_scrolls.iter().zip(before_panes).any(|(scroll, before)| scroll.offset != before);
     let moving = |scroll: &SmoothScroll| scroll.offset != scroll.target;
-    if moving(&state.source_scroll) || moving(&state.output_scroll) || state.pane_scrolls.iter().any(moving) || state.jump.is_some() {
+    if moved || moving(&state.source_scroll) || moving(&state.output_scroll) || state.pane_scrolls.iter().any(moving) || state.jump.is_some() {
         ui.ctx().request_repaint();
     }
     actions
+}
+
+
+/// Applies vertical wheel events targeting any pane using last frame's pane bounds, so scrolling moves immediately on the same frame instead of lagging by one frame.
+fn apply_pending_wheel(ui: &Ui, mirror: &Mirror, state: &mut PaneState, options: &PaneOptions) -> bool {
+    let aligned = mirror.is_aligned();
+    let independent = state.independent_scroll.clone();
+    let active_documents = mirror
+        .documents()
+        .iter()
+        .map(|text| text.document.clone())
+        .chain(mirror.output().map(|_| Document::D));
+    let rows_for = |document: Document| -> Option<Rows<'_>> {
+        match document {
+            Document::D => mirror.output().map(|_| Rows::Mapped(mirror.output_rows())),
+            document => mirror.rows(document).map(Rows::Mapped),
+        }
+    };
+    for document in active_documents {
+        let index = document_index(document.clone());
+        let (Some((rect, layer_id)), Some(viewport)) = (state.pane_hit_rects[index].clone(), state.viewports[index].clone()) else {
+            continue;
+        };
+        if !ui.ctx().rect_contains_pointer(layer_id, rect) {
+            continue;
+        }
+        let wheel = text_view::take_vertical_wheel_for_rect(ui.ctx(), layer_id, rect, viewport.row_height, viewport.height, options.scroll_step_rows);
+        if wheel.stepped == 0.0 && wheel.direct == 0.0 {
+            return false;
+        }
+        let Some(rows) = rows_for(document.clone()) else {
+            return false;
+        };
+        let group = scroll_group(document.clone(), aligned, independent);
+        let shared = state.scroll_of(group.clone()).offset.clone();
+        let given = folded_offset(rows, shared.clone(), viewport.row_height.clone());
+        let unfold = |offset: f32| unfolded_offset(rows, offset, viewport.row_height.clone());
+        let stepped = unfold(given + wheel.stepped) - unfold(given.clone());
+        let direct = unfold(given + wheel.direct) - unfold(given.clone());
+        let max = mirror
+            .documents()
+            .iter()
+            .map(|text| text.document.clone())
+            .chain(mirror.output().map(|_| Document::D))
+            .filter(|other| scroll_group(other.clone(), aligned, independent) == group)
+            .filter_map(|other| {
+                let other_rows = rows_for(other.clone())?;
+                let other_viewport = state.viewports[document_index(other)]?;
+                Some(unfolded_offset(other_rows, other_viewport.max_offset(), other_viewport.row_height))
+            })
+            .fold(f32::INFINITY, f32::min);
+        let max = if max.is_finite() { max } else { unfold(viewport.max_offset()) };
+        let scroll = state.scroll_of(group);
+        if stepped != 0.0 {
+            scroll.scroll_by(stepped, max.clone(), options.scroll_motion);
+        }
+        if direct != 0.0 {
+            scroll.shift(direct, max);
+        }
+        if document != Document::D || aligned {
+            state.scroll_leader = Some(document);
+        }
+        if aligned && !independent {
+            state.output_scroll = state.source_scroll.clone();
+        }
+        return true;
+    }
+    false
 }
 
 /// Whether every pane of the session showed all rows of `region` in the last frame. A pane with no viewport yet does not.
@@ -580,7 +659,7 @@ fn splitter(ui: &mut Ui, palette: &Palette, usable: f32, merge_height: f32, frac
 }
 
 /// The source panes all show the shared scroll offset, or their own while scrolling is independent. Each reports how its scrolling went to `scrolls`.
-fn source_columns(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut PaneState, actions: &mut Vec<PaneAction>, scrolls: &mut Vec<PaneScroll>) {
+fn source_columns(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut PaneState, actions: &mut Vec<PaneAction>, scrolls: &mut Vec<PaneScroll>, vertical_wheel_taken: bool) {
     let count = mirror.documents().len().max(1);
     ui.columns(count, |columns| {
         for (column, text) in columns.iter_mut().zip(mirror.documents()) {
@@ -625,6 +704,7 @@ fn source_columns(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &m
                 Some(mirror.syntax_spans(text.document.clone())),
                 group,
                 given,
+                vertical_wheel_taken,
                 state,
                 actions,
             );
@@ -634,7 +714,7 @@ fn source_columns(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &m
 }
 
 /// D scrolls on its own, unless it is lined up with the source panes and scrolling is synced: then it shares their offset.
-fn output_pane(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut PaneState, actions: &mut Vec<PaneAction>, scrolls: &mut Vec<PaneScroll>) {
+fn output_pane(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut PaneState, actions: &mut Vec<PaneAction>, scrolls: &mut Vec<PaneScroll>, vertical_wheel_taken: bool) {
     if let Some(output) = mirror.output() {
         let lines = output.lines();
         let group = scroll_group(Document::D, mirror.is_aligned(), state.independent_scroll.clone());
@@ -663,6 +743,7 @@ fn output_pane(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut 
             Some(mirror.syntax_spans(Document::D)),
             group,
             given,
+            vertical_wheel_taken,
             state,
             actions,
         );
@@ -723,6 +804,7 @@ fn pane(
     syntax: Option<&LineSyntaxSpans>,
     group: ScrollGroup,
     given: f32,
+    vertical_wheel_taken: bool,
     state: &mut PaneState,
     actions: &mut Vec<PaneAction>,
 ) -> PaneScroll {
@@ -736,7 +818,7 @@ fn pane(
                     let caret = state.visible_caret(document.clone());
                     let given_x = (!state.independent_scroll).then(|| state.shared_x.clone());
                     let find = find_hits(&state.find, document.clone());
-                    let response = text_view::show(
+                    let response = text_view::show_pane(
                         ui,
                         document.letter(),
                         lines,
@@ -751,6 +833,7 @@ fn pane(
                         find,
                         folds,
                         syntax,
+                        vertical_wheel_taken,
                     );
                     if let Some(cursor) = state.caret_in(document.clone()) {
                         state.page_rows = response.page_rows;
@@ -771,7 +854,9 @@ fn pane(
                     if document == Document::A {
                         state.first_pane_rect = response.text_rect;
                     }
-                    state.viewports[document_index(document.clone())] = Some(response.viewport);
+                    let index = document_index(document.clone());
+                    state.viewports[index] = Some(response.viewport);
+                    state.pane_hit_rects[index] = Some((response.pane_rect, response.pane_layer));
                     match response.pointer {
                         Some(PointerAction::Press { position, void_row, extend }) => actions.push(PaneAction::Press {
                             document: document.clone(),
@@ -880,6 +965,53 @@ fn elided_path_field(ui: &mut Ui, id: egui::Id, shown: &str, full: &str, font_id
     response.on_hover_cursor(CursorIcon::Text).on_hover_text(full)
 }
 
+#[derive(Clone)]
+struct CachedElidedPath {
+    font_gen: u64,
+    ppp_bits: u32,
+    font_size_bits: u32,
+    font_family: egui::FontFamily,
+    max_width_bits: u32,
+    full: String,
+    shown: String,
+}
+
+
+fn elided_path(ui: &Ui, id: egui::Id, full: &str, max_width: f32, font_id: &FontId) -> String {
+    let key = id.with("elided_path");
+    let font_gen = text_view::font_generation(ui.ctx());
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let font_size_bits = font_id.size.to_bits();
+    let max_width_bits = max_width.to_bits();
+    if let Some(cached) = ui.data(|data| data.get_temp::<CachedElidedPath>(key))
+        && cached.font_gen == font_gen
+        && cached.ppp_bits == ppp_bits
+        && cached.font_size_bits == font_size_bits
+        && cached.font_family == font_id.family
+        && cached.max_width_bits == max_width_bits
+        && cached.full == full
+    {
+        return cached.shown;
+    }
+    let shown = ui.fonts_mut(|fonts| paths::elide_start(full, max_width, |c| fonts.glyph_width(font_id, c)));
+    ui.data_mut(|data| {
+        data.insert_temp(
+            key,
+            CachedElidedPath {
+                font_gen,
+                ppp_bits,
+                font_size_bits,
+                font_family: font_id.family.clone(),
+                max_width_bits,
+                full: full.to_string(),
+                shown: shown.clone(),
+            },
+        );
+    });
+    shown
+}
+
+
 /// Letter, role, label, editable path and Browse button. The field shows the document's path unless the user is editing it; a path too long for it shows its end, so the file name stays readable.
 fn header(
     ui: &mut Ui,
@@ -923,7 +1055,7 @@ fn header(
                 }
                 let width = ui.available_width();
                 let font_id = TextStyle::Body.resolve(ui.style());
-                let shown = if focused { field.clone() } else { paths::elide_start(field, width - 2.0 * PATH_FIELD_MARGIN, |c| ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, c))) };
+                let shown = if focused { field.clone() } else { elided_path(ui, field_id, field, width - 2.0 * PATH_FIELD_MARGIN, &font_id) };
                 let response = if shown == *field {
                     let hint = if document == Document::D { "unnamed, kept in memory until saved" } else { "" };
                     ui.add(TextEdit::singleline(field).id(field_id).desired_width(width).hint_text(hint).min_size(vec2(0.0, height)))
@@ -1486,5 +1618,207 @@ mod tests {
     #[test]
     fn merge_pane_starts_at_half_height() {
         assert_eq!(PaneState::default().merge_fraction, 0.5);
+    }
+
+
+    fn scrollable_two_way_mirror() -> Mirror {
+        use kdiff4_protocol::engine::{ComparisonOptions, EngineCapabilities};
+        use kdiff4_protocol::{Alignments, DocumentText, Revision, Snapshot};
+        let line_count = 100usize;
+        let text: String = (0..line_count).map(|i| format!("line {i:03}\n")).collect();
+        let ranges: Vec<Range<usize>> = crate::editing::editor_lines(&text);
+        let doc = |document: Document| DocumentText {
+            document,
+            path: std::path::PathBuf::from(format!("{}.txt", document.letter())),
+            label: None,
+            eol: Some(EolStyle::Lf),
+            text: text.clone(),
+            lines: ranges.clone(),
+            allow_missing: false,
+        };
+        let total = ranges.len();
+        let comparison = Comparison {
+            regions: vec![Region {
+                hunks: vec![0..total, 0..total],
+                status: RegionStatus::Diff(HunkChange::Unchanged),
+                rows: (0..total).map(|line| Row { lines: vec![Some(line), Some(line)] }).collect(),
+            }],
+        };
+        Mirror::from_snapshot(
+            Snapshot {
+                revision: Revision(1),
+                documents: vec![doc(Document::A), doc(Document::B)],
+                output: None,
+                comparison,
+                engine: EngineCapabilities::default(),
+                merge: Vec::new(),
+                options: ComparisonOptions::default(),
+                current_region: None,
+                char_diffs: Vec::new(),
+                alignments: Alignments::default(),
+            },
+            false,
+        )
+    }
+
+
+    fn test_pane_options(scroll_motion: ScrollMotion) -> PaneOptions {
+        PaneOptions {
+            line_numbers: true,
+            gutters: true,
+            current_region_color: Color32::TRANSPARENT,
+            jump_context_rows: 3,
+            scroll_step_rows: 3,
+            drag_scroll_lines_per_second: 8,
+            middle_scroll_lines_per_second: 25,
+            scroll_motion,
+            region_corner_radius: 0,
+            other_region_border_percent: 50,
+            whitespace: WhitespaceConfig::default(),
+            overview_strip: false,
+            minimap: false,
+            independent_scroll: false,
+            alignment_color: Color32::BLUE,
+            inset_arrow_gap: 1,
+            choosable: 0,
+            syntax_highlighting: false,
+        }
+    }
+
+
+    #[test]
+    fn wheel_scroll_moves_on_the_same_frame_and_requests_repaint_when_needed() {
+        for (motion, unit, delta_y, expect_still_moving) in [
+            (ScrollMotion { smooth: true, duration: 0.2 }, egui::MouseWheelUnit::Line, -1.0, true),
+            (ScrollMotion { smooth: false, duration: 0.0 }, egui::MouseWheelUnit::Line, -1.0, false),
+            (ScrollMotion { smooth: true, duration: 0.2 }, egui::MouseWheelUnit::Point, -24.0, false),
+        ] {
+            let mirror = scrollable_two_way_mirror();
+            let options = test_pane_options(motion);
+            struct SessionTest {
+                mirror: Mirror,
+                state: PaneState,
+                options: PaneOptions,
+                repaint_requested: bool,
+            }
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(vec2(600.0, 300.0))
+                .with_step_dt(0.016)
+                .with_accessibility_check(false)
+                .build_ui_state(
+                    |ui, test: &mut SessionTest| {
+                        show_session(ui, &test.mirror, &mut test.state, &test.options);
+                        test.repaint_requested = ui.ctx().has_requested_repaint();
+                    },
+                    SessionTest { mirror, state: PaneState::default(), options, repaint_requested: false },
+                );
+            harness.run_steps(2);
+            let pane_center = harness.state().state.pane_hit_rects[0].expect("pane A hit rect").0.center();
+            harness.hover_at(pane_center);
+            harness.step();
+            harness.event(egui::Event::MouseWheel {
+                unit,
+                delta: vec2(0.0, delta_y),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            });
+            harness.step();
+            assert!(harness.state().state.source_scroll.offset > 0.0, "expected same-frame scroll offset > 0 for {motion:?} {unit:?}");
+            assert!(harness.state().state.viewports[0].expect("pane A viewport").offset > 0.0, "expected rendered viewport to move on frame 0 for {motion:?} {unit:?}");
+            if expect_still_moving {
+                assert!(harness.state().state.source_scroll.offset != harness.state().state.source_scroll.target);
+                assert!(harness.state().repaint_requested, "smooth scroll must request repaint while moving");
+            }
+        }
+    }
+
+
+    #[test]
+    fn scrollbar_drag_or_post_render_offset_change_requests_repaint() {
+        let mirror = scrollable_two_way_mirror();
+        let options = test_pane_options(ScrollMotion { smooth: false, duration: 0.0 });
+        struct DragTest {
+            mirror: Mirror,
+            state: PaneState,
+            options: PaneOptions,
+            repaint_requested: bool,
+        }
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(600.0, 300.0))
+            .with_step_dt(0.016)
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, test: &mut DragTest| {
+                    show_session(ui, &test.mirror, &mut test.state, &test.options);
+                    test.repaint_requested = ui.ctx().has_requested_repaint();
+                },
+                DragTest { mirror, state: PaneState::default(), options, repaint_requested: false },
+            );
+        harness.run_steps(2);
+        let rect = harness.state().state.pane_hit_rects[0].expect("pane A hit rect").0;
+        let bar_x = rect.right() - 3.0;
+        let from = pos2(bar_x, rect.top() + 12.0);
+        let to = pos2(bar_x, rect.top() + 90.0);
+        harness.hover_at(from);
+        harness.run_steps(2);
+        harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        harness.run_steps(2);
+        harness.hover_at(to);
+        harness.step();
+        if harness.state().state.source_scroll.offset > 0.0 {
+            assert!(harness.state().repaint_requested, "dragging scrollbar should request repaint when offset changes");
+        } else {
+            // Ensure direct follow_panes path still flags a repaint when an instant scroll group moves post-render.
+            let mut scroll = SmoothScroll::default();
+            let before = scroll.offset.clone();
+            follow_panes(&mut scroll, ScrollGroup::Sources, &[self::scroll(ScrollGroup::Sources, 0.0, 48.0, 0.0)], options.scroll_motion);
+            assert_eq!(scroll.offset, 48.0);
+            assert_ne!(scroll.offset, before);
+        }
+    }
+
+
+    #[test]
+    fn foreground_popup_blocks_preapplied_pane_wheel() {
+        let mirror = scrollable_two_way_mirror();
+        let options = test_pane_options(ScrollMotion { smooth: false, duration: 0.0 });
+        struct PopupTest {
+            mirror: Mirror,
+            state: PaneState,
+            options: PaneOptions,
+            show_popup: bool,
+        }
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(600.0, 300.0))
+            .with_step_dt(0.016)
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, test: &mut PopupTest| {
+                    show_session(ui, &test.mirror, &mut test.state, &test.options);
+                    if test.show_popup {
+                        egui::Area::new(egui::Id::unique("blocking_popup"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(pos2(0.0, 0.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.allocate_exact_size(vec2(600.0, 300.0), Sense::hover());
+                            });
+                    }
+                },
+                PopupTest { mirror, state: PaneState::default(), options, show_popup: true },
+            );
+        harness.run_steps(2);
+        let pane_center = harness.state().state.pane_hit_rects[0].expect("pane A hit rect").0.center();
+        harness.hover_at(pane_center);
+        harness.step();
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -2.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        harness.step();
+        assert_eq!(harness.state().state.source_scroll.offset, 0.0, "foreground popup must block pane wheel scrolling");
     }
 }

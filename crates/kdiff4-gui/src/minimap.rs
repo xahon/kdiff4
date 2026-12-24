@@ -1,6 +1,7 @@
 use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::{Color32, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, pos2};
+use egui::{Color32, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2};
 use kdiff4_protocol::Document;
 use kdiff4_protocol::engine::{HunkChange, MergeStatus, RegionStatus};
 
@@ -51,6 +52,61 @@ fn rows_of(mirror: &Mirror, document: Document) -> Option<Rows<'_>> {
         Document::D => mirror.output().map(|_| Rows::Mapped(mirror.output_rows())),
         document => mirror.rows(document).map(Rows::Mapped),
     }
+}
+
+
+struct CachedBlocks {
+    rows_id: u64,
+    rows_len: usize,
+    region_count: usize,
+    blocks: Arc<Vec<MapBlock>>,
+}
+
+
+fn minimap_blocks_id() -> Id {
+    Id::unique("kdiff4_minimap_blocks")
+}
+
+
+fn cached_blocks(ui: &Ui, mirror: &Mirror, rows: Option<Rows<'_>>) -> Arc<Vec<MapBlock>> {
+    let Some(rows_id) = rows.and_then(|rows| rows.cache_id()) else {
+        return Arc::new(blocks(mirror, rows));
+    };
+    let rows_len = rows.map_or(0, |rows| rows.len());
+    let region_count = mirror.comparison().regions.len();
+    let slot: Arc<Mutex<Option<CachedBlocks>>> = ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_insert_with(minimap_blocks_id(), || Arc::new(Mutex::new(None)))
+            .clone()
+    });
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cached) = guard.as_ref()
+        && cached.rows_id == rows_id
+        && cached.rows_len == rows_len
+        && cached.region_count == region_count
+    {
+        return cached.blocks.clone();
+    }
+    let built = Arc::new(blocks(mirror, rows));
+    *guard = Some(CachedBlocks { rows_id, rows_len, region_count, blocks: built.clone() });
+    built
+}
+
+
+/// Merges consecutive blocks of the same kind whose projected vertical spans overlap or sit within half a pixel.
+fn coalesce_spans(blocks: &[MapBlock], viewport: &Viewport, map_height: f32) -> Vec<(f32, f32, Kind)> {
+    let mut spans: Vec<(f32, f32, Kind)> = Vec::new();
+    for block in blocks {
+        let (top, bottom) = span_of(&block.rows, viewport, map_height);
+        let top = top.clamp(0.0, map_height);
+        let bottom = bottom.clamp(top, map_height);
+        match spans.last_mut() {
+            Some((_, last_bottom, last_kind)) if *last_kind == block.kind && top <= *last_bottom + 0.5 => {
+                *last_bottom = last_bottom.max(bottom);
+            }
+            _ => spans.push((top, bottom, block.kind.clone())),
+        }
+    }
+    spans
 }
 
 
@@ -130,13 +186,17 @@ pub fn show(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, palette: &Palet
         offset: folded(scroll.offset.clone()),
         ..viewport
     };
-    for block in blocks(mirror, rows) {
-        let (top, bottom) = span_of(&block.rows, &viewport, map.height());
+    let blocks = cached_blocks(ui, mirror, rows);
+    for (top, bottom, kind) in coalesce_spans(&blocks, &viewport, map.height()) {
+        let rect = Rect::from_min_max(pos2(map.left(), map.top() + top), pos2(map.right(), map.top() + bottom));
+        painter.rect_filled(rect, 0.0, color_of(palette, &kind));
+    }
+    if let Some(current) = mirror.current_region()
+        && let Ok(index) = blocks.binary_search_by_key(&current, |block| block.region)
+    {
+        let (top, bottom) = span_of(&blocks[index].rows, &viewport, map.height());
         let rect = Rect::from_min_max(pos2(map.left(), map.top() + top), pos2(map.right(), (map.top() + bottom).min(map.bottom())));
-        painter.rect_filled(rect, 0.0, color_of(palette, &block.kind));
-        if mirror.current_region() == Some(block.region) {
-            painter.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.5, palette.text), StrokeKind::Outside);
-        }
+        painter.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.5, palette.text), StrokeKind::Outside);
     }
     let scale = map.height() / viewport.content_height.max(1.0);
     let top = map.top() + viewport.offset * scale;
@@ -202,5 +262,24 @@ mod tests {
         let viewport = Viewport { offset: 123.0, ..VIEWPORT };
         assert_eq!(offset_at(10.0, 0.0, &viewport), 123.0);
         assert_eq!(offset_at(f32::NAN, 100.0, &viewport), 123.0);
+    }
+
+    #[test]
+    fn coalesce_spans_merges_overlapping_same_kind_and_keeps_distinct_kinds() {
+        assert!(coalesce_spans(&[], &VIEWPORT, 100.0).is_empty());
+        let block = |region, rows, kind| MapBlock { region, rows, kind };
+        let items = vec![
+            block(0, 10..11, Kind::Source(Document::B)),
+            block(1, 11..12, Kind::Source(Document::B)),
+            block(2, 12..13, Kind::Conflict),
+            block(3, 50..51, Kind::Source(Document::B)),
+            block(4, 98..105, Kind::Source(Document::B)),
+        ];
+        let spans = coalesce_spans(&items, &VIEWPORT, 100.0);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0], (10.0, 13.0, Kind::Source(Document::B)));
+        assert_eq!(spans[1], (12.0, 14.0, Kind::Conflict));
+        assert_eq!(spans[2], (50.0, 52.0, Kind::Source(Document::B)));
+        assert_eq!(spans[3], (98.0, 100.0, Kind::Source(Document::B)));
     }
 }
