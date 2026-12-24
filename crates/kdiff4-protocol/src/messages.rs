@@ -164,6 +164,11 @@ pub enum Command {
         language: String,
         documents: Vec<Document>,
     },
+    /// Finds the sticky header scope ranges of `documents` as they are at the current revision, for `language` (a name the language selector shows): namespaces/modules, types, functions, methods and blocks where the extractor parses the language, indentation otherwise. The host answers with `Event::Scopes` and changes nothing. A document the session doesn't have is left out.
+    FindScopes {
+        language: String,
+        documents: Vec<Document>,
+    },
     /// Cancels the long-running host job currently executing, if any. The canceled request fails with `ErrorKind::Canceled`. Does nothing when no job is running.
     Cancel,
 }
@@ -178,6 +183,7 @@ pub enum JobKind {
     Heuristics,
     FoldRanges,
     SyntaxHighlights,
+    Scopes,
 }
 
 
@@ -256,6 +262,16 @@ pub struct SyntaxHighlights {
 pub struct FoldRanges {
     pub cause: Option<RequestId>,
     /// The revision the ranges of D were found at.
+    pub revision: Revision,
+    pub documents: Vec<(Document, Vec<Range<usize>>)>,
+}
+
+
+/// The answer to `FindScopes`: per document, its sticky header scopes sorted by start (keeping the longest when two share a start line). Each range starts at the opening declaration line shown in the sticky header and ends one past the scope's last line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scopes {
+    pub cause: Option<RequestId>,
+    /// The revision the scopes of D were found at.
     pub revision: Revision,
     pub documents: Vec<(Document, Vec<Range<usize>>)>,
 }
@@ -437,6 +453,7 @@ pub enum Event {
     HeuristicProposal(HeuristicProposal),
     FoldRanges(FoldRanges),
     SyntaxHighlights(SyntaxHighlights),
+    Scopes(Scopes),
     Progress(JobProgress),
     CharDiffs(CharDiffsUpdate),
 }

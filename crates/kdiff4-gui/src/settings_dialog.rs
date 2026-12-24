@@ -4,7 +4,8 @@ use kdiff4_protocol::engine::{ComparisonOptions, DiffAlgorithm};
 
 use crate::config::{
     MAX_CORNER_RADIUS, MAX_FONT_SIZE, MAX_INSET_ARROW_GAP, MAX_JUMP_CONTEXT_LINES, MAX_OTHER_REGION_BORDER_PERCENT, MAX_REGION_CORNER_RADIUS, MAX_SCROLL_STEP_LINES,
-    MAX_SMOOTH_SCROLL_MS, MIN_FONT_SIZE, MIN_SCROLL_STEP_LINES, MAX_AUTOSCROLL_LINES_PER_SECOND, MIN_AUTOSCROLL_LINES_PER_SECOND, MIN_SMOOTH_SCROLL_MS, MAX_TAB_SIZE, TabIndentation, ThemeChoice, ViewConfig,
+    MAX_SMOOTH_SCROLL_MS, MAX_STICKY_HEADER_LINES, MIN_FONT_SIZE, MIN_SCROLL_STEP_LINES, MAX_AUTOSCROLL_LINES_PER_SECOND, MIN_AUTOSCROLL_LINES_PER_SECOND, MIN_SMOOTH_SCROLL_MS,
+    MIN_STICKY_HEADER_LINES, MAX_TAB_SIZE, TabIndentation, ThemeChoice, ViewConfig,
 };
 use crate::fonts::MonospaceFamily;
 use crate::dialog_window::Resizable;
@@ -19,7 +20,7 @@ const SEARCH_WIDTH: f32 = 220.0;
 const NO_MATCH_LABEL: &str = "No settings match the search.";
 const PANES_TEXT: Section = Section { id: "panes_text", title: "Panes: Text", words: "font family size rendering hinting subpixel positioning text color preview monospace" };
 const OUTPUT_INDENTATION: Section = Section { id: "output_indentation", title: "Merge output: Indentation", words: "tab inserts tabs spaces auto-detect tab size indent" };
-const PANES_CONTENT: Section = Section { id: "panes_content", title: "Panes: Content", words: "show line numbers syntax highlighting colors region gutters void space output pane overview strip minimap independent scrolling whitespace render" };
+const PANES_CONTENT: Section = Section { id: "panes_content", title: "Panes: Content", words: "show line numbers syntax highlighting colors sticky headers max lines scopes region gutters void space output pane overview strip minimap independent scrolling whitespace render" };
 const PANES_SCROLLING: Section = Section { id: "panes_scrolling", title: "Panes: Navigation and scrolling", words: "context above jumps smooth scrolling animation wheel step selection drag speed middle-button scroll speed" };
 const REGION_BOXES: Section = Section { id: "region_boxes", title: "Region boxes: Borders", words: "corner radius opacity of other regions" };
 const JUMPED_TO_REGION: Section = Section { id: "jumped_to_region", title: "Jumped-to region: Highlight", words: "background color current region" };
@@ -159,6 +160,12 @@ impl SettingsDialog {
     pub fn set_syntax_highlighting(&mut self, enabled: bool) {
         self.original.syntax_highlighting = enabled;
         self.draft.syntax_highlighting = enabled;
+    }
+
+    /// Follows the View menu's sticky headers toggle, which also works while the dialog is open.
+    pub fn set_show_sticky_headers(&mut self, show: bool) {
+        self.original.show_sticky_headers = show;
+        self.draft.show_sticky_headers = show;
     }
 
     pub fn original(&self) -> &ViewConfig {
@@ -325,6 +332,21 @@ impl SettingsDialog {
                 ui.checkbox(&mut self.draft.show_line_numbers, "Line numbers");
                 ui.checkbox(&mut self.draft.syntax_highlighting, "Syntax highlighting")
                     .on_hover_text("Color code tokens using the language selected in the status bar.");
+                ui.checkbox(&mut self.draft.show_sticky_headers, "Sticky headers")
+                    .on_hover_text("Pin enclosing types, functions and blocks at the top of each scrolled pane. Click a header to jump to it.");
+                let sticky_enabled = self.draft.show_sticky_headers;
+                ui.indent("sticky_header_options", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(sticky_enabled, Label::new("Max lines"));
+                        ui.add_enabled(
+                            sticky_enabled,
+                            DragValue::new(&mut self.draft.sticky_header_lines)
+                                .range(MIN_STICKY_HEADER_LINES..=MAX_STICKY_HEADER_LINES)
+                                .speed(0.1),
+                        )
+                        .on_hover_text("Maximum number of sticky header lines pinned at the top of a pane.");
+                    });
+                });
                 ui.checkbox(&mut self.draft.show_gutters, "Region gutters in A, B and C")
                     .on_hover_text("A bordered block left of each region. D always shows where each line came from.");
                 ui.checkbox(&mut self.draft.align_output, "Void space in the output pane")
@@ -965,6 +987,26 @@ mod tests {
         assert!(dialog.draft().show_overview_strip);
         dialog.set_show_overview_strip(false);
         assert!(!dialog.original().show_overview_strip && !dialog.draft().show_overview_strip);
+    }
+
+    #[test]
+    fn sticky_headers_controls_search_edit_sync_and_reset() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = search_harness("sticky");
+        harness.get_by_label(PANES_CONTENT.title);
+        assert!(harness.state().draft().show_sticky_headers);
+        assert_eq!(harness.state().draft().sticky_header_lines, 3);
+        harness.get_by_role(egui::Role::SpinButton).set_value_accesskit(5.0);
+        harness.get_by_role_and_label(egui::Role::CheckBox, "Sticky headers").click();
+        harness.run();
+        assert!(!harness.state().draft().show_sticky_headers);
+        assert_eq!(harness.state().draft().sticky_header_lines, 5);
+        harness.state_mut().set_show_sticky_headers(true);
+        assert!(harness.state().original().show_sticky_headers && harness.state().draft().show_sticky_headers);
+        harness.state_mut().reset_to_defaults();
+        assert!(harness.state().draft().show_sticky_headers);
+        assert_eq!(harness.state().draft().sticky_header_lines, 3);
     }
 
     #[test]

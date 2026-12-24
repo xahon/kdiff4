@@ -33,6 +33,9 @@ pub const DEFAULT_OTHER_REGION_BORDER_PERCENT: u8 = 45;
 pub const DEFAULT_ALIGNMENT_COLOR: [u8; 4] = [0, 188, 212, 255];
 pub const MAX_INSET_ARROW_GAP: u8 = 8;
 pub const DEFAULT_INSET_ARROW_GAP: u8 = 1;
+pub const MIN_STICKY_HEADER_LINES: u8 = 1;
+pub const MAX_STICKY_HEADER_LINES: u8 = 10;
+pub const DEFAULT_STICKY_HEADER_LINES: u8 = 3;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -129,6 +132,10 @@ pub struct ViewConfig {
     pub show_line_numbers: bool,
     /// Highlight code tokens using the selected language.
     pub syntax_highlighting: bool,
+    /// Pin enclosing declaration and block lines at the top of each scrolled pane.
+    pub show_sticky_headers: bool,
+    /// Maximum number of sticky header lines pinned at the top of a pane.
+    pub sticky_header_lines: u8,
     /// The region gutters of the source panes. D's column of line origins is always shown.
     pub show_gutters: bool,
     /// D lines up with the source panes: every region gets the same rows in every pane, padded with void space.
@@ -188,6 +195,8 @@ impl Default for ViewConfig {
             corner_radius: DEFAULT_CORNER_RADIUS,
             show_line_numbers: true,
             syntax_highlighting: true,
+            show_sticky_headers: true,
+            sticky_header_lines: DEFAULT_STICKY_HEADER_LINES,
             show_gutters: true,
             align_output: false,
             tab_indentation: TabIndentation::Auto,
@@ -238,6 +247,7 @@ impl ViewConfig {
         self.region_corner_radius = self.region_corner_radius.min(MAX_REGION_CORNER_RADIUS);
         self.other_region_border_percent = self.other_region_border_percent.min(MAX_OTHER_REGION_BORDER_PERCENT);
         self.inset_arrow_gap = self.inset_arrow_gap.min(MAX_INSET_ARROW_GAP);
+        self.sticky_header_lines = self.sticky_header_lines.clamp(MIN_STICKY_HEADER_LINES, MAX_STICKY_HEADER_LINES);
         if self.font_family.as_deref().is_some_and(|family| family.trim().is_empty()) {
             self.font_family = None;
         }
@@ -635,6 +645,8 @@ last_dir = \"x\"
             corner_radius: 0,
             show_line_numbers: false,
             syntax_highlighting: false,
+            show_sticky_headers: false,
+            sticky_header_lines: 6,
             show_gutters: false,
             align_output: true,
             tab_indentation: TabIndentation::Auto,
@@ -726,6 +738,23 @@ show_overview_strip = false
         )
         .unwrap();
         assert!(!load(&path).unwrap().view.show_overview_strip);
+    }
+
+    #[test]
+    fn sticky_headers_defaults_and_sanitization() {
+        let defaults = ViewConfig::default();
+        assert!(defaults.show_sticky_headers);
+        assert_eq!(defaults.sticky_header_lines, 3);
+        let dir = temp_dir("sticky-headers");
+        let path = dir.join("gui.toml");
+        fs::write(&path, "[view]\nsticky_header_lines = 0\n").unwrap();
+        assert_eq!(load(&path).unwrap().view.sticky_header_lines, MIN_STICKY_HEADER_LINES);
+        fs::write(&path, "[view]\nsticky_header_lines = 99\n").unwrap();
+        assert_eq!(load(&path).unwrap().view.sticky_header_lines, MAX_STICKY_HEADER_LINES);
+        fs::write(&path, "[view]\nshow_sticky_headers = false\nsticky_header_lines = 5\n").unwrap();
+        let loaded = load(&path).unwrap().view;
+        assert!(!loaded.show_sticky_headers);
+        assert_eq!(loaded.sticky_header_lines, 5);
     }
 
     #[test]

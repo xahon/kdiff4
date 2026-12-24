@@ -106,6 +106,8 @@ enum Pending {
     FoldRanges,
     /// A request for the syntax highlight spans of the documents.
     SyntaxHighlights,
+    /// A request for the sticky header scopes of the documents.
+    Scopes,
     /// Cancels a running long host job.
     Cancel,
 }
@@ -211,6 +213,12 @@ struct DocumentTab {
     syntax_language: Option<String>,
     /// D changed since its syntax highlights were asked for.
     output_syntax_stale: bool,
+    /// The request for sticky header scopes in flight; one at a time.
+    scope_request: Option<RequestId>,
+    /// The language the sticky header scopes of the session were asked for; `None` asks again for every document.
+    scopes_language: Option<String>,
+    /// D changed since its sticky header scopes were asked for.
+    output_scopes_stale: bool,
     /// Latest progress event for a running host job on this tab.
     active_job: Option<JobProgress>,
     /// Start times of in-flight long host jobs, so slow jobs without progress yet still show a cancelable indicator.
@@ -358,6 +366,9 @@ impl DocumentTab {
             syntax_request: None,
             syntax_language: None,
             output_syntax_stale: false,
+            scope_request: None,
+            scopes_language: None,
+            output_scopes_stale: false,
             active_job: None,
             job_started: HashMap::new(),
             canceling_job: false,
@@ -1644,12 +1655,14 @@ Shortcut: {}", link.display()),
                 if let Some(previous) = self.tab.mirror.as_ref() {
                     mirror.keep_folds_from(previous);
                     mirror.keep_syntax_from(previous);
+                    mirror.keep_scopes_from(previous);
                 }
                 self.tab.language.follow(&mirror);
                 self.tab.mirror = Some(mirror);
                 self.tab.detected_indentation.set(None);
                 self.tab.folds_language = None;
                 self.tab.syntax_language = None;
+                self.tab.scopes_language = None;
                 self.tab.panes.void_row = None;
                 if opening && let Some(region) = initial_region {
                     self.jump_to(region);
@@ -1684,6 +1697,7 @@ Shortcut: {}", link.display()),
                     DeltaOutcome::Applied => {
                         self.tab.output_folds_stale |= edits_output;
                         self.tab.output_syntax_stale |= edits_output;
+                        self.tab.output_scopes_stale |= edits_output;
                         if edits_output {
                             self.tab.detected_indentation.set(None);
                         }
@@ -1757,6 +1771,14 @@ Shortcut: {}", link.display()),
                     self.tab.output_syntax_stale |= mirror.set_syntax_highlights(found);
                 }
             }
+            HostMessage::Event(Event::Scopes(found)) => {
+                if found.cause.is_some() && found.cause == self.tab.scope_request {
+                    self.tab.scope_request = None;
+                }
+                if let Some(mirror) = self.tab.mirror.as_mut() {
+                    self.tab.output_scopes_stale |= mirror.set_scopes(found);
+                }
+            }
             HostMessage::Event(Event::Progress(progress)) => {
                 if progress.cause.as_ref().is_none_or(|id| self.tab.pending.contains_key(id)) {
                     self.tab.active_job = Some(progress);
@@ -1775,6 +1797,7 @@ Shortcut: {}", link.display()),
     fn request_document_analysis(&mut self) {
         self.request_syntax_highlights();
         self.request_fold_ranges();
+        self.request_scopes();
     }
 
 
@@ -1813,6 +1836,25 @@ Shortcut: {}", link.display()),
         self.tab.syntax_language = Some(language.clone());
         self.tab.output_syntax_stale = false;
         self.tab.syntax_request = self.send(Command::FindSyntaxHighlights { language, documents }, Pending::SyntaxHighlights);
+    }
+
+
+    /// Asks for the sticky header scopes of every document when sticky headers are on and the session or its language is new, and for those of D after it changed. One request is in flight at a time.
+    fn request_scopes(&mut self) {
+        if !self.view().show_sticky_headers || self.tab.mirror.is_none() || self.tab.scope_request.is_some() || self.tab.engine_stopped {
+            return;
+        }
+        let language = self.tab.language.current().name().to_string();
+        let documents = if self.tab.scopes_language.as_deref() != Some(language.as_str()) {
+            Document::ALL.to_vec()
+        } else if self.tab.output_scopes_stale {
+            vec![Document::D]
+        } else {
+            return;
+        };
+        self.tab.scopes_language = Some(language.clone());
+        self.tab.output_scopes_stale = false;
+        self.tab.scope_request = self.send(Command::FindScopes { language, documents }, Pending::Scopes);
     }
 
 
@@ -1968,7 +2010,7 @@ Shortcut: {}", link.display()),
                             is_error: false,
                         }
                     }),
-                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights | Pending::Cancel => {
+                    Pending::Edit | Pending::Resync | Pending::UndoRedo | Pending::Navigated | Pending::SelectRegion | Pending::SetOutputEol | Pending::HeuristicPropose | Pending::FoldRanges | Pending::SyntaxHighlights | Pending::Scopes | Pending::Cancel => {
                         kept = true;
                         self.tab.status.take()
                     }
@@ -2019,6 +2061,10 @@ Shortcut: {}", link.display()),
                     self.tab.syntax_request = None;
                     log::debug!("syntax highlights canceled");
                 }
+                Pending::Scopes => {
+                    self.tab.scope_request = None;
+                    log::debug!("scopes canceled");
+                }
                 Pending::HeuristicPropose => match self.tab.heuristics.as_mut() {
                     Some(dialog) => dialog.set_error("Canceled".to_string()),
                     None => self.report_info("Canceled"),
@@ -2042,6 +2088,10 @@ Shortcut: {}", link.display()),
             Pending::SyntaxHighlights => {
                 self.tab.syntax_request = None;
                 log::warn!("cannot find syntax highlights: {}", error.message);
+            }
+            Pending::Scopes => {
+                self.tab.scope_request = None;
+                log::warn!("cannot find sticky header scopes: {}", error.message);
             }
             Pending::Edit => {
                 let rejected = self.tab.mirror.as_ref().is_some_and(|mirror| mirror.edit_rejected(&id));
@@ -2520,6 +2570,18 @@ Shortcut: {}", link.display()),
             PaneAction::Redo => self.undo_redo(ctx, Command::Redo),
             PaneAction::Choose(region, document) => self.choose_in(region, document),
             PaneAction::ToggleFold(document, line) => self.toggle_fold(document, line),
+            PaneAction::JumpToLine { document, line, top_rows } => {
+                self.tab.panes.strip_focused = false;
+                if let Some(mirror) = self.tab.mirror.as_mut() {
+                    mirror.change_folds(document.clone(), |folds| folds.reveal(line..line));
+                }
+                self.tab.panes.set_caret(document.clone(), Cursor::at(Position { line: line.clone(), column: 0 }), None);
+                self.tab.panes.reveal_caret = false;
+                self.tab.panes.jump_line = Some((document, line, top_rows));
+                if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+                    ctx.memory_mut(|memory| memory.surrender_focus(focused));
+                }
+            }
             PaneAction::MarkSelection(_) => self.mark_selected_lines(),
             PaneAction::MarkAnchor(document, position) => self.mark_anchor(document, position),
             PaneAction::RemoveAlignmentMark(document, number) => {
@@ -3498,6 +3560,7 @@ Shortcut: {}", link.display()),
                 state.checked = Some(self.ignores_whitespace());
             }
             UiCommand::ToggleSyntaxHighlighting => state.checked = Some(self.view().syntax_highlighting),
+            UiCommand::ToggleStickyHeaders => state.checked = Some(self.view().show_sticky_headers),
             UiCommand::AddToStartMenu => state.enabled = cfg!(windows) && self.shortcut_install.is_none(),
             UiCommand::ToggleAutomaticUpdates => state.checked = Some(self.config.updates.check_automatically),
             UiCommand::KeyboardShortcuts | UiCommand::Messages => state.enabled = !self.tab_switch_blocked(),
@@ -3565,6 +3628,7 @@ Shortcut: {}", link.display()),
             UiCommand::UnfoldAll => self.fold_all(false),
             UiCommand::ToggleIgnoreWhitespace => self.toggle_ignore_whitespace(),
             UiCommand::ToggleSyntaxHighlighting => self.toggle_syntax_highlighting(),
+            UiCommand::ToggleStickyHeaders => self.toggle_sticky_headers(),
             UiCommand::Settings => self.open_settings(ctx),
             UiCommand::AddToStartMenu => self.begin_shortcut_install(ctx),
             UiCommand::About => self.updater.update_window = Some(UpdateWindow::About),
@@ -3786,6 +3850,19 @@ Shortcut: {}", link.display()),
         self.save_config(false);
     }
 
+    /// Turns sticky headers on or off from the View menu or command palette. Saved at once, and followed by an open settings dialog.
+    fn toggle_sticky_headers(&mut self) {
+        let on = !self.view().show_sticky_headers;
+        self.config.view.show_sticky_headers = on;
+        if let Some(applied) = self.applied_view.as_mut() {
+            applied.show_sticky_headers = on;
+        }
+        if let Some(dialog) = self.settings.as_mut() {
+            dialog.set_show_sticky_headers(on);
+        }
+        self.save_config(false);
+    }
+
     fn ignores_whitespace(&self) -> bool {
         self.tab.mirror.as_ref().is_some_and(|mirror| mirror.options().ignore_whitespace)
     }
@@ -3835,6 +3912,8 @@ Shortcut: {}", link.display()),
             inset_arrow_gap: view.inset_arrow_gap,
             choosable: self.choosable().len(),
             syntax_highlighting: view.syntax_highlighting,
+            sticky_headers: view.show_sticky_headers,
+            sticky_header_lines: view.sticky_header_lines,
         }
     }
 
@@ -4344,6 +4423,7 @@ fn command_job_kind(command: &Command) -> Option<JobKind> {
         Command::ProposeHeuristicAlignments { .. } => Some(JobKind::Heuristics),
         Command::FindFoldRanges { .. } => Some(JobKind::FoldRanges),
         Command::FindSyntaxHighlights { .. } => Some(JobKind::SyntaxHighlights),
+        Command::FindScopes { .. } => Some(JobKind::Scopes),
         _ => None,
     }
 }
@@ -4360,6 +4440,7 @@ fn job_label(kind: JobKind, canceling: bool) -> &'static str {
         JobKind::Heuristics => "Analyzing…",
         JobKind::FoldRanges => "Finding folds…",
         JobKind::SyntaxHighlights => "Highlighting…",
+        JobKind::Scopes => "Finding scopes…",
     }
 }
 
@@ -5771,7 +5852,8 @@ mod tests {
             sent(app, host),
             [
                 Command::FindSyntaxHighlights { language: language.clone(), documents: Document::ALL.to_vec() },
-                Command::FindFoldRanges { language, documents: Document::ALL.to_vec() },
+                Command::FindFoldRanges { language: language.clone(), documents: Document::ALL.to_vec() },
+                Command::FindScopes { language, documents: Document::ALL.to_vec() },
             ],
         );
     }
@@ -7397,6 +7479,48 @@ mod tests {
         };
         let output = Command::FindSyntaxHighlights { language, documents: vec![Document::D] };
         assert_eq!(sent(app, host), [all, output]);
+    }
+
+
+    #[test]
+    fn sticky_scopes_are_asked_when_enabled_and_follow_toggle_and_output_edits() {
+        let (mut app, host, ctx) = app_with_session();
+        let language = app.tab.language.current().name().to_string();
+        assert_eq!(app.command_state(UiCommand::ToggleStickyHeaders).checked, Some(true));
+        app.request_scopes();
+        app.request_scopes();
+        let found = kdiff4_protocol::Scopes {
+            cause: app.tab.scope_request.clone(),
+            revision: app.tab.mirror.as_ref().unwrap().revision(),
+            documents: vec![(Document::A, vec![0..2])],
+        };
+        app.handle_message(&ctx, HostMessage::Event(Event::Scopes(found)));
+        assert_eq!(app.tab.mirror.as_ref().unwrap().scopes(Document::A).ranges(), [0..2]);
+        app.tab.output_scopes_stale = true;
+        app.run_command(&ctx, UiCommand::ToggleStickyHeaders);
+        assert_eq!(app.command_state(UiCommand::ToggleStickyHeaders).checked, Some(false));
+        app.request_scopes();
+        app.run_command(&ctx, UiCommand::ToggleStickyHeaders);
+        app.request_scopes();
+        let all = Command::FindScopes {
+            language: language.clone(),
+            documents: Document::ALL.to_vec(),
+        };
+        let output = Command::FindScopes { language, documents: vec![Document::D] };
+        assert_eq!(sent(app, host), [all, output]);
+    }
+
+
+    #[test]
+    fn clicking_a_sticky_header_unfolds_moves_caret_and_queues_jump_line() {
+        let (mut app, _host, ctx) = app_with_session();
+        give_fold_ranges(&mut app, Document::A, vec![0..2]);
+        app.tab.mirror.as_mut().unwrap().change_folds(Document::A, |folds| folds.fold(0..2));
+        app.handle_pane_action(&ctx, PaneAction::JumpToLine { document: Document::A, line: 1, top_rows: 1 });
+        assert!(folded(&app, Document::A).is_empty());
+        assert_eq!(app.tab.panes.caret, Some((Document::A, Cursor::at(Position { line: 1, column: 0 }))));
+        assert!(!app.tab.panes.reveal_caret);
+        assert_eq!(app.tab.panes.jump_line, Some((Document::A, 1, 1)));
     }
 
 

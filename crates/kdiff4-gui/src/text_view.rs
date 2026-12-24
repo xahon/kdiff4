@@ -19,6 +19,7 @@ use crate::find::Match;
 use crate::folding::{self, Folds};
 use crate::mirror;
 use crate::rows::{Block, Mark, PaneRow, Rows};
+use crate::sticky::{self, RowScope, StickyLine, StickyScopes};
 use crate::theme::{DocumentColors, Palette};
 use crate::ui_commands::UiCommand;
 
@@ -365,6 +366,8 @@ pub struct ViewStyle<'a> {
     pub merge: Option<MergeView<'a>>,
     /// Color code tokens using the selected language's syntax spans.
     pub syntax_highlighting: bool,
+    /// Maximum sticky header lines pinned at the top of a scrolled view; 0 disables them.
+    pub sticky_headers_max_lines: usize,
 }
 
 /// What a merge lets a pane offer: choosing documents for a region, from the context menu and from the Accept Button of its gutter blocks, and, in D, editing from the context menu.
@@ -509,6 +512,8 @@ pub enum PointerAction {
     SetMarkLines(u32, usize, usize),
     /// A click on the fold button of the range whose header is this line, or on its Fold Ellipsis: fold or unfold it.
     ToggleFold(usize),
+    /// A click on a sticky header line: jump to `line` with `sticky_slot` outer headers kept above it.
+    JumpToLine { line: usize, sticky_slot: usize },
 }
 
 /// The edge or anchor of the alignment column the user holds with the primary button.
@@ -612,15 +617,17 @@ pub struct Viewport {
     pub height: f32,
     pub row_height: f32,
     pub content_height: f32,
+    /// Height in pixels currently covered by sticky headers at the top of the viewport.
+    pub sticky_height: f32,
 }
 
 impl Viewport {
-    /// Whether every row of `rows` is fully visible. Rows that are empty count as visible when the place they would be is.
+    /// Whether every row of `rows` is fully visible below any sticky header overlay. Rows that are empty count as visible when the place they would be is.
     pub fn shows(&self, rows: Range<usize>) -> bool {
         const TOLERANCE: f32 = 0.5;
         let top = rows.start as f32 * self.row_height;
         let bottom = rows.end.max(rows.start) as f32 * self.row_height;
-        top + TOLERANCE >= self.offset && bottom <= self.offset + self.height + TOLERANCE
+        top + TOLERANCE >= self.offset + self.sticky_height && bottom <= self.offset + self.height + TOLERANCE
     }
 
     /// The largest vertical scroll offset.
@@ -689,8 +696,9 @@ pub fn show(
     find: Option<FindHits<'_>>,
     folds: Option<&Folds>,
     syntax: Option<&LineSyntaxSpans>,
+    scopes: Option<&StickyScopes>,
 ) -> ViewResponse {
-    show_pane(ui, id_salt, lines, rows, char_runs, caret, reveal_caret, offset, offset_x, style, marks, find, folds, syntax, false)
+    show_pane(ui, id_salt, lines, rows, char_runs, caret, reveal_caret, offset, offset_x, style, marks, find, folds, syntax, scopes, false)
 }
 
 
@@ -710,6 +718,7 @@ pub fn show_pane(
     find: Option<FindHits<'_>>,
     folds: Option<&Folds>,
     syntax: Option<&LineSyntaxSpans>,
+    scopes: Option<&StickyScopes>,
     vertical_wheel_taken: bool,
 ) -> ViewResponse {
     let palette = style.palette;
@@ -749,9 +758,15 @@ pub fn show_pane(
             .map(|state| state.clamped_offset().y)
             .unwrap_or(0.0)
     });
+    let row_scopes = cached_row_scopes(ui, id_salt, scopes, rows, lines.count(), style.sticky_headers_max_lines);
     let revealed = caret
         .filter(|_| reveal_caret)
-        .and_then(|caret| reveal_offset(caret_row(rows, caret), row_height, viewport_height, current));
+        .and_then(|caret| {
+            let row = caret_row(rows, caret);
+            let sticky_height = sticky::overlay_height(&sticky::visible_headers(&row_scopes, current.clone(), viewport_height.clone(), row_height.clone(), style.sticky_headers_max_lines));
+            let outer_depth = sticky::enclosing_depth(&row_scopes, row.clone(), sticky::effective_max_lines(viewport_height.clone(), row_height.clone(), style.sticky_headers_max_lines));
+            reveal_offset_with_sticky(row, row_height, viewport_height, current, sticky_height, outer_depth)
+        });
     if let Some(target) = revealed.or(offset) {
         area = area.vertical_scroll_offset(target);
     }
@@ -774,6 +789,9 @@ pub fn show_pane(
     };
     // One target for the whole visible pane, so empty space, the margin and the space right of a line take the mouse too. It goes in before the scroll area, so the scroll bars floating over the text are on top of it and can be grabbed.
     let response = ui.interact(ui.available_rect_before_wrap(), ui.make_persistent_id((id_salt, "pointer")), Sense::click_and_drag());
+    let drag_id = ui.make_persistent_id((id_salt, "mark_drag"));
+    let mark_drag = ui.data(|data| data.get_temp::<Option<MarkDrag>>(drag_id)).flatten();
+    let hover_position = ui.input(|input| input.pointer.hover_pos());
 
     struct VisibleRow {
         row: usize,
@@ -796,6 +814,9 @@ pub fn show_pane(
             let mut boxes = Vec::new();
             let mut previous_region = None;
             let mut visible_rows = Vec::with_capacity(visible.len());
+            let mut sticky_lines = Vec::new();
+            let mut sticky_galleys = Vec::new();
+            let mut sticky_text_left = viewport.left() + margin.total();
             {
                 let mut galleys = galley_cache.lock().unwrap_or_else(PoisonError::into_inner);
                 for row in visible {
@@ -837,6 +858,25 @@ pub fn show_pane(
                     previous_region = pane_row.region;
                     let caret_on_void = caret.and_then(|caret| caret.void_row) == Some(row);
                     visible_rows.push(VisibleRow { row, pane_row, rect, text_rect, segments, galley, terminator, text_width, closing, caret_on_void });
+                }
+                if !row_scopes.is_empty() && style.sticky_headers_max_lines > 0 {
+                    let actual_scroll_y = visible_rows
+                        .first()
+                        .map_or(current.clone(), |item| (item.row as f32 * row_height - (item.rect.top() - viewport.top())).max(0.0));
+                    if let Some(first) = visible_rows.first() {
+                        sticky_text_left = first.text_rect.left();
+                    }
+                    sticky_lines = sticky::visible_headers(&row_scopes, actual_scroll_y, viewport.height(), row_height, style.sticky_headers_max_lines);
+                    sticky_galleys.reserve(sticky_lines.len());
+                    for item in &sticky_lines {
+                        let line_syntax = if style.syntax_highlighting {
+                            syntax.map(|spans| spans.line(item.line)).unwrap_or(&[])
+                        } else {
+                            &[]
+                        };
+                        let galley = galleys.get_or_insert(ui, font_gen, pixels_per_point_bits, lines.line(item.line), &[], line_syntax, &font_id, palette);
+                        sticky_galleys.push(galley);
+                    }
                 }
             }
 
@@ -967,6 +1007,13 @@ pub fn show_pane(
                 ui.painter()
                     .rect_stroke(region_rect, style.region_corner_radius, Stroke::new(REGION_BORDER_WIDTH, color), StrokeKind::Inside);
             }
+            if !sticky_lines.is_empty() {
+                let hovered_slot = hover_position
+                    .filter(|_| response.hovered() && mark_drag.is_none())
+                    .and_then(|pointer| sticky::hit_test(&sticky_lines, viewport, pointer))
+                    .map(|(slot, _)| slot);
+                paint_sticky_headers(ui, &sticky_lines, &sticky_galleys, hovered_slot, viewport, text_clip, sticky_text_left, margin, row_height, &font_id, &margin_glyphs, palette);
+            }
         })
     });
     let output = output.inner;
@@ -987,7 +1034,13 @@ pub fn show_pane(
     ui.data_mut(|data| data.insert_temp(middle_id, middle));
     // The press that ends middle-button scrolling only ends it.
     let press_ended_middle = previous_middle.is_some() && middle_input.other_pressed;
+    let post_sticky = sticky::visible_headers(&row_scopes, scroll.y, output.inner_rect.height(), row_height, style.sticky_headers_max_lines);
+    let sticky_height = sticky::overlay_height(&post_sticky);
+    let sticky_hit = |pointer: Pos2| sticky::hit_test(&post_sticky, output.inner_rect, pointer);
     let gutter_at = |pointer: Pos2| {
+        if sticky_hit(pointer).is_some() {
+            return None;
+        }
         gutter_region(
             rows,
             margin,
@@ -997,9 +1050,11 @@ pub fn show_pane(
             row_height,
         )
     };
-    let hover_position = ui.input(|input| input.pointer.hover_pos());
     let ellipsis_left = |line: usize| layout(ui, lines, line, &font_id, palette).size().x + shown_terminator(lines, line, &style.whitespace).len() as f32 * char_width + FOLD_ELLIPSIS_GAP * char_width;
     let fold_at = |pointer: Pos2| -> Option<usize> {
+        if sticky_hit(pointer).is_some() {
+            return None;
+        }
         let folds = folds?;
         let x = pointer.x - output.inner_rect.min.x;
         let row = row_at(pointer.y - output.inner_rect.min.y + scroll.y, row_height, rows.len())?;
@@ -1017,6 +1072,9 @@ pub fn show_pane(
         (text_x >= left && text_x < left + ellipsis_width).then_some(line)
     };
     let alignment_hits = |pointer: Pos2| -> Vec<usize> {
+        if sticky_hit(pointer).is_some() {
+            return Vec::new();
+        }
         let x = pointer.x - output.inner_rect.min.x;
         if style.alignment_color.is_none() || x < margin.alignment_left() || x >= margin.gutter_left() {
             return Vec::new();
@@ -1024,6 +1082,9 @@ pub fn show_pane(
         alignment_gutter::hits(places, depths, row_height, bar_width, x - margin.alignment_left(), pointer.y - output.inner_rect.min.y + scroll.y)
     };
     let grab_at = |pointer: Pos2| -> Option<(usize, alignment_gutter::Grip)> {
+        if sticky_hit(pointer).is_some() {
+            return None;
+        }
         let x = pointer.x - output.inner_rect.min.x;
         if style.alignment_color.is_none() || x < margin.alignment_left() || x >= margin.gutter_left() {
             return None;
@@ -1046,30 +1107,34 @@ pub fn show_pane(
         if response.secondary_clicked()
             && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
         {
-            let row = row_at(pointer.y - output.inner_rect.min.y + scroll.y, row_height, rows.len());
-            let count = lines.count();
-            let (before, after, on_void) = match row.and_then(|row| rows.row(row).map(|pane_row| (row, pane_row))) {
-                Some((_, PaneRow { line: Some(line), folded, .. })) => {
-                    let fold_end = folds.filter(|_| folded).and_then(|folds| folds.folded().iter().find(|fold| fold.start == line).map(|fold| fold.end.clone()));
-                    (line, fold_end.unwrap_or(line + 1).min(count), false)
-                }
-                Some((row, _)) => {
-                    let at = rows.line_at_or_after(row).unwrap_or(count);
-                    (at, at, true)
-                }
-                None => (count, count, false),
-            };
-            ui.data_mut(|data| {
-                data.insert_temp(
-                    target_id,
-                    MenuTarget {
-                        before,
-                        after,
-                        on_void,
-                        marks: alignment_hits(pointer),
-                    },
-                )
-            });
+            if sticky_hit(pointer).is_some() {
+                ui.data_mut(|data| data.insert_temp(target_id, None::<MenuTarget>));
+            } else {
+                let row = row_at(pointer.y - output.inner_rect.min.y + scroll.y, row_height, rows.len());
+                let count = lines.count();
+                let (before, after, on_void) = match row.and_then(|row| rows.row(row).map(|pane_row| (row, pane_row))) {
+                    Some((_, PaneRow { line: Some(line), folded, .. })) => {
+                        let fold_end = folds.filter(|_| folded).and_then(|folds| folds.folded().iter().find(|fold| fold.start == line).map(|fold| fold.end.clone()));
+                        (line, fold_end.unwrap_or(line + 1).min(count), false)
+                    }
+                    Some((row, _)) => {
+                        let at = rows.line_at_or_after(row).unwrap_or(count);
+                        (at, at, true)
+                    }
+                    None => (count, count, false),
+                };
+                ui.data_mut(|data| {
+                    data.insert_temp(
+                        target_id,
+                        MenuTarget {
+                            before,
+                            after,
+                            on_void,
+                            marks: alignment_hits(pointer),
+                        },
+                    )
+                });
+            }
         }
     }
     let region_id = ui.make_persistent_id((id_salt, "menu_region"));
@@ -1077,10 +1142,14 @@ pub fn show_pane(
         && response.secondary_clicked()
         && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
     {
-        let region = row_at(pointer.y - output.inner_rect.min.y + scroll.y, row_height, rows.len())
-            .and_then(|row| rows.row(row))
-            .filter(|pane_row| pane_row.block.is_some())
-            .and_then(|pane_row| pane_row.region);
+        let region = if sticky_hit(pointer).is_some() {
+            None
+        } else {
+            row_at(pointer.y - output.inner_rect.min.y + scroll.y, row_height, rows.len())
+                .and_then(|row| rows.row(row))
+                .filter(|pane_row| pane_row.block.is_some())
+                .and_then(|pane_row| pane_row.region)
+        };
         ui.data_mut(|data| data.insert_temp(region_id, region));
     }
     let can_copy = caret.is_some_and(|caret| caret.cursor.has_selection());
@@ -1107,7 +1176,6 @@ pub fn show_pane(
             menu = show_menu(ui, &target, marks, can_mark_selection).or(menu);
         }
     });
-    let drag_id = ui.make_persistent_id((id_salt, "mark_drag"));
     if response.hovered() && ui.input(|input| input.pointer.primary_pressed()) {
         let grabbed = hover_position.and_then(grab_at).and_then(|(index, grip)| marks.marks.get(index).map(|mark| MarkDrag { number: mark.number, grip }));
         if let Some(grabbed) = grabbed {
@@ -1143,15 +1211,22 @@ pub fn show_pane(
         }
     }
     let accept = style.merge.and_then(|merge| merge.own.filter(|own| style.margin == MarginKind::Gutters && merge.choosable.contains(own)).map(|own| (merge, own)));
-    let first_visible = if row_height > 0.0 { (scroll.y / row_height).floor() as usize } else { 0 };
+    let unoccluded_top = (output.inner_rect.top() + sticky_height).min(output.inner_rect.bottom());
+    let unoccluded_rect = Rect::from_min_max(pos2(output.inner_rect.left(), unoccluded_top), output.inner_rect.max);
+    let first_visible = if row_height > 0.0 { ((scroll.y + sticky_height) / row_height).floor() as usize } else { 0 };
     let accept_at = |pointer: Pos2| {
+        if sticky_hit(pointer).is_some() {
+            return None;
+        }
         accept?;
         accept_region(rows, margin, style.margin, pointer.x - output.inner_rect.min.x, pointer.y - output.inner_rect.min.y + scroll.y, row_height, first_visible)
     };
     if let Some((merge, own)) = accept {
         let hovered = hover_position.filter(|_| response.hovered() && mark_drag.is_none()).and_then(gutter_at);
         let left = output.inner_rect.min.x + margin.gutter_left();
-        paint_accept_buttons(&ui.painter_at(output.inner_rect), rows, merge, own, hovered, first_visible, pos2(left, output.inner_rect.min.y - scroll.y), vec2(margin.column, row_height), output.inner_rect.height(), palette.text);
+        if unoccluded_rect.is_positive() {
+            paint_accept_buttons(&ui.painter_at(unoccluded_rect), rows, merge, own, hovered, first_visible, pos2(left, output.inner_rect.min.y - scroll.y), vec2(margin.column, row_height), (output.inner_rect.height() - sticky_height).max(0.0), palette.text);
+        }
         if let Some(region) = hover_position.filter(|_| response.hovered() && mark_drag.is_none()).and_then(accept_at) {
             let text = if merge.chosen(region).contains(&own) {
                 format!("Remove {} from this region of D", own.letter())
@@ -1161,7 +1236,9 @@ pub fn show_pane(
             response.clone().on_hover_text(text);
         }
     }
-    if mark_drag.is_none() && response.hovered() && hover_position.and_then(grab_at).is_some() {
+    if mark_drag.is_none() && response.hovered() && hover_position.and_then(sticky_hit).is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    } else if mark_drag.is_none() && response.hovered() && hover_position.and_then(grab_at).is_some() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
     } else if mark_drag.is_none() && response.hovered() && (hover_position.and_then(gutter_at).is_some() || hover_position.and_then(fold_at).is_some()) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1186,19 +1263,21 @@ pub fn show_pane(
     };
     let pressed = response.hovered() && !press_ended_middle && ui.input(|input| input.pointer.primary_pressed());
     let pointer_position = ui.input(|input| input.pointer.interact_pos());
-    // A press on a gutter selects its region; the rest of that click and drag must not select text.
+    // A press on a gutter or sticky header handles that click; the rest of that click and drag must not select text.
     let gutter_press_id = ui.make_persistent_id((id_salt, "gutter_press"));
+    let sticky_pressed = pointer_position.filter(|_| pressed && mark_drag.is_none()).and_then(sticky_hit);
     let gutter_region_pressed = pointer_position.filter(|_| pressed).and_then(gutter_at);
     let accept_pressed = pointer_position.filter(|_| pressed && mark_drag.is_none()).and_then(accept_at);
     let fold_pressed = pointer_position.filter(|_| pressed && mark_drag.is_none()).and_then(fold_at);
     if pressed {
-        ui.data_mut(|data| data.insert_temp(gutter_press_id, gutter_region_pressed.is_some() || fold_pressed.is_some()));
+        ui.data_mut(|data| data.insert_temp(gutter_press_id, sticky_pressed.is_some() || gutter_region_pressed.is_some() || fold_pressed.is_some()));
     }
     if press_ended_middle {
         ui.data_mut(|data| data.insert_temp(gutter_press_id, true));
     }
     let in_gutter_press = ui.data(|data| data.get_temp::<bool>(gutter_press_id)).unwrap_or(false);
     let text_rect = Rect::from_min_max(pos2(output.inner_rect.left() + margin.total(), output.inner_rect.top()), output.inner_rect.max);
+    let drag_text_rect = Rect::from_min_max(pos2(text_rect.left(), unoccluded_top), text_rect.max);
     let autoscroll = match (middle, middle_input.pointer) {
         (Some(middle), Some(pointer)) => {
             let velocity = middle.velocity(pointer, row_height, style.middle_scroll_lines_per_second);
@@ -1208,7 +1287,7 @@ pub fn show_pane(
             velocity
         }
         _ => match pointer_position {
-            Some(pointer) if held && mark_drag.is_none() && !in_gutter_press => autoscroll::drag_velocity_2d(pointer, text_rect, row_height, style.drag_scroll_lines_per_second),
+            Some(pointer) if held && mark_drag.is_none() && !in_gutter_press => autoscroll::drag_velocity_2d(pointer, drag_text_rect, row_height, style.drag_scroll_lines_per_second),
             _ => Vec2::ZERO,
         },
     };
@@ -1223,6 +1302,7 @@ pub fn show_pane(
     }
     let pointer = match pointer_position {
         _ if mark_drag.is_some() => resized.map(|(number, start, end)| PointerAction::SetMarkLines(number, start, end)),
+        _ if sticky_pressed.is_some() => sticky_pressed.map(|(sticky_slot, item)| PointerAction::JumpToLine { line: item.line, sticky_slot }),
         _ if accept_pressed.is_some() => accept_pressed.map(PointerAction::ChooseRegion),
         _ if gutter_region_pressed.is_some() => gutter_region_pressed.map(PointerAction::SelectRegion),
         _ if fold_pressed.is_some() => fold_pressed.map(PointerAction::ToggleFold),
@@ -1238,7 +1318,7 @@ pub fn show_pane(
             })
         }
         Some(pointer) if held => {
-            let content_y = fully_visible_content_y(pointer.y - output.inner_rect.min.y + scroll.y, scroll.y, output.inner_rect.height(), row_height);
+            let content_y = fully_visible_content_y(pointer.y - output.inner_rect.min.y + scroll.y, scroll.y + sticky_height, (output.inner_rect.height() - sticky_height).max(0.0), row_height);
             let x = pointer.x.min(output.inner_rect.right() - 1.0);
             let (position, void_row) = hit(pos2(x, output.inner_rect.min.y + content_y - scroll.y));
             Some(PointerAction::Drag { position, void_row })
@@ -1250,6 +1330,7 @@ pub fn show_pane(
         height: output.inner_rect.height(),
         row_height,
         content_height: output.content_size.y,
+        sticky_height,
     };
     ViewResponse {
         pointer,
@@ -1987,12 +2068,125 @@ fn paint_middle_scroll(ui: &Ui, origin: Pos2, pointer: Pos2, velocity: Vec2, pal
 }
 
 
+struct RowScopesCacheEntry {
+    rows_id: Option<u64>,
+    rows_len: usize,
+    line_count: usize,
+    scopes_id: u64,
+    row_scopes: Arc<Vec<RowScope>>,
+}
+
+
+fn cached_row_scopes(ui: &Ui, id_salt: &str, scopes: Option<&StickyScopes>, rows: Rows<'_>, line_count: usize, max_lines: usize) -> Arc<Vec<RowScope>> {
+    let Some(scopes) = scopes.filter(|scopes| !scopes.is_empty() && max_lines > 0) else {
+        return Arc::new(Vec::new());
+    };
+    let Some(rows_id) = rows.cache_id() else {
+        return Arc::new(sticky::build_row_scopes(scopes.ranges(), rows, line_count));
+    };
+    let cache_id = ui.make_persistent_id((id_salt, "row_scopes"));
+    let slot: Arc<Mutex<Option<RowScopesCacheEntry>>> = ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(cache_id, || Arc::new(Mutex::new(None)))
+            .clone()
+    });
+    let rows_len = rows.len();
+    let scopes_id = scopes.id();
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = guard.as_ref()
+        && entry.rows_id == Some(rows_id)
+        && entry.rows_len == rows_len
+        && entry.line_count == line_count
+        && entry.scopes_id == scopes_id
+    {
+        return entry.row_scopes.clone();
+    }
+    let row_scopes = Arc::new(sticky::build_row_scopes(scopes.ranges(), rows, line_count));
+    *guard = Some(RowScopesCacheEntry {
+        rows_id: Some(rows_id),
+        rows_len,
+        line_count,
+        scopes_id,
+        row_scopes: row_scopes.clone(),
+    });
+    row_scopes
+}
+
+
+/// Paints the sticky header overlay rows with real line numbers, syntax-highlighted text, hover tint, bottom separator, and a subtle drop shadow.
+#[allow(clippy::too_many_arguments)]
+fn paint_sticky_headers(
+    ui: &Ui,
+    headers: &[StickyLine],
+    galleys: &[Arc<Galley>],
+    hovered_slot: Option<usize>,
+    viewport: Rect,
+    text_clip: Rect,
+    text_left: f32,
+    margin: Margin,
+    row_height: f32,
+    font_id: &FontId,
+    margin_glyphs: &MarginGlyphs,
+    palette: &Palette,
+) {
+    let divider_x = (margin.gutter_left() + margin.column > 0.0).then_some(viewport.left() + margin.gutter_left() + margin.column + TEXT_GAP / 2.0);
+    for (slot, (item, galley)) in headers.iter().zip(galleys.iter()).enumerate() {
+        let clip_top = viewport.top() + item.clip_top;
+        let clip_bottom = (viewport.top() + item.clip_bottom).min(viewport.bottom());
+        let row_clip = Rect::from_min_max(pos2(viewport.left(), clip_top), pos2(viewport.right(), clip_bottom));
+        if !row_clip.is_positive() {
+            continue;
+        }
+        let row_rect = Rect::from_min_size(pos2(viewport.left(), viewport.top() + item.y), vec2(viewport.width(), row_height));
+        let bg = if hovered_slot == Some(slot) { palette.window_bg } else { palette.pane_bg };
+        let row_painter = ui.painter().with_clip_rect(row_clip);
+        row_painter.rect_filled(row_clip, 0.0, bg);
+        if let Some(x) = divider_x {
+            row_painter.vline(x, row_clip.y_range(), Stroke::new(1.0, palette.void_hatch));
+        }
+        if margin.numbers > 0.0 {
+            paint_line_number(
+                &row_painter,
+                viewport.left() + margin.fold_left() - MARGIN_PADDING,
+                row_rect.center().y,
+                item.line + 1,
+                margin_glyphs,
+                font_id,
+                palette.weak_text.clone(),
+            );
+        }
+        let sticky_text_clip = text_clip.intersect(row_clip);
+        if sticky_text_clip.is_positive() {
+            let text_painter = ui.painter().with_clip_rect(sticky_text_clip);
+            let origin = pos2(text_left, row_rect.top() + (row_height - galley.size().y) / 2.0);
+            text_painter.galley(origin, galley.clone(), palette.pane_text);
+        }
+    }
+    let bottom_y = (viewport.top() + sticky::overlay_height(headers)).min(viewport.bottom());
+    let border_painter = ui.painter().with_clip_rect(viewport);
+    border_painter.hline(viewport.x_range(), bottom_y, Stroke::new(1.0, palette.pane_border.gamma_multiply(0.8)));
+    let shadow_alphas: [u8; 3] = if ui.visuals().dark_mode { [55, 30, 12] } else { [22, 12, 5] };
+    for (offset, alpha) in shadow_alphas.into_iter().enumerate() {
+        let y = bottom_y + (offset + 1) as f32;
+        if y <= viewport.bottom() {
+            border_painter.hline(viewport.x_range(), y, Stroke::new(1.0, Color32::from_black_alpha(alpha)));
+        }
+    }
+}
+
+
 /// The scroll offset that brings `line` fully into a viewport scrolled to `current`, or `None` if it is already visible.
+#[cfg(test)]
 pub fn reveal_offset(line: usize, row_height: f32, viewport_height: f32, current: f32) -> Option<f32> {
+    reveal_offset_with_sticky(line, row_height, viewport_height, current, 0.0, 0)
+}
+
+
+/// Like [`reveal_offset`], keeping `line` clear of `sticky_height` pixels at the top of the viewport and leaving room for `outer_depth` enclosing sticky headers when scrolling upward.
+pub fn reveal_offset_with_sticky(line: usize, row_height: f32, viewport_height: f32, current: f32, sticky_height: f32, outer_depth: usize) -> Option<f32> {
     let top = line as f32 * row_height;
     let bottom = top + row_height;
-    if top < current {
-        Some(top)
+    if top < current + sticky_height {
+        Some(line.saturating_sub(outer_depth) as f32 * row_height)
     } else if bottom > current + viewport_height {
         Some((bottom - viewport_height).max(0.0))
     } else {
@@ -2113,6 +2307,7 @@ mod tests {
             height: 55.0,
             row_height: 10.0,
             content_height: 300.0,
+            sticky_height: 0.0,
         };
         assert_eq!(viewport.page_rows(), 5);
         assert_eq!(viewport.max_offset(), 245.0);
@@ -2127,6 +2322,7 @@ mod tests {
             height: 50.0,
             row_height: 10.0,
             content_height: 1000.0,
+            sticky_height: 0.0,
         };
         assert!(viewport.shows(10..15));
         assert!(viewport.shows(12..13));
@@ -2165,6 +2361,7 @@ mod tests {
             inset_arrow_gap: 1.0,
             merge: None,
             syntax_highlighting: true,
+            sticky_headers_max_lines: 0,
         }
     }
 
@@ -2337,7 +2534,7 @@ mod tests {
                     highest: test.highest,
                     insets: &test.insets,
                 };
-                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, test.caret, false, None, None, &style, marks, None, None, None);
+                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, test.caret, false, None, None, &style, marks, None, None, None, None);
                 if response.menu.is_some() {
                     test.menu = response.menu;
                 }
@@ -2398,7 +2595,7 @@ mod tests {
                     highest: 0,
                     insets: &[],
                 };
-                let response = show(ui, "pane", lines, Rows::Mapped(&rows), None, None, false, None, None, &style, marks, None, Some(&folds), None);
+                let response = show(ui, "pane", lines, Rows::Mapped(&rows), None, None, false, None, None, &style, marks, None, Some(&folds), None, None);
                 if response.pointer.is_some() {
                     test.pointer = response.pointer;
                 }
@@ -2616,7 +2813,7 @@ mod tests {
                 test.text_left = test.origin.x + margin_widths(&style, lines.count(), char_width, test.row_height, 0).total();
                 let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
                 let given = test.offset.clone();
-                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, None, false, Some(given), test.given_x.clone(), &style, marks, None, None, None);
+                let response = show(ui, "pane", lines, Rows::PerLine(lines.count()), None, None, false, Some(given), test.given_x.clone(), &style, marks, None, None, None, None);
                 test.horizontal = response.horizontal;
                 let max = response.viewport.max_offset();
                 test.offset = match (response.viewport.offset - given).abs() > 0.5 {
@@ -3070,7 +3267,7 @@ mod tests {
                 test.gutter_left = margin_widths(&style, lines.count(), char_width, test.row_height, 0).gutter_left();
                 let map = block_rows();
                 let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
-                let response = show(ui, "pane", lines, Rows::Mapped(&map), None, test.caret, false, None, None, &style, marks, None, None, None);
+                let response = show(ui, "pane", lines, Rows::Mapped(&map), None, test.caret, false, None, None, &style, marks, None, None, None, None);
                 test.menu = response.menu.or(test.menu.take());
                 test.pointer = response.pointer.or(test.pointer.take());
             },
@@ -3385,7 +3582,7 @@ mod tests {
                 ..style(true, MarginKind::Gutters)
             };
             let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
-            show(ui, "batch_pane", lines, Rows::Mapped(&map), None, None, false, Some(0.0), None, &style, marks, None, Some(&folds), None);
+            show(ui, "batch_pane", lines, Rows::Mapped(&map), None, None, false, Some(0.0), None, &style, marks, None, Some(&folds), None, None);
         });
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         output.textures_delta.clear();
@@ -3455,5 +3652,133 @@ mod tests {
             assert!(!Arc::ptr_eq(&g_dark, &g_font));
         });
         output.textures_delta.clear();
+    }
+
+
+    #[test]
+    fn reveal_offset_with_sticky_keeps_caret_below_overlay_and_leaves_outer_headers() {
+        assert_eq!(reveal_offset_with_sticky(5, 10.0, 100.0, 50.0, 20.0, 2), Some(30.0));
+        assert_eq!(reveal_offset_with_sticky(7, 10.0, 100.0, 50.0, 20.0, 2), None);
+        assert_eq!(reveal_offset_with_sticky(15, 10.0, 100.0, 50.0, 20.0, 2), Some(60.0));
+        assert_eq!(reveal_offset_with_sticky(1, 10.0, 100.0, 50.0, 20.0, 5), Some(0.0));
+    }
+
+
+    #[test]
+    fn viewport_shows_rejects_rows_under_sticky_overlay() {
+        let viewport = Viewport {
+            offset: 100.0,
+            height: 100.0,
+            row_height: 10.0,
+            content_height: 500.0,
+            sticky_height: 20.0,
+        };
+        assert!(!viewport.shows(10..11));
+        assert!(!viewport.shows(11..12));
+        assert!(viewport.shows(12..13));
+    }
+
+
+    #[test]
+    fn scrolled_pane_paints_sticky_source_lines_and_handles_click_without_hitting_hidden_rows() {
+        struct StickyTest {
+            scopes: StickyScopes,
+            syntax: LineSyntaxSpans,
+            max_lines: usize,
+            offset: f32,
+            action: Option<PointerAction>,
+            row_height: f32,
+            origin: Pos2,
+        }
+        let text: String = (0..40)
+            .map(|line| match line {
+                0 => "struct Outer {\n".to_string(),
+                5 => "    fn inner() {\n".to_string(),
+                _ => format!("        let v{line} = {line};\n"),
+            })
+            .collect();
+        let ranges = editing::editor_lines(&text);
+        let mut scopes = StickyScopes::default();
+        scopes.set_ranges(vec![0..40, 5..35]);
+        let mut syntax_lines = vec![Vec::new(); 40];
+        syntax_lines[0] = vec![SyntaxSpan { range: 0..6, kind: kdiff4_protocol::SyntaxKind::Keyword }];
+        let syntax = LineSyntaxSpans { lines: syntax_lines };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(500.0, 200.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, test: &mut StickyTest| {
+                    let lines = Lines { text: &text, ranges: &ranges };
+                    let mut st = style(true, MarginKind::Gutters);
+                    st.sticky_headers_max_lines = test.max_lines;
+                    let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
+                    test.origin = ui.cursor().min;
+                    test.row_height = row_height(ui);
+                    let response = show(ui, "sticky_pane", lines, Rows::PerLine(lines.count()), None, None, false, Some(test.offset), None, &st, marks, None, None, Some(&test.syntax), Some(&test.scopes));
+                    test.action = response.pointer.or(test.action.take());
+                },
+                StickyTest {
+                    scopes,
+                    syntax,
+                    max_lines: 3,
+                    offset: 160.0,
+                    action: None,
+                    row_height: 0.0,
+                    origin: Pos2::ZERO,
+                },
+            );
+        harness.run_steps(2);
+        let row_h = harness.state().row_height;
+        let origin = harness.state().origin;
+        // Clicking inside slot 1 (inner fn at line 5) emits JumpToLine { line: 5, sticky_slot: 1 }.
+        let target = pos2(origin.x + 80.0, origin.y + row_h * 1.5);
+        harness.hover_at(target);
+        harness.run_steps(2);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(1);
+        }
+        assert_eq!(harness.state().action, Some(PointerAction::JumpToLine { line: 5, sticky_slot: 1 }));
+    }
+
+
+    #[test]
+    fn sticky_headers_disabled_or_at_top_paint_no_overlay_separator() {
+        let text: String = (0..40).map(|line| format!("line {line}\n")).collect();
+        let ranges = editing::editor_lines(&text);
+        let mut scopes = StickyScopes::default();
+        scopes.set_ranges(vec![0..40, 5..35]);
+        let texts_for = |offset: f32, max_lines: usize| {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let lines = Lines { text: &text, ranges: &ranges };
+                let mut st = style(true, MarginKind::Nothing);
+                st.sticky_headers_max_lines = max_lines;
+                let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
+                show(ui, "sticky_check", lines, Rows::PerLine(lines.count()), None, None, false, Some(offset), None, &st, marks, None, None, None, Some(&scopes));
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!texts_for(0.0, 3).iter().any(|t| t == "line 0") || texts_for(0.0, 3).iter().filter(|t| *t == "line 0").count() == 1);
+        assert!(texts_for(200.0, 3).iter().any(|t| t == "line 0"), "outer sticky line should be painted when scrolled");
+        assert!(texts_for(200.0, 3).iter().any(|t| t == "line 5"), "inner sticky line should be painted when scrolled");
+        assert!(!texts_for(200.0, 0).iter().any(|t| t == "line 0"), "disabled sticky headers must not paint line 0");
     }
 }

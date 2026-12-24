@@ -720,6 +720,7 @@ mod tests {
                     inset_arrow_gap: 1.0,
                     merge: None,
                     syntax_highlighting: true,
+                    sticky_headers_max_lines: 0,
                 };
                 let shown = ui.scope(|ui| show(ui, &test.mirror, &test.panes, &style));
                 test.actions.extend(shown.inner);

@@ -86,6 +86,21 @@ impl AnalysisWork {
     }
 
 
+    pub(crate) fn scopes(&self, job: &Job<'_>) -> Result<Vec<(Document, Vec<Range<usize>>)>, CoreError> {
+        self.run_per_document(job, |doc, language, cache| {
+            let found = if parsed::supports(language) {
+                match cache.get_or_parse(doc.document.clone(), language, &doc.text) {
+                    Some(tree) => crate::scopes::scopes_with_tree(&tree, &doc.text, &doc.lines),
+                    None => Vec::new(),
+                }
+            } else {
+                crate::scopes::scopes_indent(&doc.text, &doc.lines)
+            };
+            (doc.document.clone(), found)
+        })
+    }
+
+
     fn run_per_document<T: Send>(&self, job: &Job<'_>, work: impl Fn(&AnalysisDocument, &str, &ParseCache) -> T + Sync) -> Result<Vec<T>, CoreError> {
         job.check_canceled()?;
         let total = self.documents.len() as u64;
@@ -823,6 +838,18 @@ impl Session {
     /// Like `syntax_highlights`, checking `job` for cancellation and reporting progress per document.
     pub fn syntax_highlights_with_job(&self, language: &str, documents: &[Document], job: &Job<'_>) -> Result<Vec<(Document, LineSyntaxSpans)>, CoreError> {
         self.analysis_work(language, documents).syntax_highlights(job)
+    }
+
+
+    /// The sticky header scope ranges of each of `documents` the session has, in the order asked.
+    pub fn scopes(&self, language: &str, documents: &[Document]) -> Vec<(Document, Vec<Range<usize>>)> {
+        run_sync(|job| self.scopes_with_job(language, documents, job)).unwrap_or_default()
+    }
+
+
+    /// Like `scopes`, checking `job` for cancellation and reporting progress per document.
+    pub fn scopes_with_job(&self, language: &str, documents: &[Document], job: &Job<'_>) -> Result<Vec<(Document, Vec<Range<usize>>)>, CoreError> {
+        self.analysis_work(language, documents).scopes(job)
     }
 
 

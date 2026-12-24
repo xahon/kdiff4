@@ -33,6 +33,7 @@ mod settings_dialog;
 mod shortcuts_dialog;
 mod source_header;
 mod start_menu;
+mod sticky;
 mod text_view;
 mod theme;
 mod ui_commands;

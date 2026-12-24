@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use kdiff4_protocol::engine::{Comparison, ComparisonOptions, HunkChange, MergeStatus, Region, RegionStatus};
 use kdiff4_protocol::{
     Alignments, Change, CharDiffsUpdate, Choice, CurrentRegion, Delta, Document, DocumentText, EolChoice, FoldRanges, LineCharRuns, LineSyntaxSpans, MergeUpdate, OutputEdit, RegionMerge, RequestId,
-    Revision, Snapshot, SyntaxHighlights,
+    Revision, Scopes, Snapshot, SyntaxHighlights,
 };
 
 use crate::editing::{self, Edit, Lines};
 use crate::folding::Folds;
 use crate::rows::{self, RowMap, Rows};
+use crate::sticky::StickyScopes;
 
 /// The documents chosen for a region, in order; none while it is unresolved or holds a hand edit.
 pub fn chosen(state: &RegionMerge) -> &[Document] {
@@ -106,6 +107,8 @@ pub struct Mirror {
     folds: [Folds; 4],
     /// Per document, in `Document::ALL` order: its syntax highlight spans per line.
     syntax: [LineSyntaxSpans; 4],
+    /// Per document, in `Document::ALL` order: its sticky header scope ranges.
+    scopes: [StickyScopes; 4],
     /// Every pane gives each region the same number of rows, padding with voids, so D lines up with the source panes.
     aligned: bool,
     options: ComparisonOptions,
@@ -148,6 +151,7 @@ impl Mirror {
             folded_output_rows: RowMap::default(),
             folds: Default::default(),
             syntax: Default::default(),
+            scopes: Default::default(),
             aligned,
             options: snapshot.options,
             current_region: snapshot.current_region,
@@ -278,6 +282,39 @@ impl Mirror {
 
     pub fn syntax_spans(&self, document: Document) -> &LineSyntaxSpans {
         &self.syntax[fold_index(document)]
+    }
+
+
+    pub fn scopes(&self, document: Document) -> &StickyScopes {
+        &self.scopes[fold_index(document)]
+    }
+
+
+    /// Takes the sticky header scopes the engine found. Those of D are dropped when D changed since, or has local edits the host has not confirmed; returns true then, so they can be asked for again.
+    pub fn set_scopes(&mut self, found: Scopes) -> bool {
+        let mut stale = false;
+        for (document, ranges) in found.documents {
+            if document == Document::D && (found.revision != self.revision || !self.pending_edits.is_empty()) {
+                stale = true;
+                continue;
+            }
+            self.scopes[fold_index(document)].set_ranges(ranges);
+        }
+        stale
+    }
+
+
+    /// Keeps the sticky header scopes of `previous` for every document whose text is the same.
+    pub fn keep_scopes_from(&mut self, previous: &Mirror) {
+        for document in Document::ALL {
+            let same = match document {
+                Document::D => self.output.as_ref().map(|output| &output.text) == previous.output.as_ref().map(|output| &output.text),
+                document => self.document(document.clone()).map(|text| &text.text) == previous.document(document.clone()).map(|text| &text.text),
+            };
+            if same {
+                self.scopes[fold_index(document.clone())] = previous.scopes[fold_index(document)].clone();
+            }
+        }
     }
 
 
@@ -551,6 +588,7 @@ impl Mirror {
         let old_last = editing::position_of(lines, range.end.clone()).line;
         let new_last = first + editing::editor_lines(text).len().saturating_sub(1);
         self.folds[fold_index(Document::D)].edited(first, old_last, new_last);
+        self.scopes[fold_index(Document::D)].edited(first.clone(), old_last.clone(), new_last.clone());
         let syntax = &mut self.syntax[fold_index(Document::D)].lines;
         if !syntax.is_empty() && first < syntax.len() {
             let end = (old_last + 1).min(syntax.len());
@@ -1721,5 +1759,78 @@ mod tests {
             complete: true,
         }));
         assert_eq!(mirror.char_diffs(Document::A).unwrap().line(1), &[run]);
+    }
+
+
+    #[test]
+    fn set_scopes_drops_stale_output_keeps_matching_texts_and_follows_local_edits() {
+        let make_snapshot = |revision: u64, a_text: &str, d_text: &str| Snapshot {
+            revision: Revision(revision),
+            documents: vec![
+                DocumentText {
+                    document: Document::A,
+                    path: PathBuf::from("a.rs"),
+                    label: None,
+                    eol: Some(kdiff4_protocol::EolStyle::Lf),
+                    text: a_text.to_string(),
+                    lines: editing::editor_lines(a_text),
+                    allow_missing: false,
+                },
+                DocumentText {
+                    document: Document::B,
+                    path: PathBuf::from("b.rs"),
+                    label: None,
+                    eol: Some(kdiff4_protocol::EolStyle::Lf),
+                    text: a_text.to_string(),
+                    lines: editing::editor_lines(a_text),
+                    allow_missing: false,
+                },
+            ],
+            output: Some(kdiff4_protocol::OutputDocument {
+                path: None,
+                text: d_text.to_string(),
+                modified: false,
+                eol: EolChoice::default(),
+            }),
+            comparison: Comparison::default(),
+            engine: kdiff4_protocol::engine::EngineCapabilities::default(),
+            merge: Vec::new(),
+            options: ComparisonOptions::default(),
+            current_region: None,
+            char_diffs: Vec::new(),
+            alignments: Alignments::default(),
+        };
+        let text = "fn f() {\n    let a = 1;\n    let b = 2;\n}\n";
+        let mut mirror = Mirror::from_snapshot(make_snapshot(5, text, text), false);
+        assert!(mirror.set_scopes(Scopes {
+            cause: None,
+            revision: Revision(4),
+            documents: vec![(Document::A, vec![0..4]), (Document::D, vec![0..4])],
+        }));
+        assert_eq!(mirror.scopes(Document::A).ranges(), [0..4]);
+        assert!(mirror.scopes(Document::D).is_empty());
+
+        assert!(!mirror.set_scopes(Scopes {
+            cause: None,
+            revision: Revision(5),
+            documents: vec![(Document::D, vec![0..4])],
+        }));
+        assert_eq!(mirror.scopes(Document::D).ranges(), [0..4]);
+
+        let mut next = Mirror::from_snapshot(make_snapshot(6, text, "fn g() {\n}\n"), false);
+        next.keep_scopes_from(&mirror);
+        assert_eq!(next.scopes(Document::A).ranges(), [0..4]);
+        assert!(next.scopes(Document::D).is_empty());
+
+        let edit = Edit { range: 13..13, text: "    let c = 3;\n".to_string() };
+        assert!(mirror.apply_local_edit(&edit, None).is_some());
+        mirror.edit_sent(RequestId(1));
+        assert_eq!(mirror.scopes(Document::D).ranges(), [0..5]);
+        assert!(mirror.set_scopes(Scopes {
+            cause: None,
+            revision: Revision(5),
+            documents: vec![(Document::D, vec![0..4])],
+        }), "pending edit makes D scopes stale");
+        assert_eq!(mirror.scopes(Document::D).ranges(), [0..5]);
     }
 }

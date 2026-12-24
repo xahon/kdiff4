@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use kdiff4_protocol::engine::{EngineError, Job, Progress};
 use kdiff4_protocol::{
     Change, CharDiffsUpdate, Command, CurrentRegion, Delta, ErrorKind, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, HostSender, JobKind, JobProgress, ProtocolError, Request,
-    RequestId, Response, Revision, SyntaxHighlights, TransportError,
+    RequestId, Response, Revision, Scopes, SyntaxHighlights, TransportError,
 };
 
 use crate::engine_registry::EngineRegistry;
@@ -67,6 +67,7 @@ impl CharDiffJob {
 enum AnalysisKind {
     FoldRanges,
     SyntaxHighlights,
+    Scopes,
 }
 
 
@@ -75,6 +76,7 @@ impl AnalysisKind {
         match self {
             AnalysisKind::FoldRanges => JobKind::FoldRanges,
             AnalysisKind::SyntaxHighlights => JobKind::SyntaxHighlights,
+            AnalysisKind::Scopes => JobKind::Scopes,
         }
     }
 }
@@ -315,6 +317,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: 
                     let (language, documents) = match request.command {
                         Command::FindFoldRanges { language, documents } => (language, documents),
                         Command::FindSyntaxHighlights { language, documents } => (language, documents),
+                        Command::FindScopes { language, documents } => (language, documents),
                         _ => unreachable!("Host: non-analysis command routed to analysis handler"),
                     };
                     let work = active_session.analysis_work(&language, &documents);
@@ -458,6 +461,16 @@ fn spawn_analysis_job(sender: HostSender) -> Result<AnalysisJob, ProtocolError> 
                         let _ = sender.send(HostMessage::Event(Event::SyntaxHighlights(found)));
                     }
                 }),
+                AnalysisKind::Scopes => request.work.scopes(&job).map(|documents| {
+                    if !request.cancel.load(Ordering::Acquire) {
+                        let found = Scopes {
+                            cause: Some(request.id.clone()),
+                            revision: request.work.revision.clone(),
+                            documents,
+                        };
+                        let _ = sender.send(HostMessage::Event(Event::Scopes(found)));
+                    }
+                }),
             };
             let result = if request.cancel.load(Ordering::Acquire) {
                 Err(ProtocolError::from(CoreError::Engine(EngineError::Canceled)))
@@ -573,6 +586,7 @@ fn analysis_kind(command: &Command) -> Option<AnalysisKind> {
     match command {
         Command::FindFoldRanges { .. } => Some(AnalysisKind::FoldRanges),
         Command::FindSyntaxHighlights { .. } => Some(AnalysisKind::SyntaxHighlights),
+        Command::FindScopes { .. } => Some(AnalysisKind::Scopes),
         _ => None,
     }
 }
@@ -744,6 +758,7 @@ fn handle_inline(sender: &HostSender, registry: &EngineRegistry, session: &mut O
         | Command::ProposeHeuristicAlignments { .. }
         | Command::FindFoldRanges { .. }
         | Command::FindSyntaxHighlights { .. }
+        | Command::FindScopes { .. }
         | Command::ApplyHeuristicAlignments { .. } => unreachable!("Host: heavy command routed to inline handler"),
     };
     let revision = active(session)?.revision();
@@ -982,6 +997,30 @@ mod tests {
                 assert_eq!(response.result, Ok(()));
             }
             other => panic!("expected fold response, got {other:?}"),
+        }
+        assert_eq!(cache.parse_count(), 2);
+
+        let scopes_id = client
+            .send(Command::FindScopes {
+                language: "Rust".to_string(),
+                documents: vec![Document::A, Document::B],
+            })
+            .unwrap();
+        match next_message(&client) {
+            HostMessage::Event(Event::Scopes(found)) => {
+                assert_eq!(found.cause, Some(scopes_id.clone()));
+                assert_eq!(found.documents.len(), 2);
+                assert_eq!(found.documents[0].1, vec![0..3]);
+                assert_eq!(found.documents[1].1, vec![0..3]);
+            }
+            other => panic!("expected scopes, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => {
+                assert_eq!(response.id, scopes_id);
+                assert_eq!(response.result, Ok(()));
+            }
+            other => panic!("expected scopes response, got {other:?}"),
         }
         assert_eq!(cache.parse_count(), 2);
 

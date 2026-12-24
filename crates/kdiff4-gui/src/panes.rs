@@ -18,6 +18,7 @@ use crate::overview;
 use crate::paths;
 use crate::rows::Rows;
 use crate::scroll::{ScrollMotion, SmoothScroll};
+use crate::sticky::{self, StickyScopes};
 use crate::text_view::{self, Caret, CharRuns, FindHits, HorizontalScroll, MarginKind, MenuAction, MergeView, PointerAction, ViewStyle, Viewport, Wheel};
 use crate::theme::{self, Palette};
 
@@ -87,6 +88,12 @@ pub enum PaneAction {
     FocusStrip,
     /// Fold or unfold the range whose header is this line.
     ToggleFold(Document, usize),
+    /// Click on a sticky header line: jump to `line` leaving `top_rows` outer sticky headers above it.
+    JumpToLine {
+        document: Document,
+        line: usize,
+        top_rows: usize,
+    },
 }
 
 /// View state of the panes, kept by the app between frames.
@@ -102,6 +109,8 @@ pub struct PaneState {
     pub strip_focused: bool,
     /// A region to scroll every pane to, with context rows above it, unless every pane already shows all of it. Kept until every pane has been laid out once.
     pub jump: Option<usize>,
+    /// A sticky-header jump target `(document, line, top_rows)`, cleared once the pane's viewport is ready.
+    pub jump_line: Option<(Document, usize, usize)>,
     /// Scroll the caret into view on the next frame.
     pub reveal_caret: bool,
     /// Rows that fit in the pane with the caret, as of the last frame.
@@ -143,6 +152,7 @@ impl Default for PaneState {
             caret_hidden: false,
             strip_focused: false,
             jump: None,
+            jump_line: None,
             reveal_caret: false,
             page_rows: 1,
             merge_fraction: DEFAULT_MERGE_FRACTION,
@@ -265,6 +275,10 @@ pub struct PaneOptions {
     pub choosable: usize,
     /// Color code tokens using the selected language.
     pub syntax_highlighting: bool,
+    /// Pin enclosing declaration and block lines at the top of each scrolled pane.
+    pub sticky_headers: bool,
+    /// Maximum sticky header lines pinned at the top of a pane.
+    pub sticky_header_lines: u8,
 }
 
 /// Which scroll offset a pane follows.
@@ -328,6 +342,7 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         inset_arrow_gap: f32::from(options.inset_arrow_gap),
         merge: None,
         syntax_highlighting: options.syntax_highlighting,
+        sticky_headers_max_lines: if options.sticky_headers { usize::from(options.sticky_header_lines) } else { 0 },
     };
     let documents = Document::ALL;
     let merge = Some(&documents[..options.choosable.min(documents.len())])
@@ -347,6 +362,11 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         && (region_in_view_everywhere(mirror, &state.viewports, region) || start_jump(mirror, state, region, options))
     {
         state.jump = None;
+    }
+    if let Some((document, line, top_rows)) = state.jump_line.clone()
+        && start_jump_line(mirror, state, document, line, top_rows, options)
+    {
+        state.jump_line = None;
     }
     let vertical_wheel_taken = apply_pending_wheel(ui, mirror, state, options);
     let dt = ui.input(|input| input.stable_dt).min(MAX_SCROLL_STEP);
@@ -417,7 +437,7 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         || state.output_scroll.offset != before_output
         || state.pane_scrolls.iter().zip(before_panes).any(|(scroll, before)| scroll.offset != before);
     let moving = |scroll: &SmoothScroll| scroll.offset != scroll.target;
-    if moved || moving(&state.source_scroll) || moving(&state.output_scroll) || state.pane_scrolls.iter().any(moving) || state.jump.is_some() {
+    if moved || moving(&state.source_scroll) || moving(&state.output_scroll) || state.pane_scrolls.iter().any(moving) || state.jump.is_some() || state.jump_line.is_some() {
         ui.ctx().request_repaint();
     }
     actions
@@ -557,11 +577,32 @@ enum JumpTarget {
 
 /// Starts scrolling every group of panes to `region`. Returns false, scrolling nothing, while a pane has not been laid out yet.
 fn start_jump(mirror: &Mirror, state: &mut PaneState, region: usize, options: &PaneOptions) -> bool {
+    let sticky_max = if options.sticky_headers { usize::from(options.sticky_header_lines) } else { 0 };
     let targets: Vec<(ScrollGroup, JumpTarget)> = scroll_groups(mirror, state.independent_scroll.clone())
         .into_iter()
         .map(|(group, panes)| {
-            let panes: Vec<(Rows<'_>, Option<Viewport>)> = panes.into_iter().map(|(document, rows)| (rows, state.viewports[document_index(document)])).collect();
-            (group, jump_target(&panes, region, options.jump_context_rows))
+            let panes: Vec<(Rows<'_>, Option<Viewport>, usize)> = panes
+                .into_iter()
+                .map(|(document, rows)| {
+                    let viewport = state.viewports[document_index(document.clone())];
+                    let extra = match (sticky_max > 0, viewport, rows.region_rows(region)) {
+                        (true, Some(vp), Some(range)) => {
+                            let line_count = match document {
+                                Document::D => mirror.output().map_or(0, |output| output.lines.len()),
+                                doc => mirror.document(doc).map_or(0, |text| text.line_count()),
+                            };
+                            let row_scopes = sticky::build_row_scopes(mirror.scopes(document).ranges(), rows, line_count);
+                            let limit = sticky::effective_max_lines(vp.height, vp.row_height, sticky_max);
+                            sticky::enclosing_depth(&row_scopes, range.start, limit)
+                        }
+                        _ => 0,
+                    };
+                    (rows, viewport, extra)
+                })
+                .collect();
+            let extra = panes.iter().map(|(_, _, extra)| extra.clone()).max().unwrap_or(0);
+            let bare: Vec<(Rows<'_>, Option<Viewport>)> = panes.into_iter().map(|(rows, viewport, _)| (rows, viewport)).collect();
+            (group, jump_target(&bare, region, options.jump_context_rows.max(extra)))
         })
         .collect();
     if targets.iter().any(|(_, target)| *target == JumpTarget::NotReady) {
@@ -571,6 +612,46 @@ fn start_jump(mirror: &Mirror, state: &mut PaneState, region: usize, options: &P
         if let JumpTarget::Offset { offset, max } = target {
             state.scroll_of(group).scroll_to(offset, max, options.scroll_motion);
         }
+    }
+    true
+}
+
+
+/// Starts scrolling the scroll group of `document` so `line` appears right below `top_rows` outer sticky headers. Returns false while the viewport has not been laid out yet.
+fn start_jump_line(mirror: &Mirror, state: &mut PaneState, document: Document, line: usize, top_rows: usize, options: &PaneOptions) -> bool {
+    let aligned = mirror.is_aligned();
+    let independent = state.independent_scroll.clone();
+    let rows_for = |doc: Document| -> Option<Rows<'_>> {
+        match doc {
+            Document::D => mirror.output().map(|_| Rows::Mapped(mirror.output_rows())),
+            doc => mirror.rows(doc).map(Rows::Mapped),
+        }
+    };
+    let (Some(rows), Some(viewport)) = (rows_for(document.clone()), state.viewports[document_index(document.clone())]) else {
+        return false;
+    };
+    let target_row = rows.row_of_line(line).saturating_sub(top_rows);
+    let target_offset = unfolded_offset(rows, target_row as f32 * viewport.row_height, viewport.row_height);
+    let group = scroll_group(document.clone(), aligned, independent);
+    let max = mirror
+        .documents()
+        .iter()
+        .map(|text| text.document.clone())
+        .chain(mirror.output().map(|_| Document::D))
+        .filter(|other| scroll_group(other.clone(), aligned, independent) == group)
+        .filter_map(|other| {
+            let other_rows = rows_for(other.clone())?;
+            let other_viewport = state.viewports[document_index(other)]?;
+            Some(unfolded_offset(other_rows, other_viewport.max_offset(), other_viewport.row_height))
+        })
+        .fold(f32::INFINITY, f32::min);
+    let max = if max.is_finite() { max } else { unfolded_offset(rows, viewport.max_offset(), viewport.row_height) };
+    state.scroll_of(group).scroll_to(target_offset, max, options.scroll_motion);
+    if document != Document::D || aligned {
+        state.scroll_leader = Some(document);
+    }
+    if aligned && !independent {
+        state.output_scroll = state.source_scroll.clone();
     }
     true
 }
@@ -702,6 +783,7 @@ fn source_columns(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &m
                 },
                 Some(mirror.folds(text.document.clone())),
                 Some(mirror.syntax_spans(text.document.clone())),
+                Some(mirror.scopes(text.document.clone())),
                 group,
                 given,
                 vertical_wheel_taken,
@@ -741,6 +823,7 @@ fn output_pane(ui: &mut Ui, style: &ViewStyle<'_>, mirror: &Mirror, state: &mut 
             },
             Some(mirror.folds(Document::D)),
             Some(mirror.syntax_spans(Document::D)),
+            Some(mirror.scopes(Document::D)),
             group,
             given,
             vertical_wheel_taken,
@@ -802,6 +885,7 @@ fn pane(
     marks: PaneMarks<'_>,
     folds: Option<&Folds>,
     syntax: Option<&LineSyntaxSpans>,
+    scopes: Option<&StickyScopes>,
     group: ScrollGroup,
     given: f32,
     vertical_wheel_taken: bool,
@@ -833,6 +917,7 @@ fn pane(
                         find,
                         folds,
                         syntax,
+                        scopes,
                         vertical_wheel_taken,
                     );
                     if let Some(cursor) = state.caret_in(document.clone()) {
@@ -875,6 +960,11 @@ fn pane(
                         Some(PointerAction::ChooseRegion(region)) => actions.push(PaneAction::Choose(region, document.clone())),
                         Some(PointerAction::SetMarkLines(number, start, end)) => actions.push(PaneAction::SetAlignmentMarkLines(document.clone(), number, start..end)),
                         Some(PointerAction::ToggleFold(line)) => actions.push(PaneAction::ToggleFold(document.clone(), line)),
+                        Some(PointerAction::JumpToLine { line, sticky_slot }) => actions.push(PaneAction::JumpToLine {
+                            document: document.clone(),
+                            line,
+                            top_rows: sticky_slot,
+                        }),
                         None => {}
                     }
                     match response.menu {
@@ -1281,6 +1371,7 @@ mod tests {
                 height: 50.0,
                 row_height: 10.0,
                 content_height: 120.0,
+                sticky_height: 0.0,
             })
         };
         assert!(region_in_view(rows, viewport(80.0), 1));
@@ -1542,6 +1633,7 @@ mod tests {
             height: 400.0,
             row_height: 10.0,
             content_height: 2000.0,
+            sticky_height: 0.0,
         };
         assert_eq!(jump_offset(30..32, 12, tall), 180.0);
         assert_eq!(jump_offset(5..6, 12, tall), 0.0);
@@ -1556,6 +1648,7 @@ mod tests {
             height: 80.0,
             row_height: 10.0,
             content_height: 2000.0,
+            sticky_height: 0.0,
         };
         let offset = jump_offset(30..32, 12, short);
         assert_eq!(offset, 270.0);
@@ -1600,6 +1693,7 @@ mod tests {
             height: 400.0,
             row_height: 10.0,
             content_height: 320.0,
+            sticky_height: 0.0,
         };
         let short = Viewport {
             height: 80.0,
@@ -1682,6 +1776,8 @@ mod tests {
             inset_arrow_gap: 1,
             choosable: 0,
             syntax_highlighting: false,
+            sticky_headers: true,
+            sticky_header_lines: 3,
         }
     }
 
@@ -1820,5 +1916,41 @@ mod tests {
         });
         harness.step();
         assert_eq!(harness.state().state.source_scroll.offset, 0.0, "foreground popup must block pane wheel scrolling");
+    }
+
+
+    #[test]
+    fn start_jump_line_leaves_room_for_outer_sticky_headers() {
+        let mirror = scrollable_two_way_mirror();
+        let options = test_pane_options(ScrollMotion { smooth: false, duration: 0.0 });
+        let mut state = PaneState::default();
+        assert!(!start_jump_line(&mirror, &mut state, Document::A, 20, 2, &options));
+        state.viewports[0] = Some(Viewport {
+            offset: 400.0,
+            height: 200.0,
+            row_height: 10.0,
+            content_height: 1000.0,
+            sticky_height: 30.0,
+        });
+        assert!(start_jump_line(&mirror, &mut state, Document::A, 20, 2, &options));
+        assert_eq!(state.source_scroll.offset, 180.0);
+        assert_eq!(state.scroll_leader, Some(Document::A));
+    }
+
+
+    #[test]
+    fn region_in_view_accounts_for_sticky_header_height() {
+        let map = two_region_map();
+        let rows = Some(Rows::Mapped(&map));
+        let vp = Some(Viewport {
+            offset: 300.0,
+            height: 100.0,
+            row_height: 10.0,
+            content_height: 320.0,
+            sticky_height: 20.0,
+        });
+        assert!(!region_in_view(rows, vp, 1), "row 30 lies behind the 20px sticky overlay");
+        let clear = Some(Viewport { offset: 280.0, ..vp.unwrap() });
+        assert!(region_in_view(rows, clear, 1));
     }
 }

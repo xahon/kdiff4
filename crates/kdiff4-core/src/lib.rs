@@ -9,6 +9,7 @@ mod host;
 mod merge;
 mod normalizer;
 mod parsed;
+pub mod scopes;
 mod session;
 mod similar_lines;
 mod syntax;

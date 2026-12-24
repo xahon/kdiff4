@@ -871,6 +871,59 @@ fn syntax_highlights_are_found_for_every_document_asked_without_a_new_revision()
 }
 
 
+#[test]
+fn scopes_are_found_for_tree_sitter_and_indentation_languages_without_a_new_revision() {
+    let dir = temp_dir("scopes");
+    let a = write(&dir, "a.cpp", "// comment\nstruct S {\n    void f() {\n        if (x) {\n            a();\n        } else {\n            b();\n        }\n    }\n};\n");
+    let b = write(&dir, "b.cpp", "server:\n  host: localhost\n  port: 8080\n");
+    let (mut client, host) = start();
+
+    let id = client
+        .send(Command::Open(OpenFiles {
+            a,
+            b,
+            output: Some(dir.join("out.cpp")),
+            ..OpenFiles::default()
+        }))
+        .unwrap();
+    let snapshot = expect_snapshot(&client);
+    expect_ok(&client, id);
+
+    let id = client
+        .send(Command::FindScopes {
+            language: "C++".to_string(),
+            documents: vec![Document::A, Document::C, Document::D],
+        })
+        .unwrap();
+    let HostMessage::Event(Event::Scopes(found)) = next_message(&client) else {
+        panic!("expected scopes");
+    };
+    expect_ok(&client, id.clone());
+    assert_eq!(found.cause, Some(id));
+    assert_eq!(found.revision, snapshot.revision);
+    assert_eq!(found.documents.len(), 2);
+    assert_eq!(found.documents[0], (Document::A, vec![1..10, 2..9, 3..6, 5..8]));
+    assert_eq!(found.documents[1].0, Document::D);
+
+    let id = client
+        .send(Command::FindScopes {
+            language: "YAML".to_string(),
+            documents: vec![Document::B],
+        })
+        .unwrap();
+    let HostMessage::Event(Event::Scopes(found)) = next_message(&client) else {
+        panic!("expected indentation scopes");
+    };
+    expect_ok(&client, id.clone());
+    assert_eq!(found.cause, Some(id));
+    assert_eq!(found.revision, snapshot.revision);
+    assert_eq!(found.documents, vec![(Document::B, vec![0..3])]);
+
+    drop(client);
+    host.join().unwrap();
+}
+
+
 /// Comparison engine that delegates to `BuiltinEngine`, optionally blocking on `compare` until canceled after reporting progress.
 struct SlowEngine {
     block_from_call: usize,

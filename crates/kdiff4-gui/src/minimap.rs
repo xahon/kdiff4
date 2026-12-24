@@ -214,6 +214,7 @@ mod tests {
         height: 100.0,
         row_height: 10.0,
         content_height: 1000.0,
+        sticky_height: 0.0,
     };
 
     #[test]
