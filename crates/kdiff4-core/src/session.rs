@@ -13,7 +13,7 @@ use kdiff4_protocol::{
 };
 
 use crate::ai::AiService;
-use crate::ai::resolve::{self, AiConflictTarget, AiResolveWork};
+use crate::ai::resolve::{self, AiConflictTarget, AiResolution, AiResolveWork};
 use crate::alignment_marks::AlignmentMarks;
 use crate::error::CoreError;
 use crate::folding;
@@ -903,11 +903,7 @@ impl Session {
         };
         let ai_endpoint = if options.use_ai {
             let service = ai.ok_or_else(|| CoreError::Ai("local AI service is not available".to_string()))?;
-            match service.ensure_loaded(model, job.cancel_flag()) {
-                Ok(endpoint) => Some((service, endpoint)),
-                Err(error) if error == "canceled" => return Err(CoreError::Engine(EngineError::Canceled)),
-                Err(error) => return Err(CoreError::Ai(error)),
-            }
+            Some((service, service.ensure_loaded(model, job.cancel_flag())?))
         } else {
             None
         };
@@ -1323,6 +1319,9 @@ impl Session {
                 if index >= count {
                     return Err(CoreError::NoSuchRegion { index, count });
                 }
+                if !self.merge.regions()[index].status.is_conflict() && !self.merge.states()[index].merge.is_unresolved() {
+                    return Err(CoreError::NotAConflict { region: index });
+                }
                 vec![index]
             }
             None => self
@@ -1341,13 +1340,6 @@ impl Session {
             a: self.sources.first().and_then(|source| source.label.clone()),
             b: self.sources.get(1).and_then(|source| source.label.clone()),
             c: self.sources.get(2).and_then(|source| source.label.clone()),
-        };
-        let baseline_errors = if parsed::supports(language) {
-            self.sources
-                .first()
-                .and_then(|source| parsed::error_count_in_text(language, &source.text.text))
-        } else {
-            None
         };
         let doc_a = self.sources.first();
         let tree_a = if parsed::supports(language) {
@@ -1382,18 +1374,15 @@ impl Session {
                 (String::new(), String::new())
             };
             let structural_hint = resolve::analyze_structural_changes(&hunk_a, &hunk_b, hunk_c.as_deref());
-            let span_start = offsets[index];
-            let span_end = offsets[index + 1];
             targets.push(AiConflictTarget {
-                region: index,
+                index,
+                entry: (reg.clone(), self.merge.states()[index].clone()),
                 hunk_a,
                 hunk_b,
                 hunk_c,
                 context_before,
                 context_after,
-                output_before: output.text[..span_start].to_string(),
-                output_after: output.text[span_end..].to_string(),
-                baseline_errors,
+                span: offsets[index]..offsets[index + 1],
                 structural_hint,
             });
         }
@@ -1401,43 +1390,40 @@ impl Session {
             language: language.to_string(),
             labels,
             three_way,
+            output: output.text.as_str().into(),
             targets,
         })
     }
 
 
-    /// Applies AI-generated texts to the given sorted unique regions as one undoable step, marking each with `ai_resolved: true`.
-    pub fn apply_ai_resolutions(&mut self, base: &Revision, resolutions: &[(usize, String)]) -> Result<Option<Change>, CoreError> {
-        self.check_base(base)?;
+    /// Puts AI-generated texts, in the order of D, into the regions they were made for, as one undoable step. Returns the change and how many texts were left out because their region changed or was resolved in the meantime.
+    pub(crate) fn apply_ai_resolutions(&mut self, resolutions: &[AiResolution]) -> Result<(Option<Change>, usize), CoreError> {
         let output = self.output.as_ref().ok_or(CoreError::NotAMerge)?;
-        if resolutions.is_empty() {
-            return Ok(None);
-        }
-        let count = self.merge.regions().len();
-        let mut by_region: std::collections::HashMap<usize, &str> = std::collections::HashMap::with_capacity(resolutions.len());
-        let mut first = count;
-        let mut last = 0usize;
-        for (region, text) in resolutions {
-            if *region >= count {
-                return Err(CoreError::NoSuchRegion { index: *region, count });
-            }
-            by_region.insert(*region, text.as_str());
-            first = first.min(*region);
-            last = last.max(*region);
-        }
         let offsets = self.merge.offsets();
+        let count = self.merge.regions().len();
+        let mut found: Vec<(usize, &AiResolution)> = Vec::with_capacity(resolutions.len());
+        for resolution in resolutions {
+            let (region, state) = &resolution.entry;
+            let from = found.last().map_or(0, |(index, _)| index + 1);
+            let unchanged = |index: &usize| {
+                self.merge.states()[*index] == *state && self.merge.regions()[*index] == *region && output.text[offsets[*index]..offsets[*index + 1]] == resolution.previous
+            };
+            if let Some(index) = (from..count).find(unchanged) {
+                found.push((index, resolution));
+            }
+        }
+        let skipped = resolutions.len() - found.len();
+        let (Some((first, _)), Some((last, _))) = (found.first(), found.last()) else {
+            return Ok((None, skipped));
+        };
+        let (first, last) = (*first, *last);
         let before = self.merge.entries(first..last + 1);
+        let mut pending = found.into_iter().peekable();
         let mut new_text = String::new();
         let mut after = Vec::with_capacity(before.len());
         for (offset, (region, state)) in before.iter().enumerate() {
             let index = first + offset;
-            if let Some(resolved) = by_region.get(&index) {
-                let normalized = text::normalize_to_lf(resolved);
-                let normalized = if !normalized.is_empty() && !normalized.ends_with('\n') {
-                    format!("{normalized}\n")
-                } else {
-                    normalized
-                };
+            if let Some((_, resolution)) = pending.next_if(|(target, _)| *target == index) {
                 after.push((
                     region.clone(),
                     RegionState {
@@ -1445,18 +1431,19 @@ impl Session {
                             choice: Choice::Unresolved,
                             edited: false,
                             ai_resolved: true,
-                            output_lines: merge::line_count(&normalized),
+                            output_lines: merge::line_count(&resolution.text),
                         },
-                        text_len: normalized.len(),
+                        text_len: resolution.text.len(),
                     },
                 ));
-                new_text.push_str(&normalized);
+                new_text.push_str(&resolution.text);
             } else {
                 after.push((region.clone(), state.clone()));
                 new_text.push_str(&output.text[offsets[index]..offsets[index + 1]]);
             }
         }
-        Ok(Some(self.apply_choice(offsets[first]..offsets[last + 1], new_text, MergeStep { at: first, before, after, explicit_final_eol: None })))
+        let change = self.apply_choice(offsets[first]..offsets[last + 1], new_text, MergeStep { at: first, before, after, explicit_final_eol: None });
+        Ok((Some(change), skipped))
     }
 
 
@@ -3872,5 +3859,75 @@ cc
             proptest::prop_assert_eq!(end.comparison, start.comparison);
             proptest::prop_assert_eq!(end.merge, start.merge);
         }
+    }
+
+    fn two_conflicts(dir: &Path) -> Session {
+        merge_of(dir, &["one", "f(a)", "two", "g(a)", "three"], &["one", "f(b)", "two", "g(b)", "three"], &["one", "h(a)", "two", "k(a)", "three"])
+    }
+
+    fn ai_answers(session: &Session, texts: &[&str]) -> Vec<AiResolution> {
+        let work = session.ai_resolve_work(&session.revision(), None, "Rust").unwrap();
+        assert_eq!(work.targets.len(), texts.len());
+        work.targets
+            .iter()
+            .zip(texts)
+            .map(|(target, text)| AiResolution { entry: target.entry.clone(), previous: work.output[target.span.clone()].to_string(), text: text.to_string() })
+            .collect()
+    }
+
+    #[test]
+    fn ai_resolutions_are_one_undo_step() {
+        let dir = temp_dir("ai-undo");
+        let mut session = two_conflicts(&dir);
+        let before = session.snapshot();
+        let answers = ai_answers(&session, &["h(b)\n", "k(b)\nmore\n"]);
+        let (change, skipped) = session.apply_ai_resolutions(&answers).unwrap();
+        assert!(change.is_some());
+        assert_eq!(skipped, 0);
+        assert_consistent(&session);
+        assert_eq!(session.unresolved_count(), 0);
+        assert_eq!(output_text(&session), "one\nh(b)\ntwo\nk(b)\nmore\nthree\n");
+        session.undo().unwrap();
+        assert_consistent(&session);
+        assert_eq!(session.snapshot().output, before.output);
+        assert_eq!(session.snapshot().merge, before.merge);
+        session.redo().unwrap();
+        assert_consistent(&session);
+        assert_eq!(output_text(&session), "one\nh(b)\ntwo\nk(b)\nmore\nthree\n");
+    }
+
+    #[test]
+    fn ai_only_takes_conflicts() {
+        let dir = temp_dir("ai-not-a-conflict");
+        let session = two_conflicts(&dir);
+        let revision = session.revision();
+        assert!(matches!(session.ai_resolve_work(&revision, Some(0), "Rust"), Err(CoreError::NotAConflict { region: 0 })));
+        assert!(session.ai_resolve_work(&revision, Some(1), "Rust").is_ok());
+    }
+
+    #[test]
+    fn a_choice_made_while_ai_works_stays_and_the_other_answers_are_used() {
+        let dir = temp_dir("ai-choice-meanwhile");
+        let mut session = two_conflicts(&dir);
+        let answers = ai_answers(&session, &["h(b)\n", "k(b)\n"]);
+        session.set_choice(&session.revision(), 1, Choice::Hunks(vec![Document::B])).unwrap();
+        let (change, skipped) = session.apply_ai_resolutions(&answers).unwrap();
+        assert!(change.is_some());
+        assert_eq!(skipped, 1);
+        assert_consistent(&session);
+        assert_eq!(output_text(&session), "one\nf(b)\ntwo\nk(b)\nthree\n");
+        let (change, skipped) = session.apply_ai_resolutions(&answers).unwrap();
+        assert!(change.is_none());
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn an_ai_answer_keeps_a_missing_final_line_break() {
+        let dir = temp_dir("ai-final-eol");
+        let mut session = merge_of_texts(&dir, "one\nf(a)", "one\nf(b)", "one\nh(a)");
+        let answers = ai_answers(&session, &["h(b)\n"]);
+        session.apply_ai_resolutions(&answers).unwrap();
+        session.save().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("out.txt")).unwrap(), "one\nh(b)");
     }
 }

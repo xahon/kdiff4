@@ -1,96 +1,147 @@
-use std::sync::atomic::AtomicBool;
+use std::ops::Range;
+use std::sync::Arc;
 
 use imara_diff::{Algorithm, Diff, InternedInput, Interner};
-use kdiff4_protocol::engine::Job;
+use kdiff4_protocol::engine::{Job, Region};
 use kdiff4_protocol::Labels;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::AiService;
+use super::{AiError, AiService};
+use crate::merge::RegionState;
 use crate::parsed;
 
 const MAX_CONTEXT_LINES: usize = 30;
 const MAX_CONTEXT_CHARS: usize = 2500;
+/// Stands for a hunk without lines in the prompt.
+const EMPTY_HUNK: &str = "<empty>";
 const SYSTEM_PROMPT: &str = "You are a precise code merge engine inside Kdiff4. Resolve the merge conflict by combining the intentional logical changes from both sides cleanly. Preserve unrelated code, comments, formatting, and indentation. If one side removes or adds a parent scope (such as an if/for/try block) and shifts indentation, apply the other side's inner logical edits at the surviving scope's indentation. Never leave conflict markers (<<<<<<<, =======, >>>>>>>) and never omit code with placeholders like '// ...'. Return ONLY valid JSON matching the schema.";
 
 
 #[derive(Debug, Clone)]
 pub(crate) struct AiConflictTarget {
-    pub region: usize,
+    pub index: usize,
+    /// The region and its state when the work was built. The result is applied only to a region that is still the same.
+    pub entry: (Region, RegionState),
     pub hunk_a: String,
     pub hunk_b: String,
     pub hunk_c: Option<String>,
     pub context_before: String,
     pub context_after: String,
-    /// Full D text before and after this region's current span, used for tree-sitter syntax verification.
-    pub output_before: String,
-    pub output_after: String,
-    /// Baseline tree-sitter parse error count of the closest valid source document (A, B, or C).
-    pub baseline_errors: Option<usize>,
+    /// The bytes of the region in the output text of the work.
+    pub span: Range<usize>,
     /// Precomputed whitespace-insensitive structural delta summary to help local models with offset blocks and intra-line edits.
     pub structural_hint: String,
 }
 
 
+impl AiConflictTarget {
+    fn hunks(&self) -> impl Iterator<Item = &str> {
+        [Some(self.hunk_a.as_str()), Some(self.hunk_b.as_str()), self.hunk_c.as_deref()].into_iter().flatten()
+    }
+
+    fn has_line(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        self.hunks().any(|hunk| hunk.lines().any(&wanted))
+    }
+}
+
+
+/// The regions to resolve, in the order of D.
 #[derive(Debug, Clone)]
 pub(crate) struct AiResolveWork {
     pub language: String,
     pub labels: Labels,
     pub three_way: bool,
+    pub output: Arc<str>,
     pub targets: Vec<AiConflictTarget>,
+}
+
+
+/// The text the AI wrote for one region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AiResolution {
+    pub entry: (Region, RegionState),
+    /// The text of the region in D that `text` replaces.
+    pub previous: String,
+    pub text: String,
+}
+
+
+/// What came out of one `AiResolveWork`: the texts to apply, and one message per region that stays unresolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolveOutcome {
+    pub resolved: Vec<AiResolution>,
+    pub failures: Vec<String>,
 }
 
 
 #[derive(Deserialize)]
 struct ResolveResponse {
     merged_code: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    explanation: String,
 }
 
 
-/// Runs local AI conflict resolution for every target in `work`, returning `(region_index, merged_text)` pairs.
-pub(crate) fn run(ai: &AiService, endpoint: &str, work: &AiResolveWork, job: &Job<'_>) -> Result<Vec<(usize, String)>, String> {
+/// Asks the model for every target of `work`. A target the model can't resolve is reported in `failures` and doesn't cost the others their results; only cancellation drops everything.
+pub(crate) fn run(ai: &AiService, endpoint: &str, work: &AiResolveWork, job: &Job<'_>) -> Result<ResolveOutcome, AiError> {
     let total = work.targets.len() as u64;
-    let mut results = Vec::with_capacity(work.targets.len());
+    let mut outcome = ResolveOutcome::default();
+    let mut output = work.output.to_string();
+    let mut growth = 0isize;
     job.report(0, total);
-    for (index, target) in work.targets.iter().enumerate() {
+    for (position, target) in work.targets.iter().enumerate() {
         if job.is_canceled() {
-            return Err("canceled".to_string());
+            return Err(AiError::Canceled);
         }
-        let merged = resolve_one(ai, endpoint, work, target, job.cancel_flag())?;
-        results.push((target.region.clone(), merged));
-        job.report((index + 1) as u64, total);
-    }
-    Ok(results)
-}
-
-
-fn resolve_one(ai: &AiService, endpoint: &str, work: &AiResolveWork, target: &AiConflictTarget, cancel: &AtomicBool) -> Result<String, String> {
-    let schema = resolve_schema();
-    let user = build_prompt(work, target);
-    let raw = ai.chat_json(endpoint, SYSTEM_PROMPT, &user, "merge_resolution", schema.clone(), cancel)?;
-    let first = parse_and_normalize(&raw)?;
-    if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("canceled".to_string());
-    }
-    if let Some(baseline) = target.baseline_errors
-        && let Some(errors) = candidate_error_count(&work.language, &target.output_before, &first, &target.output_after)
-        && errors > baseline
-    {
-        log::info!("ai resolve: region {} introduced syntax errors ({errors} > {baseline}); retrying once", target.region);
-        let repair_prompt = build_repair_prompt(work, target, &first, errors, baseline);
-        if let Ok(repair_raw) = ai.chat_json(endpoint, SYSTEM_PROMPT, &repair_prompt, "merge_resolution", schema, cancel)
-            && let Ok(repaired) = parse_and_normalize(&repair_raw)
-        {
-            let repaired_errors = candidate_error_count(&work.language, &target.output_before, &repaired, &target.output_after).unwrap_or(errors);
-            if repaired_errors < errors {
-                return Ok(repaired);
+        let span = target.span.start.strict_add_signed(growth)..target.span.end.strict_add_signed(growth);
+        match resolve_one(ai, endpoint, work, target, &output[..span.start], &output[span.end..], job) {
+            Ok(text) => {
+                growth += text.len() as isize - span.len() as isize;
+                let previous = output[span.clone()].to_string();
+                output.replace_range(span, &text);
+                outcome.resolved.push(AiResolution { entry: target.entry.clone(), previous, text });
+            }
+            Err(AiError::Canceled) => return Err(AiError::Canceled),
+            Err(AiError::BadAnswer(reason)) => {
+                log::warn!("ai resolve: region {} stays unresolved: {reason}", target.index);
+                outcome.failures.push(reason);
+            }
+            Err(AiError::Unavailable(reason)) => {
+                log::error!("ai resolve: stopped at region {}: {reason}", target.index);
+                outcome.failures.extend(work.targets[position..].iter().map(|_| reason.clone()));
+                break;
             }
         }
+        job.report((position + 1) as u64, total);
     }
-    Ok(first)
+    Ok(outcome)
+}
+
+
+/// `before` and `after` are D around the region, with the regions resolved so far filled in.
+fn resolve_one(ai: &AiService, endpoint: &str, work: &AiResolveWork, target: &AiConflictTarget, before: &str, after: &str, job: &Job<'_>) -> Result<String, AiError> {
+    let schema = resolve_schema();
+    let prompt = build_prompt(work, target);
+    let raw = ai.chat_json(endpoint, SYSTEM_PROMPT, &prompt, "merge_resolution", schema.clone(), job.cancel_flag())?;
+    let first = parse_and_normalize(&raw, target)?;
+    let Some(allowed) = allowed_error_count(&work.language, before, target, after) else {
+        return Ok(first);
+    };
+    let errors = candidate_error_count(&work.language, before, &first, after).unwrap_or(0);
+    if errors <= allowed {
+        return Ok(first);
+    }
+    if job.is_canceled() {
+        return Err(AiError::Canceled);
+    }
+    log::info!("ai resolve: region {} has new syntax errors ({errors} > {allowed}); retrying once", target.index);
+    let repair_prompt = build_repair_prompt(work, target, &first, errors, allowed);
+    let repair_raw = ai.chat_json(endpoint, SYSTEM_PROMPT, &repair_prompt, "merge_resolution", schema, job.cancel_flag())?;
+    let repaired = parse_and_normalize(&repair_raw, target)?;
+    if candidate_error_count(&work.language, before, &repaired, after).unwrap_or(0) <= allowed {
+        Ok(repaired)
+    } else {
+        Err(AiError::BadAnswer("the AI's answer has syntax errors".to_string()))
+    }
 }
 
 
@@ -164,7 +215,7 @@ fn build_repair_prompt(work: &AiResolveWork, target: &AiConflictTarget, broken: 
 
 fn ensure_block_display(text: &str) -> String {
     if text.is_empty() {
-        "<empty>\n".to_string()
+        format!("{EMPTY_HUNK}\n")
     } else if text.ends_with('\n') {
         text.to_string()
     } else {
@@ -328,13 +379,17 @@ fn preview_lines(lines: &[&str]) -> String {
 }
 
 
-pub(crate) fn parse_and_normalize(raw: &str) -> Result<String, String> {
-    let cleaned = strip_code_fences(raw);
-    let parsed: ResolveResponse = serde_json::from_str(&cleaned)
-        .map_err(|error| format!("local AI returned invalid JSON: {error}"))?;
-    let mut text = strip_code_fences(&parsed.merged_code).replace("\r\n", "\n").replace('\r', "\n");
-    if contains_conflict_markers(&text) {
-        return Err("local AI output still contained conflict markers".to_string());
+fn parse_and_normalize(raw: &str, target: &AiConflictTarget) -> Result<String, AiError> {
+    let parsed: ResolveResponse = serde_json::from_str(raw.trim()).map_err(|error| AiError::BadAnswer(format!("the AI returned invalid JSON: {error}")))?;
+    let mut text = parsed.merged_code.replace("\r\n", "\n").replace('\r', "\n");
+    if text.trim() == EMPTY_HUNK && !target.has_line(|line| line.trim() == EMPTY_HUNK) {
+        text.clear();
+    }
+    if !target.has_line(is_code_fence) {
+        text = without_code_fences(&text).to_string();
+    }
+    if text.lines().any(|line| is_conflict_marker(line) && !target.has_line(|known| known == line)) {
+        return Err(AiError::BadAnswer("the AI's answer still has conflict markers".to_string()));
     }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -343,19 +398,40 @@ pub(crate) fn parse_and_normalize(raw: &str) -> Result<String, String> {
 }
 
 
-fn contains_conflict_markers(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>"))
+fn is_conflict_marker(line: &str) -> bool {
+    line == "======="
+        || ["<<<<<<<", "|||||||", ">>>>>>>"]
+            .iter()
+            .any(|marker| line.strip_prefix(marker).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
 }
 
 
-fn strip_code_fences(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest.find('\n').map_or(rest, |idx| &rest[idx + 1..]);
-        let body = after_lang.strip_suffix("```").unwrap_or(after_lang);
-        body.trim().to_string()
-    } else {
-        trimmed.to_string()
+fn is_code_fence(line: &str) -> bool {
+    line.trim_start().starts_with("```")
+}
+
+
+/// The lines between the fences when the whole text is one Markdown code block, otherwise the text as it is.
+fn without_code_fences(text: &str) -> &str {
+    let Some((first, rest)) = text.trim_start().split_once('\n') else {
+        return text;
+    };
+    if !is_code_fence(first) {
+        return text;
+    }
+    match rest.trim_end().strip_suffix("```") {
+        Some(body) if body.is_empty() || body.ends_with('\n') => body,
+        _ => text,
+    }
+}
+
+
+/// How many syntax errors D may have once the region is resolved: as many as with the best of the hunks. Where both sides have more than the base, the errors are in what each side added, and a merge has them all. `None` when `language` can't be parsed.
+fn allowed_error_count(language: &str, before: &str, target: &AiConflictTarget, after: &str) -> Option<usize> {
+    let counts = target.hunks().map(|hunk| candidate_error_count(language, before, hunk, after)).collect::<Option<Vec<_>>>()?;
+    match counts[..] {
+        [a, b, c] if b > a && c > a => Some(b + c - a),
+        _ => counts.into_iter().min(),
     }
 }
 
@@ -364,11 +440,7 @@ fn candidate_error_count(language: &str, before: &str, middle: &str, after: &str
     if !parsed::supports(language) {
         return None;
     }
-    let mut candidate = String::with_capacity(before.len() + middle.len() + after.len());
-    candidate.push_str(before);
-    candidate.push_str(middle);
-    candidate.push_str(after);
-    Some(parsed::error_count_in_text(language, &candidate)?)
+    parsed::error_count_in_text(language, &[before, middle, after].concat())
 }
 
 
@@ -379,9 +451,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::thread;
 
+    use kdiff4_protocol::engine::{MergeStatus, RegionStatus};
+    use kdiff4_protocol::{Choice, RegionMerge};
+
     use super::*;
 
-    fn mock_chat_server(responses: Vec<&'static str>) -> String {
+    fn mock_chat_server(responses: Vec<String>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("Test: bind mock AI");
         let addr = listener.local_addr().expect("Test: mock addr");
         thread::spawn(move || {
@@ -421,68 +496,140 @@ mod tests {
         assert!(hint.contains("bar(1)") && hint.contains("bar(2)"), "expected C inner edit note: {hint}");
     }
 
-    #[test]
-    fn resolves_simple_three_way_conflict_via_sse() {
-        let endpoint = mock_chat_server(vec![r#"{"merged_code":"testFuncHandler(b)","explanation":"Combined rename and arg change."}"#]);
+    fn target(output: &str, span: Range<usize>, a: &str, b: &str, c: &str) -> AiConflictTarget {
+        assert!(output.is_char_boundary(span.end));
+        AiConflictTarget {
+            index: 0,
+            entry: (
+                Region { hunks: vec![span.clone(); 3], status: RegionStatus::Merge(MergeStatus::Conflict), rows: Vec::new() },
+                RegionState { merge: RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: false, output_lines: 0 }, text_len: span.len() },
+            ),
+            hunk_a: a.to_string(),
+            hunk_b: b.to_string(),
+            hunk_c: Some(c.to_string()),
+            context_before: String::new(),
+            context_after: String::new(),
+            span,
+            structural_hint: analyze_structural_changes(a, b, Some(c)),
+        }
+    }
+
+    fn rename_target() -> AiConflictTarget {
+        target("", 0..0, "    testFunc(a)\n", "    testFunc(b)\n", "    testFuncHandler(a)\n")
+    }
+
+    fn work(output: &str, targets: Vec<AiConflictTarget>) -> AiResolveWork {
+        AiResolveWork { language: "Rust".to_string(), labels: Labels::default(), three_way: true, output: output.into(), targets }
+    }
+
+    fn answer(code: &str) -> String {
+        json!({ "merged_code": code, "explanation": "" }).to_string()
+    }
+
+    fn run_with(answers: &[&str], work: &AiResolveWork) -> Result<ResolveOutcome, AiError> {
+        let endpoint = mock_chat_server(answers.iter().map(|code| answer(code)).collect());
         let ai = AiService::with_mock_endpoint(endpoint.clone()).expect("Test: loopback mock");
-        let work = AiResolveWork {
-            language: "Rust".to_string(),
-            labels: Labels::default(),
-            three_way: true,
-            targets: vec![AiConflictTarget {
-                region: 2,
-                hunk_a: "testFunc(a)\n".to_string(),
-                hunk_b: "testFunc(b)\n".to_string(),
-                hunk_c: Some("testFuncHandler(a)\n".to_string()),
-                context_before: String::new(),
-                context_after: String::new(),
-                output_before: "fn main() {\n".to_string(),
-                output_after: "}\n".to_string(),
-                baseline_errors: Some(0),
-                structural_hint: analyze_structural_changes("testFunc(a)\n", "testFunc(b)\n", Some("testFuncHandler(a)\n")),
-            }],
-        };
         let cancel = AtomicBool::new(false);
-        let progress = |_p| {};
-        let job = Job::new(&cancel, &progress);
-        let resolved = run(&ai, &endpoint, &work, &job).expect("Test: resolve succeeds");
-        assert_eq!(resolved, vec![(2, "testFuncHandler(b)\n".to_string())]);
+        run(&ai, &endpoint, work, &Job::new(&cancel, &|_| {}))
+    }
+
+    fn texts(outcome: &ResolveOutcome) -> Vec<&str> {
+        outcome.resolved.iter().map(|resolution| resolution.text.as_str()).collect()
     }
 
     #[test]
-    fn retries_once_when_tree_sitter_detects_new_syntax_error() {
-        let endpoint = mock_chat_server(vec![
-            r#"{"merged_code":"foo(\n","explanation":"Broken missing paren."}"#,
-            r#"{"merged_code":"foo();\n","explanation":"Fixed missing paren and semicolon."}"#,
-        ]);
-        let ai = AiService::with_mock_endpoint(endpoint.clone()).expect("Test: loopback mock");
-        let work = AiResolveWork {
-            language: "Rust".to_string(),
-            labels: Labels::default(),
-            three_way: true,
-            targets: vec![AiConflictTarget {
-                region: 0,
-                hunk_a: "foo();\n".to_string(),
-                hunk_b: "bar();\n".to_string(),
-                hunk_c: Some("baz();\n".to_string()),
-                context_before: String::new(),
-                context_after: String::new(),
-                output_before: "fn main() {\n".to_string(),
-                output_after: "}\n".to_string(),
-                baseline_errors: Some(0),
-                structural_hint: String::new(),
-            }],
-        };
-        let cancel = AtomicBool::new(false);
-        let progress = |_p| {};
-        let job = Job::new(&cancel, &progress);
-        let resolved = run(&ai, &endpoint, &work, &job).expect("Test: repair succeeds");
-        assert_eq!(resolved, vec![(0, "foo();\n".to_string())]);
+    fn resolves_a_rename_on_one_side_and_a_changed_argument_on_the_other() {
+        let output = "fn main() {\n}\n";
+        let work = work(output, vec![target(output, 12..12, "    testFunc(a)\n", "    testFunc(b)\n", "    testFuncHandler(a)\n")]);
+        let outcome = run_with(&["    testFuncHandler(b)"], &work).expect("Test: resolves");
+        assert_eq!(outcome.resolved, [AiResolution { entry: work.targets[0].entry.clone(), previous: String::new(), text: "    testFuncHandler(b)\n".to_string() }]);
+        assert!(outcome.failures.is_empty());
     }
 
     #[test]
-    fn rejects_conflict_markers_in_ai_output() {
-        let bad = r#"{"merged_code":"<<<<<<<\na\n=======\nb\n>>>>>>>","explanation":"oops"}"#;
-        assert!(parse_and_normalize(bad).is_err());
+    fn asks_once_more_when_the_answer_has_new_syntax_errors() {
+        let output = "fn main() {\n}\n";
+        let work = work(output, vec![target(output, 12..12, "foo();\n", "bar();\n", "baz();\n")]);
+        let outcome = run_with(&["foo(\n", "foo();\n"], &work).expect("Test: repairs");
+        assert_eq!(texts(&outcome), ["foo();\n"]);
+    }
+
+    #[test]
+    fn a_region_whose_answer_stays_broken_is_not_resolved() {
+        let output = "fn main() {\n}\n";
+        let work = work(output, vec![target(output, 12..12, "foo();\n", "bar();\n", "baz();\n")]);
+        let outcome = run_with(&["foo(\n", "bar(\n"], &work).expect("Test: finishes");
+        assert!(outcome.resolved.is_empty());
+        assert_eq!(outcome.failures.len(), 1);
+    }
+
+    #[test]
+    fn one_failed_region_keeps_the_results_of_the_others() {
+        let output = "fn main() {\n    x();\n}\n";
+        let conflict = |at: usize| target(output, at..at, "foo();\n", "bar();\n", "baz();\n");
+        let work = work(output, vec![conflict(12), conflict(21)]);
+        let markers = "<<<<<<< a\nfoo();\n=======\nbar();\n>>>>>>> b\n";
+        let outcome = run_with(&[markers, "bar();\n"], &work).expect("Test: finishes");
+        assert_eq!(texts(&outcome), ["bar();\n"]);
+        assert_eq!(outcome.failures.len(), 1);
+    }
+
+    #[test]
+    fn results_before_a_lost_connection_are_kept() {
+        let output = "fn main() {\n    x();\n}\n";
+        let conflict = |at: usize| target(output, at..at, "foo();\n", "bar();\n", "baz();\n");
+        let work = work(output, vec![conflict(12), conflict(21), conflict(21)]);
+        let outcome = run_with(&["bar();\n"], &work).expect("Test: finishes");
+        assert_eq!(texts(&outcome), ["bar();\n"]);
+        assert_eq!(outcome.failures.len(), 2);
+    }
+
+    #[test]
+    fn a_region_is_checked_together_with_the_regions_resolved_before_it() {
+        let output = "fn main() {\n    x();\n}\n";
+        let head = target(output, 12..12, "if y {\n", "if y {\n", "if z {\n");
+        let tail = target(output, 21..21, "}\n", "} // y\n", "} // z\n");
+        let work = work(output, vec![head, tail]);
+        let outcome = run_with(&["if z {\n", "\n", "} // z\n"], &work).expect("Test: resolves");
+        assert_eq!(texts(&outcome), ["if z {\n", "} // z\n"]);
+    }
+
+    #[test]
+    fn syntax_errors_that_both_sides_add_are_allowed() {
+        let output = "fn main() {\n}\n";
+        let conflict = target(output, 12..12, "", "a(;\n", "b(;\n");
+        let one = candidate_error_count("Rust", &output[..12], "a(;\n", &output[12..]).expect("Test: Rust parses");
+        assert!(one > 0);
+        assert_eq!(allowed_error_count("Rust", &output[..12], &conflict, &output[12..]), Some(2 * one));
+    }
+
+    #[test]
+    fn keeps_the_indentation_of_the_first_line() {
+        assert_eq!(parse_and_normalize(&answer("    testFuncHandler(b)\n"), &rename_target()), Ok("    testFuncHandler(b)\n".to_string()));
+    }
+
+    #[test]
+    fn unwraps_a_fenced_answer_unless_the_hunks_have_fences() {
+        let fenced = "```rust\n    testFuncHandler(b)\n```";
+        assert_eq!(parse_and_normalize(&answer(fenced), &rename_target()), Ok("    testFuncHandler(b)\n".to_string()));
+        let markdown = target("", 0..0, "```\na\n```\n", "```\nb\n```\n", "```\nc\n```\n");
+        assert_eq!(parse_and_normalize(&answer("```\nb c\n```"), &markdown), Ok("```\nb c\n```\n".to_string()));
+    }
+
+    #[test]
+    fn an_answer_that_repeats_the_empty_hunk_placeholder_is_empty() {
+        assert_eq!(parse_and_normalize(&answer("<empty>"), &rename_target()), Ok(String::new()));
+    }
+
+    #[test]
+    fn rejects_conflict_markers_but_not_lines_that_only_look_like_them() {
+        for marker in ["<<<<<<< ours", "=======", "||||||| base", ">>>>>>>"] {
+            assert!(matches!(parse_and_normalize(&answer(&format!("a\n{marker}\nb")), &rename_target()), Err(AiError::BadAnswer(_))), "{marker}");
+        }
+        for line in ["==========", "<<<<<<<<", ">>>>>>>>x"] {
+            assert!(parse_and_normalize(&answer(&format!("a\n{line}\nb")), &rename_target()).is_ok(), "{line}");
+        }
+        let heading = target("", 0..0, "Heading\n=======\n", "Heading\n=======\nb\n", "Heading\n=======\nc\n");
+        assert!(parse_and_normalize(&answer("Heading\n=======\nb\nc\n"), &heading).is_ok());
     }
 }

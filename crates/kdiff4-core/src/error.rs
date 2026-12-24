@@ -5,6 +5,8 @@ use kdiff4_protocol::engine::EngineError;
 use kdiff4_protocol::{Document, ErrorKind, ProtocolError, Revision};
 use thiserror::Error;
 
+use crate::ai::AiError;
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("cannot read {}: {source}", path.display())]
@@ -47,9 +49,22 @@ pub enum CoreError {
     UnsupportedLanguage { language: String },
     #[error("applying the alignments compares everything again and discards the choices and edits in D")]
     NeedsConfirmation,
-    #[error("AI error: {0}")]
+    #[error("region {region} is not a conflict")]
+    NotAConflict { region: usize },
+    #[error("{0}")]
     Ai(String),
 }
+
+
+impl From<AiError> for CoreError {
+    fn from(error: AiError) -> Self {
+        match error {
+            AiError::Canceled => CoreError::Engine(EngineError::Canceled),
+            AiError::Unavailable(message) | AiError::BadAnswer(message) => CoreError::Ai(message),
+        }
+    }
+}
+
 
 impl From<CoreError> for ProtocolError {
     fn from(error: CoreError) -> Self {
@@ -66,6 +81,7 @@ impl From<CoreError> for ProtocolError {
             | CoreError::StaleRevision { .. }
             | CoreError::InvalidRange { .. }
             | CoreError::NoSuchRegion { .. }
+            | CoreError::NotAConflict { .. }
             | CoreError::InvalidChoice { .. }
             | CoreError::UnsupportedLanguage { .. }
             | CoreError::NoFunction { .. }

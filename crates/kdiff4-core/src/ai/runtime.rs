@@ -12,11 +12,14 @@ use std::time::{Duration, Instant};
 use kdiff4_protocol::AiModel;
 use serde::Deserialize;
 
+use super::AiError;
+
 const AI_DIR_ENV: &str = "KDIFF4_AI_DIR";
 const LLAMA_RELEASES_URL: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -75,12 +78,15 @@ pub(crate) fn model_path(root: &Path, model: AiModel) -> PathBuf {
 
 
 /// Accepts only loopback HTTP URLs (`127.0.0.1`, `localhost`, `[::1]`) so external or cloud servers can never be contacted.
-pub(crate) fn validate_loopback_url(url: &str) -> Result<String, String> {
+pub(crate) fn validate_loopback_url(url: &str) -> Result<String, AiError> {
     let trimmed = url.trim().trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("http://")
         .ok_or_else(|| format!("AI endpoint must use http:// on loopback, got {trimmed:?}"))?;
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains(['@', '\\']) {
+        return Err(AiError::Unavailable("the AI endpoint must be a plain loopback address".to_string()));
+    }
     let host = if let Some(bracketed) = authority.strip_prefix('[') {
         bracketed.split(']').next().unwrap_or("")
     } else {
@@ -88,9 +94,22 @@ pub(crate) fn validate_loopback_url(url: &str) -> Result<String, String> {
     };
     let loopback = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1";
     if !loopback {
-        return Err(format!("external AI endpoints are disabled; {host:?} is not a loopback address"));
+        return Err(AiError::Unavailable(format!("external AI endpoints are disabled; {host:?} is not a loopback address")));
     }
     Ok(trimmed.to_string())
+}
+
+
+/// An HTTP client for the server on this computer. It ignores the proxy settings and never follows a redirect, so nothing it sends can leave the computer. An error status is returned as a response.
+pub(super) fn loopback_agent(connect_timeout: Duration, timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
 }
 
 
@@ -164,17 +183,17 @@ pub(crate) fn select_release_asset(releases_json: &str, suffixes: &[&str]) -> Op
 
 
 /// Ensures the private `llama-server` binary is installed under `root/runtime/`, downloading and extracting it if missing.
-pub(crate) fn ensure_runtime(root: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(String, u64, u64)) -> Result<PathBuf, String> {
+pub(crate) fn ensure_runtime(root: &Path, cancel: &AtomicBool, mut on_progress: impl FnMut(String, u64, u64)) -> Result<PathBuf, AiError> {
     let dir = runtime_dir(root);
     if let Some(exe) = find_llama_server(&dir) {
         return Ok(exe);
     }
     if cancel.load(Ordering::Acquire) {
-        return Err("canceled".to_string());
+        return Err(AiError::Canceled);
     }
     let suffixes = platform_asset_suffixes();
     if suffixes.is_empty() {
-        return Err(format!("no prebuilt local AI runtime for {}/{}", std::env::consts::OS, std::env::consts::ARCH));
+        return Err(AiError::Unavailable(format!("no prebuilt local AI runtime for {}/{}", std::env::consts::OS, std::env::consts::ARCH)));
     }
     on_progress("Fetching runtime info…".to_string(), 0, 0);
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -220,14 +239,14 @@ pub(crate) fn ensure_runtime(root: &Path, cancel: &AtomicBool, mut on_progress: 
 
 
 /// Ensures the selected GGUF model file exists under `root/models/`, downloading it with resume support if missing.
-pub(crate) fn ensure_model(root: &Path, model: AiModel, cancel: &AtomicBool, mut on_progress: impl FnMut(String, u64, u64)) -> Result<PathBuf, String> {
+pub(crate) fn ensure_model(root: &Path, model: AiModel, cancel: &AtomicBool, mut on_progress: impl FnMut(String, u64, u64)) -> Result<PathBuf, AiError> {
     let dir = models_dir(root);
     let dest = model_path(root, model);
     if dest.is_file() && has_magic(&dest, b"GGUF").unwrap_or(false) {
         return Ok(dest);
     }
     if cancel.load(Ordering::Acquire) {
-        return Err("canceled".to_string());
+        return Err(AiError::Canceled);
     }
     fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     let label = format!("Downloading {}…", model.short_label());
@@ -260,9 +279,9 @@ pub(crate) fn download_file_resumable(
     magic_prefix: &[u8],
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64, u64),
-) -> Result<(), String> {
+) -> Result<(), AiError> {
     if cancel.load(Ordering::Acquire) {
-        return Err("canceled".to_string());
+        return Err(AiError::Canceled);
     }
     let part = part_path(dest);
     let mut existing = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
@@ -283,7 +302,7 @@ pub(crate) fn download_file_resumable(
             fs::rename(&part, dest).map_err(|error| format!("cannot finalize {}: {error}", dest.display()))?;
             return Ok(());
         }
-        return Err(format!("download failed with HTTP {status}"));
+        return Err(AiError::Unavailable(format!("download failed with HTTP {status}")));
     }
     if !resuming {
         existing = 0;
@@ -304,7 +323,7 @@ pub(crate) fn download_file_resumable(
     loop {
         if cancel.load(Ordering::Acquire) {
             let _ = file.flush();
-            return Err("canceled".to_string());
+            return Err(AiError::Canceled);
         }
         let read = reader.read(&mut buffer).map_err(|error| {
             let _ = file.flush();
@@ -323,11 +342,11 @@ pub(crate) fn download_file_resumable(
     file.flush().map_err(|error| format!("cannot flush {}: {error}", part.display()))?;
     drop(file);
     if received == 0 || (total > 0 && received < total) {
-        return Err(format!("download incomplete: received {received} of {total} bytes"));
+        return Err(AiError::Unavailable(format!("download incomplete: received {received} of {total} bytes")));
     }
     if !magic_prefix.is_empty() && !has_magic(&part, magic_prefix).unwrap_or(false) {
         let _ = fs::remove_file(&part);
-        return Err("downloaded file has an unexpected format".to_string());
+        return Err(AiError::Unavailable("downloaded file has an unexpected format".to_string()));
     }
     on_progress(received, total.max(received));
     if dest.exists() {
@@ -351,7 +370,7 @@ fn parse_total_size(response: &ureq::http::Response<ureq::Body>, existing: u64, 
 }
 
 
-fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+fn extract_archive(archive: &Path, dest: &Path) -> Result<(), AiError> {
     let tar = if cfg!(windows) {
         let system_tar = Path::new(r"C:\Windows\System32\tar.exe");
         if system_tar.exists() { system_tar } else { Path::new("tar") }
@@ -370,7 +389,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot run tar to extract runtime: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("failed to extract runtime archive: {}", stderr.trim()));
+        return Err(AiError::Unavailable(format!("failed to extract runtime archive: {}", stderr.trim())));
     }
     Ok(())
 }
@@ -394,10 +413,10 @@ impl ManagedServer {
     }
 
     /// Starts `llama-server` on an ephemeral loopback port, trying GPU offload first and automatically falling back to CPU (`--n-gpu-layers 0`) if the GPU startup crashes.
-    pub(crate) fn start(server_exe: &Path, model_file: &Path, cancel: &AtomicBool) -> Result<Self, String> {
+    pub(crate) fn start(server_exe: &Path, model_file: &Path, cancel: &AtomicBool) -> Result<Self, AiError> {
         match start_with_gpu_layers(server_exe, model_file, "99", cancel) {
             Ok(server) => Ok(server),
-            Err(error) if error == "canceled" => Err(error),
+            Err(error) if error == AiError::Canceled => Err(error),
             Err(gpu_error) => {
                 log::warn!("ai: GPU startup failed ({gpu_error}); retrying with CPU");
                 start_with_gpu_layers(server_exe, model_file, "0", cancel)
@@ -420,9 +439,9 @@ impl Drop for ManagedServer {
 }
 
 
-fn start_with_gpu_layers(server_exe: &Path, model_file: &Path, gpu_layers: &str, cancel: &AtomicBool) -> Result<ManagedServer, String> {
+fn start_with_gpu_layers(server_exe: &Path, model_file: &Path, gpu_layers: &str, cancel: &AtomicBool) -> Result<ManagedServer, AiError> {
     if cancel.load(Ordering::Acquire) {
-        return Err("canceled".to_string());
+        return Err(AiError::Canceled);
     }
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("cannot allocate local port: {error}"))?;
     let port = listener.local_addr().map_err(|error| format!("cannot read local port: {error}"))?.port();
@@ -474,25 +493,22 @@ fn start_with_gpu_layers(server_exe: &Path, model_file: &Path, gpu_layers: &str,
 }
 
 
-fn wait_for_health(server: &mut ManagedServer, cancel: &AtomicBool) -> Result<(), String> {
+fn wait_for_health(server: &mut ManagedServer, cancel: &AtomicBool) -> Result<(), AiError> {
     let url = format!("{}/health", server.endpoint());
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build()
-        .into();
+    let agent = loopback_agent(HEALTH_REQUEST_TIMEOUT, HEALTH_REQUEST_TIMEOUT);
     let deadline = Instant::now() + HEALTH_TIMEOUT;
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Err("canceled".to_string());
+            return Err(AiError::Canceled);
         }
         match server.child.try_wait() {
             Ok(Some(status)) => {
                 let tail = server.recent_stderr();
                 let detail = if tail.is_empty() { format!("exit status {status}") } else { format!("exit status {status}: {tail}") };
-                return Err(format!("llama-server exited during startup ({detail})"));
+                return Err(AiError::Unavailable(format!("llama-server exited during startup ({detail})")));
             }
             Ok(None) => {}
-            Err(error) => return Err(format!("cannot check llama-server status: {error}")),
+            Err(error) => return Err(AiError::Unavailable(format!("cannot check llama-server status: {error}"))),
         }
         if let Ok(response) = agent.get(&url).call()
             && response.status().as_u16() == 200
@@ -501,11 +517,11 @@ fn wait_for_health(server: &mut ManagedServer, cancel: &AtomicBool) -> Result<()
         }
         if Instant::now() >= deadline {
             let tail = server.recent_stderr();
-            return Err(if tail.is_empty() {
+            return Err(AiError::Unavailable(if tail.is_empty() {
                 "timed out waiting for llama-server to load the model".to_string()
             } else {
                 format!("timed out waiting for llama-server: {tail}")
-            });
+            }));
         }
         thread::sleep(HEALTH_POLL_INTERVAL);
     }
@@ -526,6 +542,9 @@ mod tests {
         assert!(validate_loopback_url("https://api.openai.com").is_err());
         assert!(validate_loopback_url("http://example.com:8080").is_err());
         assert!(validate_loopback_url("http://192.168.1.5:8080").is_err());
+        assert!(validate_loopback_url("http://localhost:x@example.com").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1@example.com/").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1\\@example.com/").is_err());
     }
 
     #[test]

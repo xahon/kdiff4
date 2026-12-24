@@ -1,8 +1,9 @@
 pub mod align;
+mod chat;
+mod error;
 pub mod resolve;
 mod runtime;
 
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -10,13 +11,12 @@ use std::thread;
 use std::time::Duration;
 
 use kdiff4_protocol::{AiModel, AiState, AiStatus, Event, HostMessage, HostSender};
-use serde_json::{Value, json};
+use serde_json::Value;
 
+pub use self::error::AiError;
 use self::runtime::{ManagedServer, ai_root_dir, ensure_model, ensure_runtime, validate_loopback_url};
 
 const ENDPOINT_OVERRIDE_ENV: &str = "KDIFF4_AI_ENDPOINT";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CHAT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 
@@ -64,7 +64,7 @@ impl AiService {
         Self::create(ai_root_dir(), mock_endpoint)
     }
 
-    pub fn with_mock_endpoint(url: String) -> Result<Self, String> {
+    pub fn with_mock_endpoint(url: String) -> Result<Self, AiError> {
         let validated = validate_loopback_url(&url)?;
         Ok(Self::create(ai_root_dir(), Some(validated)))
     }
@@ -159,7 +159,7 @@ impl AiService {
                 };
                 broadcast_locked(&mut inner);
             };
-            let result = (|| -> Result<ManagedServer, String> {
+            let result = (|| -> Result<ManagedServer, AiError> {
                 let server_exe = ensure_runtime(&ai_dir, &cancel, report)?;
                 let model_file = ensure_model(&ai_dir, model.clone(), &cancel, report)?;
                 report(format!("Loading {} into VRAM…", model.short_label()), 0, 0);
@@ -182,12 +182,12 @@ impl AiService {
                 Ok(_) => {
                     inner.status = AiStatus { state: AiState::Unloaded, error: None };
                 }
-                Err(error) if error == "canceled" || cancel.load(Ordering::Acquire) => {
+                Err(error) if error == AiError::Canceled || cancel.load(Ordering::Acquire) => {
                     inner.status = AiStatus { state: AiState::Unloaded, error: None };
                 }
                 Err(error) => {
                     log::error!("ai: failed to load {}: {error}", model.display_name());
-                    inner.status = AiStatus { state: AiState::Unloaded, error: Some(error) };
+                    inner.status = AiStatus { state: AiState::Unloaded, error: Some(error.to_string()) };
                 }
             }
             broadcast_locked(&mut inner);
@@ -225,15 +225,15 @@ impl AiService {
     }
 
     /// Ensures `model` is loaded on localhost and returns its base URL. Automatically starts loading if unloaded.
-    pub fn ensure_loaded(&self, model: AiModel, cancel: &AtomicBool) -> Result<String, String> {
+    pub fn ensure_loaded(&self, model: AiModel, cancel: &AtomicBool) -> Result<String, AiError> {
         if cancel.load(Ordering::Acquire) {
-            return Err("canceled".to_string());
+            return Err(AiError::Canceled);
         }
         self.start_load(model.clone());
         let mut inner = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if cancel.load(Ordering::Acquire) {
-                return Err("canceled".to_string());
+                return Err(AiError::Canceled);
             }
             match &inner.status.state {
                 AiState::Loaded { model: active } if *active == model => {
@@ -245,17 +245,17 @@ impl AiService {
                     {
                         return Ok(server.endpoint());
                     }
-                    return Err("local AI server stopped unexpectedly".to_string());
+                    return Err(AiError::Unavailable("local AI server stopped unexpectedly".to_string()));
                 }
                 AiState::Loading { model: active, .. } if *active == model => {
                     let (guard, _) = self.0.ready_cv.wait_timeout(inner, WAIT_POLL_INTERVAL).unwrap_or_else(PoisonError::into_inner);
                     inner = guard;
                 }
                 AiState::Unloaded => {
-                    return Err(inner.status.error.clone().unwrap_or_else(|| "local AI model was unloaded".to_string()));
+                    return Err(AiError::Unavailable(inner.status.error.clone().unwrap_or_else(|| "local AI model was unloaded".to_string())));
                 }
                 _ => {
-                    return Err("local AI model changed while waiting to load".to_string());
+                    return Err(AiError::Unavailable("local AI model changed while waiting to load".to_string()));
                 }
             }
         }
@@ -270,88 +270,12 @@ impl AiService {
         schema_name: &str,
         schema: Value,
         cancel: &AtomicBool,
-    ) -> Result<String, String> {
+    ) -> Result<String, AiError> {
         let base = validate_loopback_url(endpoint)?;
         if cancel.load(Ordering::Acquire) {
-            return Err("canceled".to_string());
+            return Err(AiError::Canceled);
         }
-        let url = format!("{base}/v1/chat/completions");
-        let body = json!({
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user }
-            ],
-            "temperature": 0.0,
-            "seed": 42,
-            "stream": true,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "strict": true,
-                    "schema": schema
-                }
-            }
-        });
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(CHAT_TIMEOUT))
-            .build()
-            .into();
-        let mut response = agent
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .send(body.to_string())
-            .map_err(|error| format!("local AI request failed: {error}"))?;
-        let is_sse = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
-        if is_sse {
-            let mut content = String::new();
-            let reader = BufReader::new(response.body_mut().as_reader());
-            for line in reader.lines() {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("canceled".to_string());
-                }
-                let line = line.map_err(|error| format!("local AI stream error: {error}"))?;
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    break;
-                }
-                if data.is_empty() {
-                    continue;
-                }
-                if let Ok(chunk) = serde_json::from_str::<Value>(data) {
-                    if let Some(piece) = chunk.pointer("/choices/0/delta/content").and_then(Value::as_str) {
-                        content.push_str(piece);
-                    } else if let Some(piece) = chunk.pointer("/choices/0/message/content").and_then(Value::as_str) {
-                        content.push_str(piece);
-                    }
-                }
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Err("canceled".to_string());
-            }
-            Ok(content)
-        } else {
-            let text = response
-                .body_mut()
-                .with_config()
-                .limit(16 * 1024 * 1024)
-                .read_to_string()
-                .map_err(|error| format!("cannot read local AI response: {error}"))?;
-            let parsed: Value = serde_json::from_str(&text)
-                .map_err(|error| format!("invalid JSON from local AI server: {error}"))?;
-            parsed
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| "local AI response was missing message content".to_string())
-        }
+        chat::ask(format!("{base}/v1/chat/completions"), chat::request_body(system, user, schema_name, schema), cancel)
     }
 }
 
