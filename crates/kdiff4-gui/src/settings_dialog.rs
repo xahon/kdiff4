@@ -683,7 +683,8 @@ impl SettingsDialog {
             ui.label("Model:");
             ui.vertical(|ui| {
                 for model in AiModel::ALL {
-                    let suffix = if model == AiModel::Qwen14B { " (default, ~9.0 GB)" } else { " (~4.7 GB)" };
+                    let size = model.expected_size() as f64 / 1e9;
+                    let suffix = if model == AiModel::default() { format!(" (default, ~{size:.1} GB)") } else { format!(" (~{size:.1} GB)") };
                     ui.radio_value(&mut self.draft.ai_model, model, format!("{}{suffix}", model.display_name()));
                 }
             });

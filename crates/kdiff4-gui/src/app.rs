@@ -4611,7 +4611,7 @@ fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
 }
 
 
-/// Draws the top-right menu-bar AI toggle button with its tri-state circular indicator (red/orange/green) and right-click 14B/7B switcher.
+/// Draws the top-right menu-bar AI toggle button with its tri-state circular indicator (red/orange/green) and right-click 7B/14B switcher.
 fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -> (bool, Option<AiModel>) {
     let label = format!("AI {}", model.short_label());
     let font_id = egui::TextStyle::Button.resolve(ui.style());
@@ -4646,7 +4646,7 @@ fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -
         ui.label(RichText::new("Local AI model").strong());
         ui.separator();
         for option in AiModel::ALL {
-            let text = if option == AiModel::Qwen14B {
+            let text = if option == AiModel::default() {
                 format!("{} (default)", option.display_name())
             } else {
                 option.display_name().to_string()

@@ -201,14 +201,14 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiModel {
-    Qwen7B,
     #[default]
+    Qwen7B,
     Qwen14B,
 }
 
 
 impl AiModel {
-    pub const ALL: [AiModel; 2] = [AiModel::Qwen14B, AiModel::Qwen7B];
+    pub const ALL: [AiModel; 2] = [AiModel::Qwen7B, AiModel::Qwen14B];
 
     pub fn short_label(&self) -> &'static str {
         match self {
@@ -915,8 +915,8 @@ mod tests {
     }
 
     #[test]
-    fn ai_model_defaults_to_14b_with_distinct_metadata() {
-        assert_eq!(AiModel::default(), AiModel::Qwen14B);
+    fn ai_model_defaults_to_7b_with_distinct_metadata() {
+        assert_eq!(AiModel::default(), AiModel::Qwen7B);
         assert_eq!(AiModel::Qwen14B.short_label(), "14B");
         assert_eq!(AiModel::Qwen7B.short_label(), "7B");
         assert_ne!(AiModel::Qwen14B.filename(), AiModel::Qwen7B.filename());

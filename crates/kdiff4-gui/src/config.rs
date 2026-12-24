@@ -178,7 +178,7 @@ pub struct ViewConfig {
     pub alignment_stops: bool,
     /// The parser Heuristics Alignment finds entities with.
     pub heuristic_extractor: Extractor,
-    /// The selected local AI code model (14B by default, or 7B).
+    /// The selected local AI code model (7B by default, or 14B).
     pub ai_model: AiModel,
     pub theme: ThemeChoice,
     pub success_blink: SuccessBlinkConfig,
