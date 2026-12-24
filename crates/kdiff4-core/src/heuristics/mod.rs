@@ -8,6 +8,7 @@ use std::ops::Range;
 use kdiff4_protocol::{EntityKind, Extractor, HeuristicOptions, MatchStage};
 
 use crate::error::CoreError;
+use crate::parsed::{self, ParsedTree};
 
 
 /// One alignment Heuristics Alignment found.
@@ -31,7 +32,20 @@ pub struct DocumentLines<'a> {
 
 
 /// The alignments Heuristics Alignment finds in `documents` of `language`, depth-first by position in the first document, and how many entities each document has at any depth. With `within`, one range of lines per document, only the entities inside those ranges are paired; when each document has a single one there, its children are paired instead, and so on down. Blocks are always looked for then.
+#[allow(dead_code)]
 pub fn propose(language: &str, documents: &[DocumentLines<'_>], options: &HeuristicOptions, within: Option<&[Range<usize>]>) -> Result<(Vec<Proposed>, Vec<usize>), CoreError> {
+    propose_with_trees(language, documents, &[], options, within)
+}
+
+
+/// Like `propose`, reusing pre-parsed tree-sitter syntax trees from `trees` when provided for matching indices.
+pub(crate) fn propose_with_trees(
+    language: &str,
+    documents: &[DocumentLines<'_>],
+    trees: &[Option<ParsedTree>],
+    options: &HeuristicOptions,
+    within: Option<&[Range<usize>]>,
+) -> Result<(Vec<Proposed>, Vec<usize>), CoreError> {
     if !extract::supports(options.extractor.clone(), language) {
         return Err(CoreError::UnsupportedLanguage { language: language.to_string() });
     }
@@ -47,7 +61,15 @@ pub fn propose(language: &str, documents: &[DocumentLines<'_>], options: &Heuris
     .collect();
     let mut entities: Vec<Vec<extract::Entity>> = documents
         .iter()
-        .map(|document| extract::extract(options.extractor.clone(), language, document.text, document.lines, &kinds).unwrap_or_default())
+        .enumerate()
+        .map(|(index, document)| {
+            if options.extractor == Extractor::TreeSitter
+                && let Some(Some(tree)) = trees.get(index)
+            {
+                return extract::extract_from_tree(tree, document.text, document.lines, &kinds, false);
+            }
+            extract::extract(options.extractor.clone(), language, document.text, document.lines, &kinds).unwrap_or_default()
+        })
         .collect();
     if let Some(parts) = within {
         entities = scoped(entities, parts);
@@ -68,13 +90,21 @@ pub fn propose(language: &str, documents: &[DocumentLines<'_>], options: &Heuris
 
 
 /// The functions, methods, types and blocks of one document of `language` at every depth, each as the lines from its header to its closing line, sorted by start. `None` when the tree-sitter extractor can't parse `language`.
+#[allow(dead_code)]
 pub fn entity_spans(language: &str, document: &DocumentLines<'_>) -> Option<Vec<Range<usize>>> {
+    let parsed = parsed::parse(language, document.text)?;
+    Some(entity_spans_with_tree(&parsed, document))
+}
+
+
+/// Like `entity_spans`, walking a pre-parsed tree-sitter syntax tree with `spans_only` enabled.
+pub(crate) fn entity_spans_with_tree(parsed: &ParsedTree, document: &DocumentLines<'_>) -> Vec<Range<usize>> {
     let kinds = [EntityKind::Function, EntityKind::Method, EntityKind::Type, EntityKind::Block];
-    let entities = extract::extract(Extractor::TreeSitter, language, document.text, document.lines, &kinds)?;
+    let entities = extract::extract_from_tree(parsed, document.text, document.lines, &kinds, true);
     let mut spans = Vec::new();
     collect_spans(&entities, &mut spans);
     spans.sort_by_key(|span: &Range<usize>| (span.start.clone(), std::cmp::Reverse(span.end.clone())));
-    Some(spans)
+    spans
 }
 
 
@@ -83,9 +113,15 @@ pub fn function_at(language: &str, document: &DocumentLines<'_>, line: usize) ->
     if !extract::supports(Extractor::TreeSitter, language) {
         return Err(CoreError::UnsupportedLanguage { language: language.to_string() });
     }
+    Ok(parsed::parse(language, document.text).and_then(|parsed| function_at_with_tree(&parsed, document, line)))
+}
+
+
+/// Like `function_at`, walking a pre-parsed tree-sitter syntax tree with `spans_only` enabled.
+pub(crate) fn function_at_with_tree(parsed: &ParsedTree, document: &DocumentLines<'_>, line: usize) -> Option<Range<usize>> {
     let kinds = [EntityKind::Function, EntityKind::Method];
-    let entities = extract::extract(Extractor::TreeSitter, language, document.text, document.lines, &kinds).unwrap_or_default();
-    Ok(innermost(&entities, line))
+    let entities = extract::extract_from_tree(parsed, document.text, document.lines, &kinds, true);
+    innermost(&entities, line)
 }
 
 

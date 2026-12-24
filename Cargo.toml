@@ -22,7 +22,9 @@ chardetng = "1.0.0"
 toml = "1.1.8"
 dirs = "7.0.0"
 egui = "0.37.0"
-eframe = "0.37.0"
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "x11"] }
+raw-window-handle = "0.6.2"
+winit = { version = "0.30.13", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
 egui_extras = { version = "0.37.0", features = ["svg"] }
 egui_kittest = "0.37.0"
 rfd = "0.17.2"
@@ -68,3 +70,8 @@ serde_json.workspace = true
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

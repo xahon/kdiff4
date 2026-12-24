@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kdiff4_protocol::engine::{Job, Progress};
+use kdiff4_protocol::engine::{EngineError, Job, Progress};
 use kdiff4_protocol::{
     Change, CharDiffsUpdate, Command, CurrentRegion, Delta, ErrorKind, Event, FoldRanges, HeuristicProposal, HostEndpoint, HostMessage, HostSender, JobKind, JobProgress, ProtocolError, Request,
     RequestId, Response, Revision, SyntaxHighlights, TransportError,
@@ -14,7 +14,7 @@ use kdiff4_protocol::{
 
 use crate::engine_registry::EngineRegistry;
 use crate::error::CoreError;
-use crate::session::{CharDiffMode, CharDiffWork, Session};
+use crate::session::{AnalysisWork, CharDiffMode, CharDiffWork, Session};
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
@@ -60,6 +60,58 @@ impl CharDiffJob {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+
+enum AnalysisKind {
+    FoldRanges,
+    SyntaxHighlights,
+}
+
+
+impl AnalysisKind {
+    fn job_kind(&self) -> JobKind {
+        match self {
+            AnalysisKind::FoldRanges => JobKind::FoldRanges,
+            AnalysisKind::SyntaxHighlights => JobKind::SyntaxHighlights,
+        }
+    }
+}
+
+
+struct AnalysisRequest {
+    id: RequestId,
+    kind: AnalysisKind,
+    work: AnalysisWork,
+    cancel: Arc<AtomicBool>,
+}
+
+
+struct AnalysisJob {
+    sender: Option<mpsc::Sender<AnalysisRequest>>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+
+impl AnalysisJob {
+    fn cancel_and_join(mut self) {
+        self.cancel.store(true, Ordering::Release);
+        drop(self.sender.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+
+fn cancel_background_jobs(char_diff_job: &mut Option<CharDiffJob>, analysis_job: &mut Option<AnalysisJob>) {
+    if let Some(job) = analysis_job.take() {
+        job.cancel_and_join();
+    }
+    if let Some(job) = char_diff_job.take() {
+        job.cancel_and_join();
     }
 }
 
@@ -114,19 +166,24 @@ pub fn spawn_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry
 }
 
 
-/// Handles requests in arrival order until the client disconnects. Long comparison and analysis commands run on a worker thread so `Command::Cancel` can interrupt them while subsequent commands wait in arrival order. Large comparisons stream character-level diffs in the background after sending `Snapshot`.
+/// Handles requests in arrival order until the client disconnects. Long comparison commands run on a worker thread so `Command::Cancel` can interrupt them while subsequent commands wait in arrival order. Fold-range and syntax-highlight analysis run on a separate cancelable worker thread without blocking inline commands. Large comparisons stream character-level diffs in the background after sending `Snapshot`.
 pub fn run_host(endpoint: HostEndpoint) {
     run_host_with_registry(endpoint, EngineRegistry::default());
 }
 
 
 pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) {
+    run_host_loop(endpoint, registry, None);
+}
+
+
+fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, mut session: Option<Session>) {
     let registry = Arc::new(registry);
     let sender = endpoint.sender();
-    let mut session: Option<Session> = None;
     let mut queued: VecDeque<Request> = VecDeque::new();
     let mut active: Option<ActiveJob> = None;
     let mut char_diff_job: Option<CharDiffJob> = None;
+    let mut analysis_job: Option<AnalysisJob> = None;
     loop {
         if let Some(job) = active.as_mut() {
             let mut disconnected = false;
@@ -155,9 +212,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                 if let Some(job) = active.take() {
                     job.cancel_and_join();
                 }
-                if let Some(job) = char_diff_job.take() {
-                    job.cancel_and_join();
-                }
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                 break;
             }
             match job.done.recv_timeout(WORKER_POLL_INTERVAL) {
@@ -169,9 +224,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                     session = output.session;
                     log_result(&job.id, &output.result);
                     if sender.send(HostMessage::Response(Response { id: job.id, result: output.result })).is_err() {
-                        if let Some(job) = char_diff_job.take() {
-                            job.cancel_and_join();
-                        }
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                         break;
                     }
                     if char_diff_job.is_none() {
@@ -195,9 +248,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                         message: "comparison worker stopped unexpectedly".to_string(),
                     });
                     if sender.send(HostMessage::Response(Response { id: job.id, result })).is_err() {
-                        if let Some(job) = char_diff_job.take() {
-                            job.cancel_and_join();
-                        }
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                         break;
                     }
                 }
@@ -211,9 +262,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(TransportError::Disconnected) => {
-                    if let Some(job) = char_diff_job.take() {
-                        job.cancel_and_join();
-                    }
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                     break;
                 }
             },
@@ -225,10 +274,12 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
         drain_char_diffs(&mut char_diff_job, &mut session);
         log::debug!("host: request {:?}", request.id);
         if matches!(request.command, Command::Cancel) {
+            if let Some(job) = analysis_job.take() {
+                log::debug!("host: cancel analysis worker");
+                job.cancel_and_join();
+            }
             if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
-                if let Some(job) = char_diff_job.take() {
-                    job.cancel_and_join();
-                }
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                 break;
             }
             continue;
@@ -248,9 +299,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
             let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
             log_result(&request.id, &result);
             if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                if let Some(job) = char_diff_job.take() {
-                    job.cancel_and_join();
-                }
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                 break;
             }
             if restart_char_diffs
@@ -260,11 +309,31 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
             }
             continue;
         }
+        if let Some(analysis_kind) = analysis_kind(&request.command) {
+            let result = match session.as_ref() {
+                Some(active_session) => {
+                    let (language, documents) = match request.command {
+                        Command::FindFoldRanges { language, documents } => (language, documents),
+                        Command::FindSyntaxHighlights { language, documents } => (language, documents),
+                        _ => unreachable!("Host: non-analysis command routed to analysis handler"),
+                    };
+                    let work = active_session.analysis_work(&language, &documents);
+                    enqueue_analysis(&mut analysis_job, request.id.clone(), analysis_kind, work, &sender)
+                }
+                None => Err(ProtocolError::from(CoreError::NoSession)),
+            };
+            if let Err(error) = result {
+                log_result(&request.id, &Err(error.clone()));
+                if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
+                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
+                    break;
+                }
+            }
+            continue;
+        }
         if let Some(kind) = job_kind(&request.command) {
-            if replaces_comparison(&request.command)
-                && let Some(job) = char_diff_job.take()
-            {
-                job.cancel_and_join();
+            if replaces_comparison(&request.command) {
+                cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
             }
             let cancel = Arc::new(AtomicBool::new(false));
             let (done_tx, done_rx) = mpsc::channel();
@@ -304,6 +373,7 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
                         message: format!("cannot start worker thread: {error}"),
                     });
                     if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
+                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
                         break;
                     }
                 }
@@ -313,13 +383,107 @@ pub fn run_host_with_registry(endpoint: HostEndpoint, registry: EngineRegistry) 
         let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
         log_result(&request.id, &result);
         if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-            if let Some(job) = char_diff_job.take() {
-                job.cancel_and_join();
-            }
+            cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
             break;
         }
     }
+    cancel_background_jobs(&mut char_diff_job, &mut analysis_job);
     log::debug!("host: client disconnected");
+}
+
+
+fn enqueue_analysis(analysis_job: &mut Option<AnalysisJob>, id: RequestId, kind: AnalysisKind, work: AnalysisWork, sender: &HostSender) -> Result<(), ProtocolError> {
+    let needs_spawn = match analysis_job.as_ref() {
+        Some(job) => job.sender.is_none() || job.handle.as_ref().is_none_or(JoinHandle::is_finished),
+        None => true,
+    };
+    if needs_spawn {
+        if let Some(old) = analysis_job.take() {
+            old.cancel_and_join();
+        }
+        *analysis_job = Some(spawn_analysis_job(sender.clone())?);
+    }
+    let job = analysis_job.as_ref().expect("Host: analysis job missing");
+    let request = AnalysisRequest {
+        id,
+        kind,
+        work,
+        cancel: job.cancel.clone(),
+    };
+    let tx = job.sender.as_ref().expect("Host: analysis channel missing");
+    if tx.send(request).is_err() {
+        return Err(ProtocolError {
+            kind: ErrorKind::Engine,
+            message: "analysis worker stopped unexpectedly".to_string(),
+        });
+    }
+    Ok(())
+}
+
+
+fn spawn_analysis_job(sender: HostSender) -> Result<AnalysisJob, ProtocolError> {
+    let (tx, rx) = mpsc::channel::<AnalysisRequest>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let spawned = thread::Builder::new().name("kdiff4-analysis".to_string()).spawn(move || {
+        while let Ok(request) = rx.recv() {
+            if request.cancel.load(Ordering::Acquire) {
+                let result = Err(ProtocolError::from(CoreError::Engine(EngineError::Canceled)));
+                log_result(&request.id, &result);
+                if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
+                    break;
+                }
+                continue;
+            }
+            let emitter = ProgressEmitter::new(sender.clone(), request.id.clone(), request.kind.job_kind());
+            let progress = |progress: Progress| emitter.report(progress);
+            let job = Job::new(&request.cancel, &progress);
+            let result = match request.kind {
+                AnalysisKind::FoldRanges => request.work.fold_ranges(&job).map(|documents| {
+                    if !request.cancel.load(Ordering::Acquire) {
+                        let found = FoldRanges {
+                            cause: Some(request.id.clone()),
+                            revision: request.work.revision.clone(),
+                            documents,
+                        };
+                        let _ = sender.send(HostMessage::Event(Event::FoldRanges(found)));
+                    }
+                }),
+                AnalysisKind::SyntaxHighlights => request.work.syntax_highlights(&job).map(|documents| {
+                    if !request.cancel.load(Ordering::Acquire) {
+                        let found = SyntaxHighlights {
+                            cause: Some(request.id.clone()),
+                            revision: request.work.revision.clone(),
+                            documents,
+                        };
+                        let _ = sender.send(HostMessage::Event(Event::SyntaxHighlights(found)));
+                    }
+                }),
+            };
+            let result = if request.cancel.load(Ordering::Acquire) {
+                Err(ProtocolError::from(CoreError::Engine(EngineError::Canceled)))
+            } else {
+                result.map_err(ProtocolError::from)
+            };
+            log_result(&request.id, &result);
+            if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
+                break;
+            }
+        }
+    });
+    match spawned {
+        Ok(handle) => Ok(AnalysisJob {
+            sender: Some(tx),
+            cancel,
+            handle: Some(handle),
+        }),
+        Err(error) => {
+            log::error!("host: failed to spawn analysis worker thread: {error}");
+            Err(ProtocolError {
+                kind: ErrorKind::Engine,
+                message: format!("cannot start analysis worker thread: {error}"),
+            })
+        }
+    }
 }
 
 
@@ -405,20 +569,27 @@ fn log_result(id: &RequestId, result: &Result<(), ProtocolError>) {
 }
 
 
+fn analysis_kind(command: &Command) -> Option<AnalysisKind> {
+    match command {
+        Command::FindFoldRanges { .. } => Some(AnalysisKind::FoldRanges),
+        Command::FindSyntaxHighlights { .. } => Some(AnalysisKind::SyntaxHighlights),
+        _ => None,
+    }
+}
+
+
 fn job_kind(command: &Command) -> Option<JobKind> {
     match command {
         Command::Open(_) => Some(JobKind::Open),
         Command::LoadSource { .. } | Command::Reload { .. } => Some(JobKind::Reload),
         Command::SetComparisonOptions(_) | Command::ApplyAlignments { .. } | Command::ApplyHeuristicAlignments { .. } => Some(JobKind::Compare),
         Command::ProposeHeuristicAlignments { .. } => Some(JobKind::Heuristics),
-        Command::FindFoldRanges { .. } => Some(JobKind::FoldRanges),
-        Command::FindSyntaxHighlights { .. } => Some(JobKind::SyntaxHighlights),
         _ => None,
     }
 }
 
 
-/// Runs heavy comparison, reload, heuristic, folding, or syntax highlighting commands on a worker thread with cancellation and progress.
+/// Runs heavy comparison, reload, or heuristic commands on a worker thread with cancellation and progress.
 fn handle_heavy(
     sender: &HostSender,
     registry: &EngineRegistry,
@@ -480,28 +651,6 @@ fn handle_heavy(
             let proposal = active(session)?.propose_heuristic_alignments_with_job(&language, &options, within, job)?;
             log::info!("host: Heuristics Alignment proposes {} alignments for {language}", proposal.matches.len());
             let _ = sender.send(HostMessage::Event(Event::HeuristicProposal(HeuristicProposal { cause: Some(id), ..proposal })));
-            Ok(None)
-        }
-        Command::FindFoldRanges { language, documents } => {
-            let active = active(session)?;
-            let documents = active.fold_ranges_with_job(&language, &documents, job)?;
-            let found = FoldRanges {
-                cause: Some(id),
-                revision: active.revision(),
-                documents,
-            };
-            let _ = sender.send(HostMessage::Event(Event::FoldRanges(found)));
-            Ok(None)
-        }
-        Command::FindSyntaxHighlights { language, documents } => {
-            let active = active(session)?;
-            let documents = active.syntax_highlights_with_job(&language, &documents, job)?;
-            let found = SyntaxHighlights {
-                cause: Some(id),
-                revision: active.revision(),
-                documents,
-            };
-            let _ = sender.send(HostMessage::Event(Event::SyntaxHighlights(found)));
             Ok(None)
         }
         Command::ApplyHeuristicAlignments { alignments, confirmed, within } => {
@@ -643,4 +792,409 @@ fn describe(path: Option<&std::path::Path>) -> String {
 
 fn active(session: &mut Option<Session>) -> Result<&mut Session, CoreError> {
     session.as_mut().ok_or(CoreError::NoSession)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use kdiff4_protocol::{Client, Document, Labels, Navigation, OpenFiles, in_process};
+
+    use super::*;
+    use crate::builtin_engine::BuiltinEngine;
+    use crate::parsed::{ParseCache, ParseGate};
+
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kdiff4-core-host-analysis-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+
+    fn start_with_session(session: Session) -> (Client, JoinHandle<()>) {
+        let (client, endpoint) = in_process();
+        let handle = thread::Builder::new()
+            .name("kdiff4-host-test".to_string())
+            .spawn(move || run_host_loop(endpoint, EngineRegistry::default(), Some(session)))
+            .unwrap();
+        (client, handle)
+    }
+
+
+    fn next_message(client: &Client) -> HostMessage {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(message) = client.try_recv().unwrap() {
+                if matches!(message, HostMessage::Event(Event::Progress(_))) {
+                    continue;
+                }
+                return message;
+            }
+            assert!(Instant::now() < deadline, "no message from host");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+
+    fn open_rust_session(dir: &Path, a_text: &str, b_text: &str) -> (Session, Arc<ParseCache>, Revision, PathBuf) {
+        let a = write(dir, "a.rs", a_text);
+        let b = write(dir, "b.rs", b_text);
+        let session = Session::open(
+            &OpenFiles {
+                a: a.clone(),
+                b,
+                c: None,
+                output: Some(dir.join("out.rs")),
+                labels: Labels::default(),
+                allow_missing: Vec::new(),
+            },
+            &BuiltinEngine,
+        )
+        .unwrap();
+        let cache = session.parse_cache();
+        let revision = session.revision();
+        (session, cache, revision, a)
+    }
+
+
+    #[test]
+    fn inline_commands_are_not_blocked_by_running_analysis() {
+        let dir = temp_dir("nonblocking");
+        let (session, cache, revision, _) = open_rust_session(
+            &dir,
+            "fn a() {\n    let x = 1;\n}\n",
+            "fn a() {\n    let x = 2;\n}\n",
+        );
+        let gate = ParseGate::new();
+        cache.set_gate(Some(gate.clone()));
+        let (mut client, host) = start_with_session(session);
+
+        let analysis_id = client
+            .send(Command::FindSyntaxHighlights {
+                language: "Rust".to_string(),
+                documents: vec![Document::A],
+            })
+            .unwrap();
+        gate.wait_entered();
+
+        let nav_id = client
+            .send(Command::Navigate {
+                base: revision,
+                from: None,
+                to: Navigation::NextDifference,
+                include_alignments: false,
+            })
+            .unwrap();
+
+        let mut saw_nav_response = false;
+        while !saw_nav_response {
+            match next_message(&client) {
+                HostMessage::Event(Event::SyntaxHighlights(_)) => panic!("analysis finished before inline command"),
+                HostMessage::Event(Event::CurrentRegion(_)) => {}
+                HostMessage::Response(response) => {
+                    assert_eq!(response.id, nav_id);
+                    assert_eq!(response.result, Ok(()));
+                    saw_nav_response = true;
+                }
+                other => panic!("unexpected message while analysis blocked: {other:?}"),
+            }
+        }
+
+        cache.set_gate(None);
+        gate.release();
+
+        match next_message(&client) {
+            HostMessage::Event(Event::SyntaxHighlights(found)) => assert_eq!(found.cause, Some(analysis_id.clone())),
+            other => panic!("expected syntax highlights, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => {
+                assert_eq!(response.id, analysis_id);
+                assert_eq!(response.result, Ok(()));
+            }
+            other => panic!("expected analysis response, got {other:?}"),
+        }
+
+        drop(client);
+        host.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn syntax_highlights_and_fold_ranges_share_cached_parse_tree() {
+        let dir = temp_dir("cache-hit");
+        let (session, cache, _, _) = open_rust_session(
+            &dir,
+            "fn a() {\n    let x = 1;\n}\n",
+            "fn b() {\n    let y = 2;\n}\n",
+        );
+        let (mut client, host) = start_with_session(session);
+
+        let highlights_id = client
+            .send(Command::FindSyntaxHighlights {
+                language: "Rust".to_string(),
+                documents: vec![Document::A, Document::B],
+            })
+            .unwrap();
+        match next_message(&client) {
+            HostMessage::Event(Event::SyntaxHighlights(found)) => assert_eq!(found.cause, Some(highlights_id.clone())),
+            other => panic!("expected syntax highlights, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => {
+                assert_eq!(response.id, highlights_id);
+                assert_eq!(response.result, Ok(()));
+            }
+            other => panic!("expected highlights response, got {other:?}"),
+        }
+        assert_eq!(cache.parse_count(), 2);
+
+        let folds_id = client
+            .send(Command::FindFoldRanges {
+                language: "Rust".to_string(),
+                documents: vec![Document::A, Document::B],
+            })
+            .unwrap();
+        match next_message(&client) {
+            HostMessage::Event(Event::FoldRanges(found)) => {
+                assert_eq!(found.cause, Some(folds_id.clone()));
+                assert_eq!(found.documents.len(), 2);
+                assert_eq!(found.documents[0].1, vec![0..3]);
+                assert_eq!(found.documents[1].1, vec![0..3]);
+            }
+            other => panic!("expected fold ranges, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => {
+                assert_eq!(response.id, folds_id);
+                assert_eq!(response.result, Ok(()));
+            }
+            other => panic!("expected fold response, got {other:?}"),
+        }
+        assert_eq!(cache.parse_count(), 2);
+
+        drop(client);
+        host.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn cancel_stops_running_and_queued_analysis_without_stale_results() {
+        let dir = temp_dir("cancel");
+        let (session, cache, _, _) = open_rust_session(
+            &dir,
+            "fn a() {\n    let x = 1;\n}\n",
+            "fn b() {\n    let y = 2;\n}\n",
+        );
+        let gate = ParseGate::new();
+        cache.set_gate(Some(gate.clone()));
+        let (mut client, host) = start_with_session(session);
+
+        let first_id = client
+            .send(Command::FindSyntaxHighlights {
+                language: "Rust".to_string(),
+                documents: vec![Document::A],
+            })
+            .unwrap();
+        let second_id = client
+            .send(Command::FindFoldRanges {
+                language: "Rust".to_string(),
+                documents: vec![Document::B],
+            })
+            .unwrap();
+        gate.wait_entered();
+
+        let cancel_id = client.send(Command::Cancel).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        cache.set_gate(None);
+        gate.release();
+
+        let mut canceled = Vec::new();
+        let mut saw_cancel = false;
+        while !saw_cancel || canceled.len() < 2 {
+            match next_message(&client) {
+                HostMessage::Event(Event::SyntaxHighlights(_)) | HostMessage::Event(Event::FoldRanges(_)) => {
+                    panic!("stale analysis event emitted after cancel");
+                }
+                HostMessage::Response(response) if response.id == cancel_id => {
+                    assert_eq!(response.result, Ok(()));
+                    saw_cancel = true;
+                }
+                HostMessage::Response(response) => {
+                    assert_eq!(response.result.unwrap_err().kind, ErrorKind::Canceled);
+                    canceled.push(response.id);
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        assert!(canceled.contains(&first_id));
+        assert!(canceled.contains(&second_id));
+
+        drop(client);
+        host.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn reload_cancels_running_and_queued_analysis_and_clears_cache() {
+        let dir = temp_dir("reload-cancel");
+        let (session, cache, _, a_path) = open_rust_session(
+            &dir,
+            "fn a() {\n    let x = 1;\n}\n",
+            "fn b() {\n    let y = 2;\n}\n",
+        );
+        let gate = ParseGate::new();
+        cache.set_gate(Some(gate.clone()));
+        let (mut client, host) = start_with_session(session);
+
+        let first_id = client
+            .send(Command::FindSyntaxHighlights {
+                language: "Rust".to_string(),
+                documents: vec![Document::A],
+            })
+            .unwrap();
+        let second_id = client
+            .send(Command::FindFoldRanges {
+                language: "Rust".to_string(),
+                documents: vec![Document::B],
+            })
+            .unwrap();
+        gate.wait_entered();
+
+        fs::write(&a_path, "fn a_reloaded() {\n    let x = 42;\n}\n").unwrap();
+        let reload_id = client.send(Command::Reload { confirmed: true }).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        cache.set_gate(None);
+        gate.release();
+
+        let mut canceled = Vec::new();
+        let mut saw_snapshot = false;
+        let mut saw_reload = false;
+        while !saw_reload || canceled.len() < 2 {
+            match next_message(&client) {
+                HostMessage::Event(Event::SyntaxHighlights(_)) | HostMessage::Event(Event::FoldRanges(_)) => {
+                    panic!("stale analysis event emitted across reload");
+                }
+                HostMessage::Event(Event::Snapshot(_)) => saw_snapshot = true,
+                HostMessage::Response(response) if response.id == reload_id => {
+                    assert_eq!(response.result, Ok(()));
+                    saw_reload = true;
+                }
+                HostMessage::Response(response) => {
+                    assert_eq!(response.result.unwrap_err().kind, ErrorKind::Canceled);
+                    canceled.push(response.id);
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        assert!(saw_snapshot);
+        assert!(canceled.contains(&first_id));
+        assert!(canceled.contains(&second_id));
+        let parses_before = cache.parse_count();
+
+        let folds_id = client
+            .send(Command::FindFoldRanges {
+                language: "Rust".to_string(),
+                documents: vec![Document::A],
+            })
+            .unwrap();
+        match next_message(&client) {
+            HostMessage::Event(Event::FoldRanges(found)) => {
+                assert_eq!(found.cause, Some(folds_id.clone()));
+                assert_eq!(found.documents[0].1, vec![0..3]);
+            }
+            other => panic!("expected fold ranges after reload, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => {
+                assert_eq!(response.id, folds_id);
+                assert_eq!(response.result, Ok(()));
+            }
+            other => panic!("expected fold response, got {other:?}"),
+        }
+        assert_eq!(cache.parse_count(), parses_before + 1);
+
+        drop(client);
+        host.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn parallel_analysis_preserves_document_order_and_reuses_cache() {
+        let dir = temp_dir("parallel");
+        const COUNT: usize = 650;
+        let mut big_a = String::new();
+        let mut big_b = String::new();
+        for i in 0..COUNT {
+            big_a.push_str(&format!("fn fa_{i}() {{\n    let x = {i};\n}}\n"));
+            big_b.push_str(&format!("fn fb_{i}() {{\n    let y = {i};\n}}\n"));
+        }
+        assert!(big_a.len() + big_b.len() >= 32 * 1024);
+        let (session, cache, _, _) = open_rust_session(&dir, &big_a, &big_b);
+        let (mut client, host) = start_with_session(session);
+
+        let folds_id = client
+            .send(Command::FindFoldRanges {
+                language: "Rust".to_string(),
+                documents: vec![Document::B, Document::A],
+            })
+            .unwrap();
+        match next_message(&client) {
+            HostMessage::Event(Event::FoldRanges(found)) => {
+                assert_eq!(found.cause, Some(folds_id.clone()));
+                assert_eq!(found.documents.len(), 2);
+                assert_eq!(found.documents[0].0, Document::B);
+                assert_eq!(found.documents[1].0, Document::A);
+                assert_eq!(found.documents[0].1.len(), COUNT);
+                assert_eq!(found.documents[1].1.len(), COUNT);
+            }
+            other => panic!("expected fold ranges, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => assert_eq!(response.result, Ok(())),
+            other => panic!("expected fold response, got {other:?}"),
+        }
+        assert_eq!(cache.parse_count(), 2);
+
+        let highlights_id = client
+            .send(Command::FindSyntaxHighlights {
+                language: "Rust".to_string(),
+                documents: vec![Document::B, Document::A],
+            })
+            .unwrap();
+        match next_message(&client) {
+            HostMessage::Event(Event::SyntaxHighlights(found)) => {
+                assert_eq!(found.cause, Some(highlights_id.clone()));
+                assert_eq!(found.documents[0].0, Document::B);
+                assert_eq!(found.documents[1].0, Document::A);
+                assert_eq!(found.documents[0].1.lines.len(), COUNT * 3);
+                assert_eq!(found.documents[1].1.lines.len(), COUNT * 3);
+            }
+            other => panic!("expected syntax highlights, got {other:?}"),
+        }
+        match next_message(&client) {
+            HostMessage::Response(response) => assert_eq!(response.result, Ok(())),
+            other => panic!("expected highlights response, got {other:?}"),
+        }
+        assert_eq!(cache.parse_count(), 2);
+
+        drop(client);
+        host.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

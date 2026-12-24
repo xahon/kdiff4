@@ -1,6 +1,12 @@
-/// On Windows the binary is a GUI-subsystem app, so it never opens a console window. When launched from a terminal, this attaches to that terminal's console so Ctrl+C reaches the process and stdout/stderr appear there. Handles that already point somewhere, such as a pipe or a file, are kept. A no-op elsewhere.
-pub fn attach_to_parent() {
-    platform::attach_to_parent();
+/// On Windows the binary is a GUI-subsystem app, so it never opens a console window. When launched from a terminal, this attaches to that terminal's console so Ctrl+C reaches the process and stdout/stderr appear there. Handles that already point somewhere, such as a pipe or a file, are kept. Returns `true` when attached to a parent console; always returns `false` elsewhere.
+pub fn attach_to_parent() -> bool {
+    platform::attach_to_parent()
+}
+
+
+/// Returns `true` when stdout or stderr already points to a usable inherited handle (for example a pipe or redirected file), or unconditionally on non-Windows platforms. Call before `attach_to_parent` so handles created for the parent console are not mistaken for inherited redirections.
+pub(crate) fn has_inherited_stdio() -> bool {
+    platform::has_inherited_stdio()
 }
 
 
@@ -41,12 +47,22 @@ mod platform {
     }
 
 
-    pub fn attach_to_parent() {
+    pub(super) fn any_usable(handles: &[Handle]) -> bool {
+        handles.iter().copied().any(is_usable)
+    }
+
+
+    pub(super) fn has_inherited_stdio() -> bool {
+        any_usable(&[std_handle(STD_OUTPUT_HANDLE), std_handle(STD_ERROR_HANDLE)])
+    }
+
+
+    pub fn attach_to_parent() -> bool {
         let before = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| (id, std_handle(id)));
         // SAFETY: AttachConsole takes a process id by value and touches no caller memory. It fails harmlessly when the parent has no console, e.g. when started from Explorer, or when this process is already attached.
         let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
         if !attached {
-            return;
+            return false;
         }
         let mut missing = Vec::new();
         for (id, handle) in before {
@@ -60,18 +76,19 @@ mod platform {
             }
         }
         if missing.is_empty() {
-            return;
+            return true;
         }
         let name: Vec<u16> = "CONOUT$".encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call. Null security attributes and a null template handle are documented as allowed.
         let console = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null_mut(), OPEN_EXISTING, 0, ptr::null_mut()) };
         if !is_usable(console) {
-            return;
+            return true;
         }
         for id in missing {
             // SAFETY: `console` is a valid handle to the attached console's output buffer. It is never closed, so it stays valid for as long as std may write to it.
             unsafe { SetStdHandle(id, console) };
         }
+        true
     }
 
 
@@ -88,9 +105,21 @@ mod platform {
 
 
         #[test]
+        fn any_usable_detects_inherited_stdout_or_stderr() {
+            let null = ptr::null_mut();
+            let invalid = ptr::without_provenance_mut(usize::MAX);
+            let valid = ptr::without_provenance_mut(0x40);
+            assert!(!any_usable(&[null, invalid]));
+            assert!(any_usable(&[valid, null]));
+            assert!(any_usable(&[invalid, valid]));
+            assert!(any_usable(&[valid, valid]));
+        }
+
+
+        #[test]
         fn usable_handles_are_kept() {
             let before = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(std_handle);
-            attach_to_parent();
+            let _ = attach_to_parent();
             let after = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(std_handle);
             for (before, after) in before.into_iter().zip(after) {
                 if is_usable(before) {
@@ -104,5 +133,24 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    pub fn attach_to_parent() {}
+    pub fn attach_to_parent() -> bool {
+        false
+    }
+
+
+    pub(super) fn has_inherited_stdio() -> bool {
+        true
+    }
+
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn non_windows_reports_no_parent_console_and_inherited_stdio() {
+            assert!(!attach_to_parent());
+            assert!(has_inherited_stdio());
+        }
+    }
 }

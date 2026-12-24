@@ -36,7 +36,7 @@ const ENDPOINT: &str = "endpoint";
 const SOCKET_NAME: &str = "ipc.sock";
 const CALLER_PREFIX: &str = "caller-";
 
-type Waker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+pub type Waker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -547,20 +547,48 @@ impl StoredHandoffDocument {
 
 
 /// Keeps election and request delivery in order. The window holds its own liveness lock and serves requests over event-driven IPC.
+#[allow(dead_code)]
 pub fn launch(launch: OpenDocument) -> anyhow::Result<bool> {
-    submit(launch, false)
+    submit_with(launch, false, None::<fn(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>>)
+}
+
+
+/// Like `launch`, but runs the GUI directly in this process when no window is running yet instead of spawning a detached child process.
+pub fn launch_with<F>(launch: OpenDocument, run_local: F) -> anyhow::Result<bool>
+where
+    F: FnOnce(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>,
+{
+    submit_with(launch, false, Some(run_local))
 }
 
 
 /// Starts or activates the main window and shows the Open dialog in front of it.
 pub fn open_dialog() -> anyhow::Result<bool> {
-    submit(OpenDocument::OpenDialog, true)
+    submit_with(OpenDocument::OpenDialog, true, None::<fn(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>>)
+}
+
+
+/// Like `open_dialog`, but runs the GUI directly in this process when no window is running yet.
+pub fn open_dialog_with<F>(run_local: F) -> anyhow::Result<bool>
+where
+    F: FnOnce(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>,
+{
+    submit_with(OpenDocument::OpenDialog, true, Some(run_local))
 }
 
 
 /// Asks the window, starting it if there is none, to reopen saved tabs. False when the setting is off (unless `force` is set) or none were opened.
 pub fn restore_tabs(force: bool) -> anyhow::Result<bool> {
-    submit(OpenDocument::Restore { force }, true)
+    submit_with(OpenDocument::Restore { force }, true, None::<fn(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>>)
+}
+
+
+/// Like `restore_tabs`, but runs the GUI directly in this process when no window is running yet.
+pub fn restore_tabs_with<F>(force: bool, run_local: F) -> anyhow::Result<bool>
+where
+    F: FnOnce(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>,
+{
+    submit_with(OpenDocument::Restore { force }, true, Some(run_local))
 }
 
 
@@ -572,11 +600,14 @@ pub fn has_window() -> io::Result<bool> {
 }
 
 
-fn submit(launch: OpenDocument, dispatched: bool) -> anyhow::Result<bool> {
+fn submit_with<F>(launch: OpenDocument, dispatched: bool, mut run_local: Option<F>) -> anyhow::Result<bool>
+where
+    F: FnOnce(mpsc::Receiver<LaunchEvent>, Waker) -> anyhow::Result<Option<RestartRequest>>,
+{
     let document = LaunchFiles::new(launch).context("cannot resolve launch paths")?;
     let watch_caller = !dispatched;
     let request = Invocation { document, dispatched };
-    let json = serde_json::to_vec(&request).context("cannot encode launch request")?;
+    let mut json: Option<Vec<u8>> = None;
     let cache = dirs::cache_dir().context("no per-user cache directory for the running window")?;
     let root = cache.join("kdiff4").join("instance-v2");
     private_dir(&root).context("cannot create the window directory")?;
@@ -584,13 +615,73 @@ fn submit(launch: OpenDocument, dispatched: bool) -> anyhow::Result<bool> {
         let gate = lock_file(&root.join("election")).context("cannot open the window election lock")?;
         gate.lock().context("cannot acquire the window election lock")?;
         let (window, pending, guard) = match current_window(&root).context("cannot find the running window")? {
-            Some(window) => match PendingRequest::submit_live(&window, &json, watch_caller) {
-                Ok(pending) => (window, pending, None),
-                Err(error) if is_window_gone(&error) && !live(&window)? => continue,
-                Err(error) => return Err(error).context("cannot send files to the window"),
-            },
+            Some(window) => {
+                let bytes = match &json {
+                    Some(bytes) => bytes.as_slice(),
+                    None => json.insert(serde_json::to_vec(&request).context("cannot encode launch request")?).as_slice(),
+                };
+                match PendingRequest::submit_live(&window, bytes, watch_caller) {
+                    Ok(pending) => (window, pending, None),
+                    Err(error) if is_window_gone(&error) && !live(&window)? => continue,
+                    Err(error) => return Err(error).context("cannot send files to the window"),
+                }
+            }
             None => {
-                let (window, pending, guard) = start_window(&root, &json, watch_caller).context("cannot start the Kdiff4 window")?;
+                if let Some(run_local) = run_local.take() {
+                    let request_id = unique_name("open");
+                    let name = unique_name("window");
+                    let window = root.join(&name);
+                    private_dir(&window).context("cannot create the window directory")?;
+                    let started: anyhow::Result<LocalServer> = (|| {
+                        let local = Server::start_local(window.clone(), request_id, request.document.document(), dispatched, watch_caller)
+                            .context("cannot start the local window server")?;
+                        fs::write(root.join("current"), &name).context("cannot publish the running window")?;
+                        Ok(local)
+                    })();
+                    let local = match started {
+                        Ok(local) => local,
+                        Err(error) => {
+                            let _ = fs::remove_file(window.join(LIVE));
+                            remove_endpoint_files(&window);
+                            let _ = fs::remove_dir(&window);
+                            return Err(error);
+                        }
+                    };
+                    drop(gate);
+                    let LocalServer { server, incoming, waker, local_result, request } = local;
+                    match run_local(incoming, waker) {
+                        Ok(None) => {
+                            drop(server);
+                            let success = local_result.recv().unwrap_or(false);
+                            drop(request);
+                            return Ok(success);
+                        }
+                        Ok(Some(restart)) => {
+                            let handed_off = restart.tabs.iter().any(|tab| tab.request_id.as_deref() == Some(request.request_id.as_str()));
+                            server.hand_off(restart)?;
+                            if !handed_off {
+                                let success = local_result.recv().unwrap_or(false);
+                                drop(request);
+                                return Ok(success);
+                            }
+                            drop(local_result);
+                            return request
+                                .wait(&window)
+                                .context("cannot receive the tab result")?
+                                .ok_or_else(|| anyhow::anyhow!("the window closed before it could open the files"));
+                        }
+                        Err(error) => {
+                            drop(server);
+                            drop(request);
+                            return Err(error);
+                        }
+                    }
+                }
+                let bytes = match &json {
+                    Some(bytes) => bytes.as_slice(),
+                    None => json.insert(serde_json::to_vec(&request).context("cannot encode launch request")?).as_slice(),
+                };
+                let (window, pending, guard) = start_window(&root, bytes, watch_caller).context("cannot start the Kdiff4 window")?;
                 (window, pending, Some(guard))
             }
         };
@@ -920,6 +1011,15 @@ pub enum ServerStart {
 }
 
 
+pub struct LocalServer {
+    pub server: Server,
+    pub incoming: mpsc::Receiver<LaunchEvent>,
+    pub waker: Waker,
+    pub local_result: mpsc::Receiver<bool>,
+    request: PendingRequest,
+}
+
+
 struct WorkerExit {
     lock: File,
     pending: HashMap<String, PendingLaunch>,
@@ -938,52 +1038,15 @@ pub struct Server {
 
 
 impl Server {
-    pub fn start(window: PathBuf) -> io::Result<ServerStart> {
-        let (incoming, requests) = mpsc::channel();
-        let waker: Waker = Arc::default();
-        let wake = waker.clone();
-        let handoff_path = window.join(HANDOFF);
-        let (lock, handoff) = if handoff_path.try_exists()? {
-            let handoff_lock = lock_file(&window.join(LIVE_HANDOFF))?;
-            handoff_lock.lock()?;
-            let live_lock = lock_file(&window.join(LIVE))?;
-            live_lock.lock()?;
-            drop(handoff_lock);
-            let payload = read_handoff(&handoff_path);
-            let _ = fs::remove_file(&handoff_path);
-            (live_lock, Some(payload))
-        } else {
-            let live_lock = lock_file(&window.join(LIVE))?;
-            live_lock.lock()?;
-            (live_lock, None)
-        };
-
-        let (events_tx, events_rx) = mpsc::channel();
-        let mut pending: HashMap<String, PendingLaunch> = HashMap::new();
-        // Startup requests and update handoffs are read synchronously before the GUI draws.
-        let all_canceled = match handoff {
-            Some(Ok(stored)) => apply_handoff(&window, stored, &incoming, &events_tx, &mut pending)?,
-            Some(Err(error)) => {
-                log::error!("cannot read update handoff state: {error:#}");
-                let (result, _) = mpsc::channel();
-                let _ = incoming.send(LaunchEvent::Request(OpenRequest {
-                    document: OpenDocument::OpenDialog,
-                    completion: OpenCompletion::Dispatched { result },
-                }));
-                false
-            }
-            None => false,
-        };
-        let had_startup = read_startup_request(&window, &incoming, &events_tx, &mut pending)?;
-        if all_canceled && !had_startup {
-            drop(lock);
-            let _ = fs::remove_file(window.join(LIVE));
-            let _ = fs::remove_file(window.join(LIVE_HANDOFF));
-            remove_endpoint_files(&window);
-            let _ = fs::remove_dir(&window);
-            return Ok(ServerStart::AllCanceled);
-        }
-
+    fn spawn_ipc(
+        window: PathBuf,
+        lock: File,
+        incoming: mpsc::Sender<LaunchEvent>,
+        wake: Waker,
+        events_tx: mpsc::Sender<ServerEvent>,
+        events_rx: mpsc::Receiver<ServerEvent>,
+        mut pending: HashMap<String, PendingLaunch>,
+    ) -> io::Result<Self> {
         let (listener, endpoint) = IpcListener::bind(&window)?;
         let expected_token = listener.expected_token().map(str::to_string);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1068,15 +1131,123 @@ impl Server {
             None
         })?;
 
-        Ok(ServerStart::Started {
-            server: Self {
-                window,
-                endpoint,
-                stopping,
-                events: events_tx,
-                acceptor: Some(acceptor),
-                worker: Some(worker),
+        Ok(Self {
+            window,
+            endpoint,
+            stopping,
+            events: events_tx,
+            acceptor: Some(acceptor),
+            worker: Some(worker),
+        })
+    }
+
+    /// Starts an IPC server directly in the launching process and queues its own launch request without writing `startup.json` or spawning a child process.
+    pub fn start_local(window: PathBuf, request_id: String, document: OpenDocument, dispatched: bool, watch_caller: bool) -> io::Result<LocalServer> {
+        if !is_valid_request_id(&request_id) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid launch request id"));
+        }
+        let lock = lock_file(&window.join(LIVE))?;
+        lock.lock()?;
+        let caller = if watch_caller {
+            let file = lock_file(&caller_lock_path(&window, &request_id))?;
+            file.lock()?;
+            Some(file)
+        } else {
+            None
+        };
+        let (incoming, requests) = mpsc::channel();
+        let waker: Waker = Arc::default();
+        let (events_tx, events_rx) = mpsc::channel();
+        let mut pending: HashMap<String, PendingLaunch> = HashMap::new();
+        let (local_tx, local_rx) = mpsc::channel();
+        let (completion, completion_rx, canceled) = make_completion(&request_id, dispatched);
+        if incoming.send(LaunchEvent::Request(OpenRequest { document, completion })).is_err() {
+            return Err(io::Error::other("cannot queue local launch request"));
+        }
+        spawn_completion_bridge(request_id.clone(), completion_rx, events_tx.clone(), Some(local_tx));
+        pending.insert(
+            request_id.clone(),
+            PendingLaunch {
+                dispatched,
+                stream: None,
+                completed: None,
+                canceled,
             },
+        );
+        let server = match Self::spawn_ipc(window.clone(), lock, incoming, waker.clone(), events_tx, events_rx, pending) {
+            Ok(server) => server,
+            Err(error) => {
+                drop(caller);
+                let _ = fs::remove_file(caller_lock_path(&window, &request_id));
+                remove_endpoint_files(&window);
+                let _ = fs::remove_file(window.join(LIVE));
+                return Err(error);
+            }
+        };
+        Ok(LocalServer {
+            server,
+            incoming: requests,
+            waker,
+            local_result: local_rx,
+            request: PendingRequest {
+                window,
+                request_id,
+                caller,
+                connection: None,
+                startup: false,
+            },
+        })
+    }
+
+    pub fn start(window: PathBuf) -> io::Result<ServerStart> {
+        let (incoming, requests) = mpsc::channel();
+        let waker: Waker = Arc::default();
+        let wake = waker.clone();
+        let handoff_path = window.join(HANDOFF);
+        let (lock, handoff) = if handoff_path.try_exists()? {
+            let handoff_lock = lock_file(&window.join(LIVE_HANDOFF))?;
+            handoff_lock.lock()?;
+            let live_lock = lock_file(&window.join(LIVE))?;
+            live_lock.lock()?;
+            drop(handoff_lock);
+            let payload = read_handoff(&handoff_path);
+            let _ = fs::remove_file(&handoff_path);
+            (live_lock, Some(payload))
+        } else {
+            let live_lock = lock_file(&window.join(LIVE))?;
+            live_lock.lock()?;
+            (live_lock, None)
+        };
+
+        let (events_tx, events_rx) = mpsc::channel();
+        let mut pending: HashMap<String, PendingLaunch> = HashMap::new();
+        // Startup requests and update handoffs are read synchronously before the GUI draws.
+        let all_canceled = match handoff {
+            Some(Ok(stored)) => apply_handoff(&window, stored, &incoming, &events_tx, &mut pending)?,
+            Some(Err(error)) => {
+                log::error!("cannot read update handoff state: {error:#}");
+                let (result, _) = mpsc::channel();
+                let _ = incoming.send(LaunchEvent::Request(OpenRequest {
+                    document: OpenDocument::OpenDialog,
+                    completion: OpenCompletion::Dispatched { result },
+                }));
+                false
+            }
+            None => false,
+        };
+        let had_startup = read_startup_request(&window, &incoming, &events_tx, &mut pending)?;
+        if all_canceled && !had_startup {
+            drop(lock);
+            let _ = fs::remove_file(window.join(LIVE));
+            let _ = fs::remove_file(window.join(LIVE_HANDOFF));
+            remove_endpoint_files(&window);
+            let _ = fs::remove_dir(&window);
+            return Ok(ServerStart::AllCanceled);
+        }
+
+        let server = Self::spawn_ipc(window, lock, incoming, wake, events_tx, events_rx, pending)?;
+        Ok(ServerStart::Started {
+            server,
             incoming: requests,
             waker,
         })
@@ -1207,9 +1378,31 @@ fn read_handoff(path: &Path) -> anyhow::Result<StoredHandoff> {
 }
 
 
-fn spawn_completion_bridge(request_id: String, completion: mpsc::Receiver<bool>, events: mpsc::Sender<ServerEvent>) {
+fn make_completion(request_id: &str, dispatched: bool) -> (OpenCompletion, mpsc::Receiver<bool>, Option<Arc<AtomicBool>>) {
+    let (completion_tx, completion_rx) = mpsc::channel();
+    if dispatched {
+        (OpenCompletion::Dispatched { result: completion_tx }, completion_rx, None)
+    } else {
+        let flag = Arc::new(AtomicBool::new(false));
+        (
+            OpenCompletion::TabClosed {
+                request_id: request_id.to_string(),
+                result: completion_tx,
+                canceled: flag.clone(),
+            },
+            completion_rx,
+            Some(flag),
+        )
+    }
+}
+
+
+fn spawn_completion_bridge(request_id: String, completion: mpsc::Receiver<bool>, events: mpsc::Sender<ServerEvent>, local: Option<mpsc::Sender<bool>>) {
     let _ = thread::Builder::new().name("kdiff4-tab-done".to_string()).spawn(move || {
         let ok = completion.recv().unwrap_or(false);
+        if let Some(local) = local {
+            let _ = local.send(ok);
+        }
         let _ = events.send(ServerEvent::Completed { request_id, ok });
     });
 }
@@ -1259,23 +1452,10 @@ fn handle_connection(
                 stream.shutdown();
                 return;
             }
-            let (completion_tx, completion_rx) = mpsc::channel();
             let dispatched = invocation.dispatched;
             let document = invocation.document.document();
             log::info!("launch: {document:?}");
-            let (completion, canceled) = if dispatched {
-                (OpenCompletion::Dispatched { result: completion_tx }, None)
-            } else {
-                let flag = Arc::new(AtomicBool::new(false));
-                (
-                    OpenCompletion::TabClosed {
-                        request_id: request_id.clone(),
-                        result: completion_tx,
-                        canceled: flag.clone(),
-                    },
-                    Some(flag),
-                )
-            };
+            let (completion, completion_rx, canceled) = make_completion(&request_id, dispatched);
             if incoming.send(LaunchEvent::Request(OpenRequest { document, completion })).is_err() {
                 let _ = write_json_line(&mut stream, &WireResponse::Retry);
                 stream.shutdown();
@@ -1284,7 +1464,7 @@ fn handle_connection(
             if let Some(wake) = wake.get() {
                 wake();
             }
-            spawn_completion_bridge(request_id.clone(), completion_rx, events.clone());
+            spawn_completion_bridge(request_id.clone(), completion_rx, events.clone(), None);
             if !dispatched {
                 match stream.try_clone() {
                     Ok(reader) => spawn_eof_watcher(request_id.clone(), reader, events.clone()),
@@ -1402,24 +1582,11 @@ fn read_startup_request(
     }
     let document = invocation.document.document();
     log::info!("launch: {document:?}");
-    let (completion_tx, completion_rx) = mpsc::channel();
-    let (completion, canceled) = if dispatched {
-        (OpenCompletion::Dispatched { result: completion_tx }, None)
-    } else {
-        let flag = Arc::new(AtomicBool::new(false));
-        (
-            OpenCompletion::TabClosed {
-                request_id: request_id.clone(),
-                result: completion_tx,
-                canceled: flag.clone(),
-            },
-            Some(flag),
-        )
-    };
+    let (completion, completion_rx, canceled) = make_completion(&request_id, dispatched);
     if incoming.send(LaunchEvent::Request(OpenRequest { document, completion })).is_err() {
         return Ok(false);
     }
-    spawn_completion_bridge(request_id.clone(), completion_rx, events.clone());
+    spawn_completion_bridge(request_id.clone(), completion_rx, events.clone(), None);
     pending.insert(
         request_id,
         PendingLaunch {
@@ -1463,7 +1630,7 @@ fn apply_handoff(
                     let group = if is_valid_request_id(&request_id) && caller_alive(window, &request_id)? {
                         let (result, completed) = mpsc::channel();
                         let canceled = Arc::new(AtomicBool::new(false));
-                        spawn_completion_bridge(request_id.clone(), completed, events.clone());
+                        spawn_completion_bridge(request_id.clone(), completed, events.clone(), None);
                         pending.insert(
                             request_id.clone(),
                             PendingLaunch {
@@ -1918,6 +2085,98 @@ mod tests {
         assert!(!caller_path.exists());
         assert_eq!(unread.wait(&window.0).unwrap(), Some(true));
         drop(server);
+    }
+
+
+    #[test]
+    fn local_server_queues_request_without_startup_file_and_accepts_second_ipc_client() {
+        let root = TestDirectory::new();
+        let name = unique_name("window");
+        let window = root.0.join(&name);
+        private_dir(&window).unwrap();
+        let first_id = unique_name("open");
+        let first_doc = merge_request("local-first.txt").document.document();
+        let LocalServer { server, incoming, waker: _, local_result, request } =
+            Server::start_local(window.clone(), first_id.clone(), first_doc.clone(), false, true).unwrap();
+        fs::write(root.0.join("current"), &name).unwrap();
+
+        assert!(!window.join(STARTUP).exists());
+        assert!(caller_alive(&window, &first_id).unwrap());
+        assert_eq!(current_window(&root.0).unwrap(), Some(window.clone()));
+
+        let first = expect_request(incoming.try_recv().unwrap());
+        assert_eq!(first.document, first_doc);
+        let OpenCompletion::TabClosed { request_id: got_id, result: first_tx, .. } = first.completion else {
+            panic!("expected TabClosed for local request");
+        };
+        assert_eq!(got_id, first_id);
+
+        let second = PendingRequest::submit_live(&window, &serde_json::to_vec(&merge_request("ipc-second.txt")).unwrap(), true).unwrap();
+        let second_req = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
+        let OpenCompletion::TabClosed { result: second_tx, .. } = second_req.completion else {
+            panic!("expected TabClosed for IPC request");
+        };
+        first_tx.send(true).unwrap();
+        second_tx.send(false).unwrap();
+
+        drop(server);
+        assert_eq!(local_result.recv().unwrap(), true);
+        drop(request);
+        assert_eq!(second.wait(&window).unwrap(), Some(false));
+        assert_eq!(current_window(&root.0).unwrap(), None);
+    }
+
+
+    #[test]
+    fn local_server_update_handoff_preserves_local_waiter_for_reattachment() {
+        let window = TestDirectory::new();
+        let request_id = unique_name("open");
+        let doc = merge_request("local-handoff.txt").document.document();
+        let LocalServer { mut server, incoming: incoming1, waker: _, local_result: _, request } =
+            Server::start_local(window.0.clone(), request_id.clone(), doc.clone(), false, true).unwrap();
+        assert!(!window.0.join(STARTUP).exists());
+
+        let OpenRequest { document, completion } = expect_request(incoming1.try_recv().unwrap());
+        let OpenDocument::Open(cli_files) = document else { panic!("expected merge request") };
+        let OpenCompletion::TabClosed { request_id: got_id, result: cli_tx, .. } = completion else {
+            panic!("expected TabClosed");
+        };
+        assert_eq!(got_id, request_id);
+
+        let stored = StoredHandoff {
+            tabs: vec![StoredHandoffTab {
+                document: StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(cli_files.clone())),
+                required_output: cli_files.output.clone().map(PathBuf::into_os_string),
+                request_id: Some(request_id.clone()),
+            }],
+            active: 0,
+            failed_requests: Vec::new(),
+        };
+        let (live_lock, kept_ids) = server.prepare_handoff(&stored).unwrap();
+        assert_eq!(kept_ids, vec![request_id.clone()]);
+        assert!(caller_alive(&window.0, &request_id).unwrap());
+
+        let server2_window = window.0.clone();
+        let server2_thread = thread::spawn(move || start_server(&server2_window));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !file_locked(&window.0.join(LIVE_HANDOFF)).unwrap() {
+            assert!(Instant::now() < deadline, "server2 did not acquire live-handoff");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(live(&window.0).unwrap());
+        drop(live_lock);
+        drop(cli_tx);
+
+        let (server2, incoming2, _) = server2_thread.join().unwrap();
+        let LaunchEvent::Handoff(state) = incoming2.try_recv().unwrap() else { panic!("expected Handoff event") };
+        assert_eq!(state.completions.len(), 1);
+        assert_eq!(state.completions[0].request_id, request_id);
+
+        let waiter_window = window.0.clone();
+        let waiter = thread::spawn(move || request.wait(&waiter_window));
+        state.completions[0].result.send(true).unwrap();
+        assert_eq!(waiter.join().unwrap().unwrap(), Some(true));
+        drop(server2);
     }
 
 

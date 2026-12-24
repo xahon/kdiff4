@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kdiff4_protocol::engine::{
     CharRun, CompareInput, Comparison, ComparisonEngine, ComparisonOptions, EngineCapabilities, EngineError, HunkChange, Job, ManualAlignment, MergeStatus, Progress, Region, RegionStatus, SourceLines,
@@ -17,6 +18,7 @@ use crate::folding;
 use crate::heuristics::{self, DocumentLines, Proposed};
 use crate::merge::{self, Merge, MergeStep, RegionState};
 use crate::normalizer;
+use crate::parsed::{self, ParseCache};
 use crate::syntax;
 use crate::text::{self, SourceText};
 use crate::undo::{History, Step};
@@ -25,6 +27,116 @@ use crate::whitespace_char_diff;
 /// Comparisons with at most this many differing rows compute character-level diffs inline before sending `Snapshot`. Larger ones stream them in the background when driven in `CharDiffMode::Lazy`.
 pub const INLINE_CHAR_DIFF_ROWS: usize = 256;
 const CHAR_DIFF_CHUNK_ROWS: usize = 128;
+const PARALLEL_ANALYSIS_MIN_DOCS: usize = 2;
+const PARALLEL_ANALYSIS_MIN_BYTES: usize = 32 * 1024;
+
+
+/// Owned snapshot of one document for off-thread fold-range or syntax-highlight analysis.
+#[derive(Clone)]
+pub(crate) struct AnalysisDocument {
+    pub document: Document,
+    pub text: String,
+    pub lines: Vec<Range<usize>>,
+}
+
+
+/// Owned inputs for running fold-range or syntax-highlight analysis without borrowing `Session`.
+#[derive(Clone)]
+pub(crate) struct AnalysisWork {
+    pub revision: Revision,
+    pub language: String,
+    pub parse_cache: Arc<ParseCache>,
+    pub documents: Vec<AnalysisDocument>,
+}
+
+
+impl AnalysisWork {
+    fn total_bytes(&self) -> usize {
+        self.documents.iter().map(|doc| doc.text.len()).sum()
+    }
+
+
+    pub(crate) fn fold_ranges(&self, job: &Job<'_>) -> Result<Vec<(Document, Vec<Range<usize>>)>, CoreError> {
+        self.run_per_document(job, |doc, language, cache| {
+            let ranges = if parsed::supports(language) {
+                match cache.get_or_parse(doc.document.clone(), language, &doc.text) {
+                    Some(tree) => folding::fold_ranges_with_tree(&tree, &doc.text, &doc.lines),
+                    None => Vec::new(),
+                }
+            } else {
+                folding::fold_ranges_indent(&doc.text, &doc.lines)
+            };
+            (doc.document.clone(), ranges)
+        })
+    }
+
+
+    pub(crate) fn syntax_highlights(&self, job: &Job<'_>) -> Result<Vec<(Document, LineSyntaxSpans)>, CoreError> {
+        self.run_per_document(job, |doc, language, cache| {
+            let spans = if doc.text.len() <= syntax::MAX_TREE_SITTER_BYTES && parsed::supports(language) && !language.eq_ignore_ascii_case("Plain text") && !doc.lines.is_empty() {
+                match cache.get_or_parse(doc.document.clone(), language, &doc.text) {
+                    Some(tree) => syntax::highlight_with_tree(&tree, language, &doc.text, &doc.lines),
+                    None => syntax::highlight_without_tree(language, &doc.text, &doc.lines),
+                }
+            } else {
+                syntax::highlight_without_tree(language, &doc.text, &doc.lines)
+            };
+            (doc.document.clone(), spans)
+        })
+    }
+
+
+    fn run_per_document<T: Send>(&self, job: &Job<'_>, work: impl Fn(&AnalysisDocument, &str, &ParseCache) -> T + Sync) -> Result<Vec<T>, CoreError> {
+        job.check_canceled()?;
+        let total = self.documents.len() as u64;
+        if self.documents.len() >= PARALLEL_ANALYSIS_MIN_DOCS && self.total_bytes() >= PARALLEL_ANALYSIS_MIN_BYTES {
+            let done = AtomicUsize::new(0);
+            let canceled = AtomicBool::new(false);
+            let results: Vec<Option<T>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .documents
+                    .iter()
+                    .map(|doc| {
+                        let language = self.language.as_str();
+                        let cache = self.parse_cache.as_ref();
+                        let work = &work;
+                        let done = &done;
+                        let canceled = &canceled;
+                        scope.spawn(move || {
+                            if job.is_canceled() {
+                                canceled.store(true, Ordering::Release);
+                                return None;
+                            }
+                            let result = work(doc, language, cache);
+                            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if !job.is_canceled() {
+                                job.report(finished as u64, total);
+                            }
+                            Some(result)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("Core: analysis thread panicked"))
+                    .collect()
+            });
+            if canceled.load(Ordering::Acquire) || job.is_canceled() {
+                return Err(CoreError::Engine(EngineError::Canceled));
+            }
+            return Ok(results.into_iter().flatten().collect());
+        }
+        let mut found = Vec::with_capacity(self.documents.len());
+        for (index, doc) in self.documents.iter().enumerate() {
+            job.check_canceled()?;
+            found.push(work(doc, &self.language, &self.parse_cache));
+            if !job.is_canceled() {
+                job.report((index + 1) as u64, total);
+            }
+        }
+        Ok(found)
+    }
+}
 
 
 /// Whether `Session` computes character-level diffs inline or defers large comparisons to a background pass.
@@ -253,6 +365,8 @@ pub struct Session {
     char_diffs_pending: bool,
     /// The alignment marks and the alignments the comparison was computed with.
     alignments: AlignmentMarks,
+    /// Shared per-session cache of tree-sitter parse trees for analysis and heuristics.
+    parse_cache: Arc<ParseCache>,
 }
 
 impl Session {
@@ -322,6 +436,7 @@ impl Session {
             char_diffs,
             char_diffs_pending,
             alignments: AlignmentMarks::default(),
+            parse_cache: Arc::new(ParseCache::new()),
         })
     }
 
@@ -577,7 +692,17 @@ impl Session {
             .iter()
             .find(|source| source.document == document)
             .ok_or_else(|| CoreError::NoSuchDocument { document: document.clone() })?;
-        let lines = heuristics::function_at(language, &DocumentLines { text: &source.text.text, lines: &source.text.lines }, line)?;
+        let doc_lines = DocumentLines {
+            text: &source.text.text,
+            lines: &source.text.lines,
+        };
+        let lines = if parsed::supports(language) {
+            self.parse_cache
+                .get_or_parse(document.clone(), language, &source.text.text)
+                .and_then(|tree| heuristics::function_at_with_tree(&tree, &doc_lines, line))
+        } else {
+            heuristics::function_at(language, &doc_lines, line)?
+        };
         let lines = lines.ok_or_else(|| CoreError::NoFunction { document: document.clone(), line: line.clone() })?;
         self.mark_alignment(document, lines)
     }
@@ -638,6 +763,45 @@ impl Session {
         Ok(true)
     }
 
+    /// Captures owned document snapshots and the shared parse cache for running fold-range or syntax-highlight analysis off the host loop.
+    pub(crate) fn analysis_work(&self, language: &str, documents: &[Document]) -> AnalysisWork {
+        let mut docs = Vec::with_capacity(documents.len());
+        for document in documents {
+            let entry = match document {
+                Document::D => self.output.as_ref().map(|output| AnalysisDocument {
+                    document: Document::D,
+                    text: output.text.clone(),
+                    lines: text::split_lines(&output.text),
+                }),
+                _ => self
+                    .sources
+                    .iter()
+                    .find(|source| source.document == *document)
+                    .map(|source| AnalysisDocument {
+                        document: source.document.clone(),
+                        text: source.text.text.clone(),
+                        lines: source.text.lines.clone(),
+                    }),
+            };
+            if let Some(entry) = entry {
+                docs.push(entry);
+            }
+        }
+        AnalysisWork {
+            revision: self.revision(),
+            language: language.to_string(),
+            parse_cache: self.parse_cache.clone(),
+            documents: docs,
+        }
+    }
+
+
+    #[cfg(test)]
+    pub(crate) fn parse_cache(&self) -> Arc<ParseCache> {
+        self.parse_cache.clone()
+    }
+
+
     /// The fold ranges of each of `documents` the session has, in the order asked.
     pub fn fold_ranges(&self, language: &str, documents: &[Document]) -> Vec<(Document, Vec<Range<usize>>)> {
         run_sync(|job| self.fold_ranges_with_job(language, documents, job)).unwrap_or_default()
@@ -646,24 +810,7 @@ impl Session {
 
     /// Like `fold_ranges`, checking `job` for cancellation and reporting progress per document.
     pub fn fold_ranges_with_job(&self, language: &str, documents: &[Document], job: &Job<'_>) -> Result<Vec<(Document, Vec<Range<usize>>)>, CoreError> {
-        let total = documents.len() as u64;
-        let mut found = Vec::with_capacity(documents.len());
-        for (index, document) in documents.iter().enumerate() {
-            job.check_canceled()?;
-            let ranges = match document {
-                Document::D => self.output.as_ref().map(|output| folding::fold_ranges(language, &output.text, &text::split_lines(&output.text))),
-                _ => self
-                    .sources
-                    .iter()
-                    .find(|source| source.document == *document)
-                    .map(|source| folding::fold_ranges(language, &source.text.text, &source.text.lines)),
-            };
-            if let Some(ranges) = ranges {
-                found.push((document.clone(), ranges));
-            }
-            job.report((index + 1) as u64, total);
-        }
-        Ok(found)
+        self.analysis_work(language, documents).fold_ranges(job)
     }
 
 
@@ -675,24 +822,7 @@ impl Session {
 
     /// Like `syntax_highlights`, checking `job` for cancellation and reporting progress per document.
     pub fn syntax_highlights_with_job(&self, language: &str, documents: &[Document], job: &Job<'_>) -> Result<Vec<(Document, LineSyntaxSpans)>, CoreError> {
-        let total = documents.len() as u64;
-        let mut found = Vec::with_capacity(documents.len());
-        for (index, document) in documents.iter().enumerate() {
-            job.check_canceled()?;
-            let spans = match document {
-                Document::D => self.output.as_ref().map(|output| syntax::highlight(language, &output.text, &text::split_lines(&output.text))),
-                _ => self
-                    .sources
-                    .iter()
-                    .find(|source| source.document == *document)
-                    .map(|source| syntax::highlight(language, &source.text.text, &source.text.lines)),
-            };
-            if let Some(spans) = spans {
-                found.push((document.clone(), spans));
-            }
-            job.report((index + 1) as u64, total);
-        }
-        Ok(found)
+        self.analysis_work(language, documents).syntax_highlights(job)
     }
 
 
@@ -718,7 +848,15 @@ impl Session {
                 lines: &source.text.lines,
             })
             .collect();
-        let (proposed, found) = heuristics::propose(language, &documents, options, scope.as_deref())?;
+        let trees: Vec<Option<parsed::ParsedTree>> = if options.extractor == kdiff4_protocol::Extractor::TreeSitter && parsed::supports(language) {
+            self.sources
+                .iter()
+                .map(|source| self.parse_cache.get_or_parse(source.document.clone(), language, &source.text.text))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (proposed, found) = heuristics::propose_with_trees(language, &documents, &trees, options, scope.as_deref())?;
         job.check_canceled()?;
         let mut kept: Vec<Proposed> = Vec::with_capacity(proposed.len());
         let mut new_index: Vec<Option<usize>> = Vec::with_capacity(proposed.len());
@@ -820,6 +958,7 @@ impl Session {
         }
         self.revision += 1;
         self.comparison_revision = self.revision.clone();
+        self.parse_cache.clear();
     }
 
     /// A hand edit of D. The regions it touches become one edited region; several are joined, and `engine` classifies the result.
@@ -1267,6 +1406,7 @@ impl Session {
         let modified = match self.output.as_mut() {
             Some(output) => {
                 output.text.replace_range(range.clone(), &inserted);
+                self.parse_cache.invalidate(Document::D);
                 output.history.is_modified()
             }
             None => false,

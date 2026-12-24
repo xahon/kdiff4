@@ -6,13 +6,15 @@ mod instance;
 mod interrupt;
 mod logging;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::mpsc;
 
 use anyhow::Context;
 use clap::Parser;
 use clap::builder::{OsStringValueParser, TypedValueParser};
-use kdiff4_gui::{OpenDocument, clean_path};
+use kdiff4_gui::{LaunchEvent, OpenDocument, RestartRequest, clean_path};
 use kdiff4_protocol::{Client, Document, Labels, OpenFiles};
 
 /// Compares and merges two or three text files, or compares two directories tab by tab.
@@ -98,6 +100,26 @@ fn start_client() -> std::io::Result<Client> {
     Ok(client)
 }
 
+fn run_gui_session(incoming: mpsc::Receiver<LaunchEvent>, waker: instance::Waker) -> anyhow::Result<Option<RestartRequest>> {
+    let client = start_client().context("cannot start the engine host")?;
+    kdiff4_gui::run(client, start_client, incoming, move |wake| {
+        let _ = waker.set(wake);
+    }).context("GUI failed")
+}
+
+
+fn run_gui(incoming: mpsc::Receiver<LaunchEvent>, waker: instance::Waker) -> anyhow::Result<Option<RestartRequest>> {
+    let logger = logging::init();
+    let result = run_gui_session(incoming, waker);
+    if let Err(error) = &result {
+        log::error!("{error:#}");
+    }
+    log::info!("kdiff4 exits");
+    drop(logger);
+    result
+}
+
+
 fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
     let logger = logging::init();
     let result = (|| {
@@ -105,11 +127,7 @@ fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
             instance::ServerStart::Started { server, incoming, waker } => (server, incoming, waker),
             instance::ServerStart::AllCanceled => return Ok(true),
         };
-        let client = start_client().context("cannot start the engine host")?;
-        let restart = kdiff4_gui::run(client, start_client, incoming, move |wake| {
-            let _ = waker.set(wake);
-        }).context("GUI failed");
-        match restart {
+        match run_gui_session(incoming, waker) {
             Ok(Some(restart)) => server.hand_off(restart)?,
             Ok(None) => drop(server),
             Err(error) => {
@@ -128,16 +146,33 @@ fn run_window(directory: PathBuf) -> anyhow::Result<bool> {
 }
 
 
-fn launch_without_files() -> anyhow::Result<bool> {
+fn launch_without_files(detach_dispatched: bool) -> anyhow::Result<bool> {
     // Support legacy KDIFF4_RESTORE_TABS=1 restarts when upgrading from v0.25.x, and restore previous tabs when view.restore_tabs is enabled.
     let force_restore = std::env::var_os(instance::RESTORE_TABS_ENV).is_some();
-    if !instance::has_window().unwrap_or(false)
-        && kdiff4_gui::has_tabs_to_restore(force_restore)
-        && instance::restore_tabs(force_restore).unwrap_or(false)
-    {
-        return Ok(true);
+    if !instance::has_window().unwrap_or(false) && kdiff4_gui::has_tabs_to_restore(force_restore) {
+        if detach_dispatched {
+            if instance::restore_tabs(force_restore).unwrap_or(false) {
+                return Ok(true);
+            }
+        } else {
+            let ran_local = Cell::new(false);
+            let restored = instance::restore_tabs_with(force_restore, |incoming, waker| {
+                ran_local.set(true);
+                run_gui(incoming, waker)
+            });
+            if ran_local.get() {
+                return restored.map(|_| true);
+            }
+            if restored.unwrap_or(false) {
+                return Ok(true);
+            }
+        }
     }
-    instance::open_dialog()
+    if detach_dispatched {
+        instance::open_dialog()
+    } else {
+        instance::open_dialog_with(run_gui)
+    }
 }
 
 
@@ -157,7 +192,9 @@ fn main() -> ExitCode {
     if let Some(directory) = std::env::var_os(instance::SERVER_ENV) {
         return exit_code(run_window(PathBuf::from(directory)));
     }
-    console::attach_to_parent();
+    let has_stdio = console::has_inherited_stdio();
+    let has_parent_console = console::attach_to_parent();
+    let detach_dispatched = has_parent_console || has_stdio;
     interrupt::install();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -174,8 +211,8 @@ fn main() -> ExitCode {
         }
     };
     match launch {
-        Launch::OpenDialog => exit_code(launch_without_files()),
-        Launch::Request(document) => exit_code(instance::launch(document)),
+        Launch::OpenDialog => exit_code(launch_without_files(detach_dispatched)),
+        Launch::Request(document) => exit_code(instance::launch_with(document, run_gui)),
         Launch::NoDifferences(left, right) => {
             println!("kdiff4: no differing files in {} and {}", left.display(), right.display());
             ExitCode::SUCCESS

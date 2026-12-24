@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
-use eframe::egui_wgpu::wgpu::rwh::HasWindowHandle;
+use raw_window_handle::HasWindowHandle;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 use kdiff4_protocol::{Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
 
@@ -227,6 +227,42 @@ struct ClosedTab {
 }
 
 
+/// GUI configuration loaded before creating the main window so startup sizing and `KdiffApp` share one disk read.
+pub(crate) struct StartupConfig {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) config: GuiConfig,
+    pub(crate) writable: bool,
+    pub(crate) migrated: bool,
+}
+
+
+/// A `Command::Open` sent for tab 0 before the window was created.
+pub(crate) struct PreopenedRequest {
+    pub(crate) id: RequestId,
+    pub(crate) files: OpenFiles,
+    pub(crate) started_at: Instant,
+}
+
+
+pub(crate) fn load_startup_config() -> StartupConfig {
+    let path = config::default_config_path();
+    let (config, writable, migrated) = match path.as_deref() {
+        Some(path) => match config::load_with_status(path) {
+            Ok(loaded) => (loaded.config, true, loaded.migrated),
+            Err(error) => {
+                log::error!("{error}");
+                (GuiConfig::default(), false, false)
+            }
+        },
+        None => {
+            log::warn!("no per-user config directory; GUI settings won't be saved");
+            (GuiConfig::default(), false, false)
+        }
+    };
+    StartupConfig { path, config, writable, migrated }
+}
+
+
 pub struct KdiffApp {
     tab: DocumentTab,
     background: Vec<DocumentTab>,
@@ -237,6 +273,7 @@ pub struct KdiffApp {
     new_client: Box<dyn Fn() -> std::io::Result<Client>>,
     incoming: Option<Receiver<LaunchEvent>>,
     waiting_launches: VecDeque<OpenRequest>,
+    preopened: Option<PreopenedRequest>,
     /// The owned Open dialog window, while it is open.
     open_dialog: Option<OpenForm>,
     /// Opens the Open dialog once any other blocking modal dialog closes.
@@ -428,22 +465,20 @@ impl DocumentTab {
 
 
 impl KdiffApp {
+    #[cfg(test)]
     pub fn new(ctx: &egui::Context, client: Client, new_client: impl Fn() -> std::io::Result<Client> + 'static) -> KdiffApp {
+        Self::new_with_config(ctx, client, new_client, load_startup_config())
+    }
+
+
+    pub(crate) fn new_with_config(
+        ctx: &egui::Context,
+        client: Client,
+        new_client: impl Fn() -> std::io::Result<Client> + 'static,
+        startup_config: StartupConfig,
+    ) -> KdiffApp {
         egui_extras::install_image_loaders(ctx);
-        let config_path = config::default_config_path();
-        let (config, config_writable, config_migrated) = match config_path.as_deref() {
-            Some(path) => match config::load_with_status(path) {
-                Ok(loaded) => (loaded.config, true, loaded.migrated),
-                Err(error) => {
-                    log::error!("{error}");
-                    (GuiConfig::default(), false, false)
-                }
-            },
-            None => {
-                log::warn!("no per-user config directory; GUI settings won't be saved");
-                (GuiConfig::default(), false, false)
-            }
-        };
+        let StartupConfig { path: config_path, config, writable: config_writable, migrated: config_migrated } = startup_config;
         let view = config.view.clone();
         let mut app = KdiffApp {
             tab: DocumentTab::new(ctx, 0, client),
@@ -455,6 +490,7 @@ impl KdiffApp {
             new_client: Box::new(new_client),
             incoming: None,
             waiting_launches: VecDeque::new(),
+            preopened: None,
             open_dialog: None,
             pending_open_dialog: false,
             open_dialog_wait_since: None,
@@ -496,8 +532,74 @@ impl KdiffApp {
         app
     }
 
-    pub fn restore_window(&mut self, cc: &eframe::CreationContext<'_>) {
-        let (Some(saved), Some(window)) = (&self.config.window, cc.winit_window()) else { return };
+
+    pub(crate) fn install_preopened(&mut self, preopened: PreopenedRequest) {
+        self.preopened = Some(preopened);
+    }
+
+
+    pub(crate) fn discard_unused_preopened(&mut self) {
+        if let Some(preopened) = self.preopened.take() {
+            self.cancel_unused_preopened(preopened);
+        }
+    }
+
+
+    fn cancel_unused_preopened(&mut self, _preopened: PreopenedRequest) {
+        let target = if self.tab.id == 0 {
+            Some(&mut self.tab)
+        } else {
+            self.background.iter_mut().find(|tab| tab.id == 0)
+        };
+        if let Some(tab) = target {
+            let _ = tab.client.send(Command::Cancel);
+        }
+    }
+
+
+    pub(crate) fn drain_startup_messages(&mut self, ctx: &egui::Context) {
+        self.drain_messages(ctx, true);
+    }
+
+
+    pub(crate) fn sync_startup_window_title(&mut self, cc: &eframe::CreationContext<'_>) {
+        if self.tab.mirror.is_some()
+            && let Some(window) = cc.winit_window()
+        {
+            let title = window_title(self.tab.mirror.as_ref());
+            window.set_title(&title);
+            self.window_title = title;
+        }
+    }
+
+
+    pub fn restore_window(&mut self, cc: &eframe::CreationContext<'_>, plan: crate::window_placement::StartupWindowPlan) {
+        if plan.enlarged {
+            self.window_enlarged = true;
+        }
+        let Some(window) = cc.winit_window() else { return };
+        let Some(saved) = &self.config.window else {
+            if plan.enlarged {
+                self.window_settling = true;
+                if plan.maximized {
+                    self.expect_maximized = true;
+                    if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                        let bounds = monitor.size();
+                        let scale = monitor.scale_factor() as f32;
+                        let logical_size = crate::window_placement::default_size(Some(egui::vec2(bounds.width as f32, bounds.height as f32) / scale));
+                        if (logical_size - plan.inner_size).abs().max_elem() >= 1.0 {
+                            let physical = logical_size * scale;
+                            let mut inner_size = window.inner_size();
+                            inner_size.width = physical.x.round() as u32;
+                            inner_size.height = physical.y.round() as u32;
+                            let _ = window.request_inner_size(inner_size);
+                            window.set_maximized(true);
+                        }
+                    }
+                }
+            }
+            return;
+        };
         self.window_enlarged = true;
         self.restore_window_state = true;
         let monitor = window.available_monitors().find(|monitor| {
@@ -518,6 +620,11 @@ impl KdiffApp {
             inner_size.width = size.x.round() as u32;
             inner_size.height = size.y.round() as u32;
             let _ = window.request_inner_size(inner_size);
+        }
+        // winit on Windows clears WindowFlags::MAXIMIZED when set_outer_position runs, so apply maximized afterwards.
+        if saved.maximized {
+            window.set_maximized(true);
+            self.expect_maximized = true;
         }
     }
 
@@ -780,13 +887,29 @@ impl KdiffApp {
         }
     }
 
+    #[cfg(test)]
     pub fn receive_startup_launches(&mut self, ctx: &egui::Context) {
         self.receive_launches(ctx, true);
     }
 
 
+    pub(crate) fn receive_startup_events(&mut self, ctx: &egui::Context, mut events: Vec<LaunchEvent>) {
+        if let Some(incoming) = self.incoming.as_ref() {
+            events.extend(incoming.try_iter());
+        }
+        self.receive_events(ctx, events, true);
+    }
+
+
     fn receive_launches(&mut self, ctx: &egui::Context, starting: bool) {
         let events: Vec<_> = self.incoming.as_ref().map(|incoming| incoming.try_iter().collect()).unwrap_or_default();
+        self.receive_events(ctx, events, starting);
+    }
+
+
+    fn receive_events(&mut self, ctx: &egui::Context, events: Vec<LaunchEvent>, starting: bool) {
+        let minimized = ctx.input(|input| input.viewport().minimized) == Some(true)
+            || (starting && self.config.window.as_ref().is_some_and(|saved| saved.minimized));
         for event in events {
             match event {
                 LaunchEvent::Handoff(state) => {
@@ -794,7 +917,9 @@ impl KdiffApp {
                     self.restore_handoff(ctx, state);
                 }
                 LaunchEvent::Request(request) => {
-                    self.activate_window |= !starting || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore { .. } | OpenDocument::OpenDialog);
+                    self.activate_window |= !starting
+                        || matches!(request.document, OpenDocument::Prefill(..) | OpenDocument::Restore { .. })
+                        || (matches!(request.document, OpenDocument::OpenDialog) && minimized);
                     if request.document == OpenDocument::OpenDialog {
                         self.handle_open_dialog_launch(request.completion);
                         continue;
@@ -1647,6 +1772,12 @@ Shortcut: {}", link.display()),
     }
 
 
+    fn request_document_analysis(&mut self) {
+        self.request_syntax_highlights();
+        self.request_fold_ranges();
+    }
+
+
     /// Asks for the fold ranges of every document when the session or its language is new, and for those of D after it changed. One request is in flight at a time.
     fn request_fold_ranges(&mut self) {
         if self.tab.mirror.is_none() || self.tab.fold_request.is_some() || self.tab.engine_stopped {
@@ -2081,6 +2212,14 @@ Shortcut: {}", link.display()),
 
     fn open_files(&mut self, files: OpenFiles) -> bool {
         self.tab.error = None;
+        if let Some(preopened) = self.preopened.take() {
+            if self.tab.id == 0 && preopened.files == files {
+                self.tab.pending.insert(preopened.id.clone(), Pending::Open);
+                self.tab.job_started.insert(preopened.id, (JobKind::Open, preopened.started_at));
+                return true;
+            }
+            self.cancel_unused_preopened(preopened);
+        }
         self.send(Command::Open(files), Pending::Open).is_some()
     }
 
@@ -4023,8 +4162,7 @@ impl eframe::App for KdiffApp {
         }
         self.handle_pane_keys(&ctx);
         self.unfold_around_caret();
-        self.request_fold_ranges();
-        self.request_syntax_highlights();
+        self.request_document_analysis();
         self.refresh_find();
         let aligned = self.view().align_output;
         if let Some(mirror) = self.tab.mirror.as_mut() {
@@ -5551,6 +5689,91 @@ mod tests {
         assert!(harness.state().open_dialog.is_none());
         assert_eq!(harness.state().tab_ids(), [0, 1], "subsequent submission opens a new tab");
         assert_eq!(hosts.borrow()[1].recv().unwrap().command, Command::Open(second));
+    }
+
+
+    #[test]
+    fn startup_open_dialog_does_not_activate_unless_minimized() {
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        let (request, opened) = open_dialog_request();
+        launch.send(request).unwrap();
+        app.receive_launches(&ctx, true);
+        assert!(opened.try_recv().unwrap());
+        assert!(!app.activate_window);
+        assert!(app.open_dialog.is_some());
+
+        let (mut app, launch, _hosts, ctx) = app_taking_launches();
+        app.config.window = Some(crate::window_placement::WindowPlacement {
+            position: None,
+            monitor: None,
+            size: [1000.0, 700.0],
+            maximized: false,
+            minimized: true,
+        });
+        let (request, opened) = open_dialog_request();
+        launch.send(request).unwrap();
+        app.receive_launches(&ctx, true);
+        assert!(opened.try_recv().unwrap());
+        assert!(app.activate_window);
+        assert!(app.open_dialog.is_some());
+    }
+
+
+    #[test]
+    fn open_files_adopts_matching_preopened_request_on_tab_zero() {
+        let (mut app, host, _ctx) = app_with_session();
+        let files = files_named("a.txt", "b.txt");
+        let id = RequestId(42);
+        app.install_preopened(PreopenedRequest { id: id.clone(), files: files.clone(), started_at: Instant::now() });
+        assert!(app.open_files(files));
+        assert!(app.preopened.is_none());
+        assert_eq!(app.tab.pending.get(&id), Some(&Pending::Open));
+        assert!(app.tab.job_started.contains_key(&id));
+        assert!(host.try_recv().unwrap().is_none(), "must not send a duplicate Command::Open");
+    }
+
+
+    #[test]
+    fn open_files_cancels_non_matching_or_unused_preopened_request() {
+        let (mut app, host, ctx) = app_with_session();
+        let preopened_files = files_named("old-a.txt", "old-b.txt");
+        let other_files = files_named("new-a.txt", "new-b.txt");
+        app.install_preopened(PreopenedRequest { id: RequestId(7), files: preopened_files.clone(), started_at: Instant::now() });
+        assert!(app.open_files(other_files.clone()));
+        assert_eq!(sent(app, host), [Command::Cancel, Command::Open(other_files)]);
+
+        let (mut app, host, _ctx) = app_with_session();
+        app.install_preopened(PreopenedRequest { id: RequestId(8), files: preopened_files.clone(), started_at: Instant::now() });
+        assert!(app.activate_new_tab(&ctx));
+        assert!(app.tab.id != 0);
+        let tab1_host = {
+            let (client, tab1_host) = kdiff4_protocol::in_process();
+            app.tab.client = client;
+            tab1_host
+        };
+        assert!(app.open_files(preopened_files.clone()));
+        assert_eq!(sent(app, host), [Command::Cancel]);
+        assert_eq!(tab1_host.recv().unwrap().command, Command::Open(preopened_files));
+
+        let (mut app, host, _ctx) = app_with_session();
+        app.install_preopened(PreopenedRequest { id: RequestId(9), files: files_named("unused-a.txt", "unused-b.txt"), started_at: Instant::now() });
+        app.discard_unused_preopened();
+        assert_eq!(sent(app, host), [Command::Cancel]);
+    }
+
+
+    #[test]
+    fn syntax_highlights_are_requested_before_fold_ranges() {
+        let (mut app, host, _ctx) = app_with_session();
+        let language = app.tab.language.current().name().to_string();
+        app.request_document_analysis();
+        assert_eq!(
+            sent(app, host),
+            [
+                Command::FindSyntaxHighlights { language: language.clone(), documents: Document::ALL.to_vec() },
+                Command::FindFoldRanges { language, documents: Document::ALL.to_vec() },
+            ],
+        );
     }
 
 

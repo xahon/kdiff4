@@ -8,6 +8,7 @@ mod heuristics;
 mod host;
 mod merge;
 mod normalizer;
+mod parsed;
 mod session;
 mod similar_lines;
 mod syntax;

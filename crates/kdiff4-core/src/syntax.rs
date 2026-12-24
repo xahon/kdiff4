@@ -4,27 +4,14 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use kdiff4_protocol::{LineSyntaxSpans, SyntaxKind, SyntaxSpan};
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{Query, QueryCursor, StreamingIterator};
+
+use crate::parsed::{self, GrammarId, ParsedTree, grammar_language};
 
 /// Files larger than this skip tree-sitter highlighting and use the fast line lexer instead.
-const MAX_TREE_SITTER_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_TREE_SITTER_BYTES: usize = 2 * 1024 * 1024;
 /// Lines longer than this are left unhighlighted so minified lines never stall layout.
 const MAX_LINE_BYTES: usize = 16_384;
-
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GrammarId {
-    C,
-    Cpp,
-    Rust,
-    Python,
-    JavaScript,
-    TypeScript,
-    Tsx,
-    Go,
-    Java,
-    CSharp,
-}
 
 
 struct CompiledQuery {
@@ -34,12 +21,14 @@ struct CompiledQuery {
 
 
 /// Highlights `text` (whose lines are `lines`) according to `language`, a name the language selector shows.
+#[allow(dead_code)]
 pub fn highlight(language: &str, text: &str, lines: &[Range<usize>]) -> LineSyntaxSpans {
     if lines.is_empty() || language.eq_ignore_ascii_case("Plain text") {
         return LineSyntaxSpans { lines: vec![Vec::new(); lines.len()] };
     }
     if text.len() <= MAX_TREE_SITTER_BYTES
-        && let Some(spans) = highlight_tree_sitter(language, text, lines)
+        && let Some(parsed) = parsed::parse(language, text)
+        && let Some(spans) = highlight_parsed(&parsed, text, lines)
     {
         return spans;
     }
@@ -47,35 +36,26 @@ pub fn highlight(language: &str, text: &str, lines: &[Range<usize>]) -> LineSynt
 }
 
 
-fn grammar_ids(language: &str) -> &'static [GrammarId] {
-    match language {
-        "C" => &[GrammarId::C, GrammarId::Cpp],
-        "C++" | "CUDA" => &[GrammarId::Cpp],
-        "Rust" => &[GrammarId::Rust],
-        "Python" => &[GrammarId::Python],
-        "JavaScript" => &[GrammarId::JavaScript],
-        "TypeScript" => &[GrammarId::TypeScript, GrammarId::Tsx],
-        "Go" => &[GrammarId::Go],
-        "Java" => &[GrammarId::Java],
-        "C#" => &[GrammarId::CSharp],
-        _ => &[],
+/// Highlights `text` using a pre-parsed tree-sitter syntax tree, falling back to the line lexer if no highlight query is available or the file exceeds `MAX_TREE_SITTER_BYTES`.
+pub(crate) fn highlight_with_tree(parsed: &ParsedTree, language: &str, text: &str, lines: &[Range<usize>]) -> LineSyntaxSpans {
+    if lines.is_empty() || language.eq_ignore_ascii_case("Plain text") {
+        return LineSyntaxSpans { lines: vec![Vec::new(); lines.len()] };
     }
+    if text.len() <= MAX_TREE_SITTER_BYTES
+        && let Some(spans) = highlight_parsed(parsed, text, lines)
+    {
+        return spans;
+    }
+    highlight_fallback(language, text, lines)
 }
 
 
-fn grammar_language(id: GrammarId) -> Language {
-    match id {
-        GrammarId::C => tree_sitter_c::LANGUAGE.into(),
-        GrammarId::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        GrammarId::Rust => tree_sitter_rust::LANGUAGE.into(),
-        GrammarId::Python => tree_sitter_python::LANGUAGE.into(),
-        GrammarId::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-        GrammarId::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        GrammarId::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        GrammarId::Go => tree_sitter_go::LANGUAGE.into(),
-        GrammarId::Java => tree_sitter_java::LANGUAGE.into(),
-        GrammarId::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+/// Highlights `text` using the fallback line lexer (or empty spans for plain text or empty files).
+pub(crate) fn highlight_without_tree(language: &str, text: &str, lines: &[Range<usize>]) -> LineSyntaxSpans {
+    if lines.is_empty() || language.eq_ignore_ascii_case("Plain text") {
+        return LineSyntaxSpans { lines: vec![Vec::new(); lines.len()] };
     }
+    highlight_fallback(language, text, lines)
 }
 
 
@@ -167,33 +147,11 @@ fn capture_kind(name: &str) -> Option<SyntaxKind> {
 }
 
 
-fn highlight_tree_sitter(language: &str, text: &str, lines: &[Range<usize>]) -> Option<LineSyntaxSpans> {
-    let ids = grammar_ids(language);
-    if ids.is_empty() {
-        return None;
-    }
-    let mut best: Option<(Tree, GrammarId)> = None;
-    for id in ids.iter().cloned() {
-        let mut parser = Parser::new();
-        if parser.set_language(&grammar_language(id)).is_err() {
-            continue;
-        }
-        let Some(tree) = parser.parse(text, None) else {
-            continue;
-        };
-        let clean = !tree.root_node().has_error();
-        if best.as_ref().is_none_or(|(best, _)| error_count(tree.root_node()) < error_count(best.root_node())) {
-            best = Some((tree, id));
-        }
-        if clean {
-            break;
-        }
-    }
-    let (tree, id) = best?;
-    let compiled = compiled_query(id)?;
+fn highlight_parsed(parsed: &ParsedTree, text: &str, lines: &[Range<usize>]) -> Option<LineSyntaxSpans> {
+    let compiled = compiled_query(parsed.grammar)?;
     let mut per_line: Vec<Vec<RawSpan>> = vec![Vec::new(); lines.len()];
     let mut cursor = QueryCursor::new();
-    let mut captures = cursor.captures(&compiled.query, tree.root_node(), text.as_bytes());
+    let mut captures = cursor.captures(&compiled.query, parsed.tree.root_node(), text.as_bytes());
     let mut order = 0usize;
     while let Some((matched, index)) = captures.next() {
         let capture = matched.captures()[*index];
@@ -221,16 +179,6 @@ fn highlight_tree_sitter(language: &str, text: &str, lines: &[Range<usize>]) -> 
         })
         .collect();
     Some(LineSyntaxSpans { lines: resolved })
-}
-
-
-fn error_count(node: Node) -> usize {
-    if !node.has_error() {
-        return 0;
-    }
-    let mut cursor = node.walk();
-    let own = usize::from(node.is_error() || node.is_missing());
-    own + node.children(&mut cursor).map(error_count).sum::<usize>()
 }
 
 

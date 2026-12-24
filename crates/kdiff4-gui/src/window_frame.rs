@@ -1,4 +1,4 @@
-use eframe::egui_wgpu::wgpu::rwh::HasWindowHandle;
+use raw_window_handle::HasWindowHandle;
 
 /// How Windows 11 rounds the corners of the native window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub fn apply(window: &impl HasWindowHandle, preference: CornerPreference) {
 mod platform {
     use std::ffi::c_void;
 
-    use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
+    use raw_window_handle::RawWindowHandle;
 
     use super::CornerPreference;
 
@@ -67,7 +67,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
+    use raw_window_handle::RawWindowHandle;
 
     use super::CornerPreference;
 

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
+use raw_window_handle::RawWindowHandle;
 use egui::{Context, Key, Margin, Modifiers, Pos2, Rect, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportId, vec2};
 
 /// Height a dialog window opens with, before it is fitted to its content.
@@ -253,7 +253,7 @@ fn centered(parent: Option<Rect>, size: Vec2) -> Option<Pos2> {
 mod platform {
     use std::ffi::c_void;
 
-    use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
+    use raw_window_handle::RawWindowHandle;
 
     const GWLP_HWNDPARENT: i32 = -8;
 
@@ -329,7 +329,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
+    use raw_window_handle::RawWindowHandle;
 
     pub fn set_owner(_owner: RawWindowHandle, _title: &str) -> bool {
         true
@@ -557,7 +557,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn without_a_dialog_window_no_owner_is_set() {
-        let owner = eframe::egui_wgpu::wgpu::rwh::Win32WindowHandle::new(std::num::NonZeroIsize::new(1).expect("nonzero"));
+        let owner = raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(1).expect("nonzero"));
         assert!(!platform::set_owner(RawWindowHandle::Win32(owner), "No such window in this test thread"));
     }
 

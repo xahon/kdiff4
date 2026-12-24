@@ -3,17 +3,41 @@
 use std::ops::Range;
 
 use crate::heuristics::{self, DocumentLines};
+use crate::parsed::{self, ParsedTree};
 
 const TAB_WIDTH: usize = 4;
 
 
 /// The fold ranges of one document of `language` (a name the language selector shows), sorted by start. Each starts at its header line, which stays visible when it is folded, and holds at least one line after it. Of the ranges that start on the same line only the longest is kept.
+#[allow(dead_code)]
 pub fn fold_ranges(language: &str, text: &str, lines: &[Range<usize>]) -> Vec<Range<usize>> {
+    if parsed::supports(language) {
+        return match parsed::parse(language, text) {
+            Some(tree) => fold_ranges_with_tree(&tree, text, lines),
+            None => Vec::new(),
+        };
+    }
+    fold_ranges_indent(text, lines)
+}
+
+
+/// The fold ranges of one document using a pre-parsed tree-sitter syntax tree, sorted by start.
+pub(crate) fn fold_ranges_with_tree(parsed: &ParsedTree, text: &str, lines: &[Range<usize>]) -> Vec<Range<usize>> {
     let document = DocumentLines { text, lines };
-    let ranges = heuristics::entity_spans(language, &document).unwrap_or_else(|| indent_ranges(text, lines));
+    filter_and_sort(heuristics::entity_spans_with_tree(parsed, &document), lines.len())
+}
+
+
+/// The fold ranges of one document computed from indentation only.
+pub(crate) fn fold_ranges_indent(text: &str, lines: &[Range<usize>]) -> Vec<Range<usize>> {
+    filter_and_sort(indent_ranges(text, lines), lines.len())
+}
+
+
+fn filter_and_sort(ranges: Vec<Range<usize>>, line_count: usize) -> Vec<Range<usize>> {
     let mut kept: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
-        if range.end > lines.len() || range.len() < 2 {
+        if range.end > line_count || range.len() < 2 {
             continue;
         }
         match kept.last_mut() {
