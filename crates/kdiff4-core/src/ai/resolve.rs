@@ -286,7 +286,11 @@ fn find_flaw(text: &str, question: &Question<'_>, allowed_errors: Option<usize>)
     let sides = [("B", target.hunk_b.as_str()), ("C", hunk_c)];
     for (index, (name, _)) in sides.iter().enumerate() {
         let other = sides[1 - index].1;
-        if is_same_code(text, other) && !is_same_code(sides[index].1, other) {
+        if is_same_code(text, other)
+            && !is_same_code(sides[index].1, other)
+            && !side_changes_are_in(&target.hunk_a, sides[index].1, other)
+            && !Draft::hunk_text(&target.hunk_a, &target.hunk_b, hunk_c).is_some_and(|merged| is_same_code(&merged, other))
+        {
             return Some(format!("leaves out what {name} changed"));
         }
     }
@@ -324,6 +328,38 @@ fn find_flaw(text: &str, question: &Question<'_>, allowed_errors: Option<usize>)
         }
     }
     None
+}
+
+
+/// Whether every line addition and removal from `base` to `side` is already present in `other`, preserving order.
+fn side_changes_are_in(base: &str, side: &str, other: &str) -> bool {
+    let (a, s, o): (Vec<&str>, Vec<&str>, Vec<&str>) = (code_lines(base).collect(), code_lines(side).collect(), code_lines(other).collect());
+    let mut interner = Interner::new(a.len() + s.len());
+    let before = a.iter().map(|line| interner.intern(*line)).collect();
+    let after = s.iter().map(|line| interner.intern(*line)).collect();
+    let input = InternedInput { before, after, interner };
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_no_heuristic(&input);
+    let mut is_added = vec![false; s.len()];
+    let mut removed = Vec::new();
+    for hunk in diff.hunks() {
+        for flag in &mut is_added[hunk.after.start as usize..hunk.after.end as usize] {
+            *flag = true;
+        }
+        removed.extend_from_slice(&a[hunk.before.start as usize..hunk.before.end as usize]);
+    }
+    let mut pos = 0usize;
+    for (index, line) in s.iter().enumerate() {
+        if !is_added[index] && !o.contains(line) {
+            continue;
+        }
+        let Some(found) = o[pos..].iter().position(|candidate| candidate == line) else {
+            return false;
+        };
+        pos += found + 1;
+    }
+    let count = |lines: &[&str], target: &str| lines.iter().filter(|&&line| line == target).count();
+    removed.into_iter().all(|line| count(&o, line) <= count(&s, line))
 }
 
 
@@ -1069,5 +1105,50 @@ mod tests {
         let prepared = with_drafts(&work);
         assert_eq!(prepared[0].0.entries.len(), 2);
         assert_eq!(prepared[1].0.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_superset_side_is_accepted_without_a_draft() {
+        let output = "void run() {\n}\n";
+        let a = "sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n";
+        let b = "sceneResPath = resTAG::GetURISubpath(levelPrefabInfo.tag.Value());\nmemFs->EraseFile(sceneResPath);\n";
+        let c = "sceneResPath = levelPrefabInfo.tag.GetURISubpath();\nmemFs->EraseFile(sceneResPath);\n";
+        let w = work(output, vec![target(output, 13..13, a, b, c)]);
+        let q = question(&w);
+        assert_eq!(find_flaw(b, &q, None), None);
+        assert!(find_flaw(c, &q, None).is_some());
+
+        let w2 = work(output, vec![target(output, 13..13, "foo(a, b);\n", "foo(a2, b2);\n", "foo(a2, b);\n")]);
+        assert_eq!(find_flaw("foo(a2, b2);\n", &question(&w2), None), None);
+    }
+
+    #[test]
+    fn taking_one_side_still_fails_for_reorders_and_opposite_side_additions() {
+        let output = "void run() {\n}\n";
+        let reordered = work(output, vec![target(output, 13..13, "a();\nb();\n", "a();\nb();\nc();\n", "b();\na();\n")]);
+        assert!(find_flaw("a();\nb();\nc();\n", &question(&reordered), None).is_some());
+
+        let opposite = work(output, vec![target(output, 13..13, "setup();\nrun();\n", "log();\nsetup();\nrun2();\n", "setup();\nrun();\nlog();\n")]);
+        assert!(find_flaw("log();\nsetup();\nrun2();\n", &question(&opposite), None).is_some());
+    }
+
+    #[test]
+    fn resolves_superset_conflict_on_first_try_with_exact_draft() {
+        let a = "void run() {\n    sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n}\n";
+        let b = "void run() {\n    sceneResPath = resTAG::GetURISubpath(levelPrefabInfo.tag.Value());\n    memFs->EraseFile(sceneResPath);\n}\n";
+        let c = "void run() {\n    sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n    memFs->EraseFile(sceneResPath);\n}\n";
+        let output = "void run() {\n}\n";
+        let hunk_a = "    sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n";
+        let hunk_b = "    sceneResPath = resTAG::GetURISubpath(levelPrefabInfo.tag.Value());\n    memFs->EraseFile(sceneResPath);\n";
+        let hunk_c = "    sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n    memFs->EraseFile(sceneResPath);\n";
+        let mut t = target(output, 13..13, hunk_a, hunk_b, hunk_c);
+        t.entries[0].0.hunks = vec![1..2, 1..3, 1..3];
+        (t.settled_before, t.settled_after) = (13, 2);
+        let w = AiResolveWork { language: "C++".to_string(), sources: [a, b, c].map(str::to_string).to_vec(), ..work(output, vec![t]) };
+        let prepared = with_drafts(&w);
+        assert_eq!(prepared[0].1.as_deref(), Some(hunk_b));
+        let outcome = run_with(&[hunk_b], &w).expect("Test: resolves on first attempt");
+        assert_eq!(texts(&outcome), [hunk_b]);
+        assert!(outcome.failures.is_empty());
     }
 }

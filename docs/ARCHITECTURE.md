@@ -594,7 +594,7 @@ The model gets instructions, three worked examples (`ai/examples.rs`), and the q
 
 - Markdown code fences and repeated lines from around the region are removed, the indentation is taken from the draft and the hunks, and an answer that still holds conflict markers is refused;
 - for the languages tree-sitter parses, D with the answer may not have more syntax errors than with the hunks;
-- the answer may not be one side only, miss a name or number that a side added, lose a line that both sides keep or that the draft took from one side, keep a line or a name of A that a side replaced and the draft doesn't have, or have two lines that give the same part of A different values.
+- the answer may not be one side only (unless that side already includes everything the other side changed in A), miss a name or number that a side added, lose a line that both sides keep or that the draft took from one side, keep a line or a name of A that a side replaced and the draft doesn't have, or have two lines that give the same part of A different values.
 
 If one of the last two checks fails, the model is told what is wrong and gets one more chance. If that fails as well, the draft is the result when it adds no syntax errors. Contradicting changes, such as two different values for one number, usually have no result, and the user has to choose.
 

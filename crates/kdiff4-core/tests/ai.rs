@@ -408,3 +408,23 @@ fn the_model_is_turned_on_and_off_through_the_protocol() {
     assert_eq!(state_after(Command::UnloadAi), Some(AiState::Unloaded));
     tab.close();
 }
+
+#[test]
+fn a_superset_conflict_resolves_without_duplicating_the_shared_line() {
+    let a = "void run() {\n    sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n}\n";
+    let b = "void run() {\n    sceneResPath = resTAG::GetURISubpath(levelPrefabInfo.tag.Value());\n    memFs->EraseFile(sceneResPath);\n}\n";
+    let c = "void run() {\n    sceneResPath = levelPrefabInfo.tag.GetURISubpath();\n    memFs->EraseFile(sceneResPath);\n}\n";
+    let merged = "    sceneResPath = resTAG::GetURISubpath(levelPrefabInfo.tag.Value());\n    memFs->EraseFile(sceneResPath);\n";
+    let model = MockModel::merging(&[merged]);
+    let (mut tab, opened) = Tab::open("superset", &model, &[a, b, c]);
+    let found = conflicts(&opened);
+    assert_eq!(found.len(), 1);
+    model.answer(1);
+    let command = Command::ResolveConflictWithAi { base: opened.revision.clone(), region: found[0], language: "C++".to_string(), model: AiModel::default() };
+    let (events, result) = tab.run(command);
+    assert_eq!((output_edits(&events), result), (1, Ok(())));
+    let resolved = tab.snapshot();
+    assert_eq!(output(&resolved), b);
+    assert!(resolved.merge[found[0]].ai_resolved);
+    tab.close();
+}

@@ -4651,8 +4651,8 @@ fn ai_loading_text(state: &AiState) -> Option<String> {
 fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
     match &status.state {
         AiState::Unloaded => match status.error.as_deref() {
-            Some(error) => format!("Local AI is off ({error}). Click to retry loading {}. Right-click to switch model.", model.short_label()),
-            None => format!("Local AI is off. Click to load {} into VRAM. Right-click to switch model.", model.short_label()),
+            Some(error) => format!("Local AI is off ({error}). Click to retry loading {}. Right-click to switch model.", model.display_name()),
+            None => format!("Local AI is off. Click to load {} into VRAM. Right-click to switch model.", model.display_name()),
         },
         AiState::Loading { .. } => format!("{} — click to cancel", ai_loading_text(&status.state).unwrap_or_default()),
         AiState::Loaded { model: loaded, device } => {
@@ -4662,7 +4662,7 @@ fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
                 Some(AiDevice::Cpu) => " on the CPU, which is slow: no usable GPU was found".to_string(),
                 None => String::new(),
             };
-            format!("Local AI {} is loaded{place}. Click to unload. Right-click to switch model.", loaded.short_label())
+            format!("{} is loaded{place}. Click to unload. Right-click to switch model.", loaded.display_name())
         }
     }
 }
@@ -4674,7 +4674,7 @@ fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -
         AiState::Loading { model, .. } | AiState::Loaded { model, .. } => *model,
         AiState::Unloaded => model,
     };
-    let label = format!("AI {}", displayed.short_label());
+    let label = displayed.display_name().to_string();
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(label, font_id, ui.visuals().text_color());
     let dot_diameter = 8.0;
@@ -4707,7 +4707,7 @@ fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -
         AiState::Loading { .. } => "loading",
         AiState::Loaded { .. } => "loaded",
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("AI {}: {state_name}", displayed.short_label())));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {state_name}", displayed.display_name())));
     let mut picked = None;
     response.context_menu(|ui| {
         ui.label(RichText::new("Local AI model").strong());
@@ -7484,11 +7484,11 @@ mod tests {
         let (app, host, ctx) = app_with_session();
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(|ui, app: &mut KdiffApp| app.show_menu(ui), app);
         harness.run_steps(3);
-        harness.get_by_label("AI 7B: off").click();
+        harness.get_by_label("Qwen2.5-Coder 7B: off").click();
         harness.run_steps(2);
         harness.state_mut().handle_message(&ctx, HostMessage::Event(Event::AiStatus(ai_loaded(AiModel::Qwen7B))));
         harness.run_steps(2);
-        harness.get_by_label("AI 7B: loaded").click_secondary();
+        harness.get_by_label("Qwen2.5-Coder 7B: loaded").click_secondary();
         harness.run_steps(2);
         harness.get_by_label("Qwen2.5-Coder 7B (default)");
         harness.get_by_label("Qwen2.5-Coder 14B").click();
@@ -7496,7 +7496,7 @@ mod tests {
         assert_eq!(harness.state().config.view.ai_model, AiModel::Qwen14B);
         harness.state_mut().handle_message(&ctx, HostMessage::Event(Event::AiStatus(ai_loaded(AiModel::Qwen14B))));
         harness.run_steps(2);
-        harness.get_by_label("AI 14B: loaded").click();
+        harness.get_by_label("Qwen2.5-Coder 14B: loaded").click();
         harness.run_steps(2);
         drop(harness);
         let commands: Vec<Command> = std::iter::from_fn(|| host.recv()).map(|request| request.command).collect();
@@ -7584,7 +7584,7 @@ mod tests {
         app.ai_status = ai_loaded(AiModel::Qwen7B);
         let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(|ui, app: &mut KdiffApp| app.show_menu(ui), app);
         harness.run_steps(3);
-        harness.get_by_label("AI 7B: loaded");
+        harness.get_by_label("Qwen2.5-Coder 7B: loaded");
     }
 
     #[test]

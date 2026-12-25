@@ -4,7 +4,7 @@ Rules:
 - When B and C change different parts of a line, write the line once, with both changes. Never write two versions of a line.
 - When one side renames something, use the new name everywhere, also in what the other side adds.
 - When one side adds or removes a block around the lines, keep that, and make the other side's edits inside.
-- When both sides add something, keep both, B's first.
+- When both sides add the same line, write it once. When they add different things, keep both, B's first.
 - A draft, if there is one, comes from a program that combines words without understanding them. Take it over as it is when it makes sense. Correct it when it still uses an old name or repeats something.
 - Write only the lines that replace the conflict. The lines before and after it stay, so don't repeat them.
 - Keep the indentation, the comments and the style of the hunks. Don't invent anything, and never write conflict markers or placeholders.
