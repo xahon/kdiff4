@@ -1,4 +1,4 @@
-use egui::style::ScrollStyle;
+use egui::style::{ScrollFadeStyle, ScrollStyle};
 use egui::{Color32, CornerRadius, FontId, Frame, Id, Margin, Stroke, Style, TextStyle, Theme, ThemePreference, Ui};
 use kdiff4_protocol::{Document, SyntaxKind};
 
@@ -358,6 +358,10 @@ pub fn configure_style(style: &mut Style, palette: &Palette, view: &ViewConfig) 
     style.spacing.scroll = ScrollStyle {
         bar_width: SCROLL_BAR_WIDTH,
         floating_width: SCROLL_BAR_FLOATING_WIDTH,
+        fade: ScrollFadeStyle {
+            strength: 0.0,
+            size: 0.0,
+        },
         ..ScrollStyle::floating()
     };
     style.text_styles.insert(TextStyle::Monospace, FontId::monospace(view.font_size));
@@ -627,6 +631,16 @@ mod tests {
             assert_eq!(style.spacing.scroll.floating_allocated_width, 0.0);
             assert_eq!(style.spacing.scroll.bar_width, SCROLL_BAR_WIDTH);
             assert_eq!(style.spacing.scroll.floating_width, SCROLL_BAR_FLOATING_WIDTH);
+        }
+    }
+
+
+    #[test]
+    fn configure_style_disables_scroll_edge_fade() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut style = Style::default();
+            configure_style(&mut style, palette(theme), &ViewConfig::default());
+            assert_eq!(style.spacing.scroll.fade, ScrollFadeStyle { strength: 0.0, size: 0.0 });
         }
     }
 

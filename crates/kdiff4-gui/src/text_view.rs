@@ -810,6 +810,7 @@ pub fn show_pane(
 
     let output = ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().scroll.fade.strength = 0.0;
         area.show_rows(ui, row_height, rows.len(), |ui, visible| {
             let viewport = ui.clip_rect();
             let text_clip = Rect::from_min_max(pos2(viewport.left() + margin.total(), viewport.top()), viewport.max);
@@ -3849,5 +3850,42 @@ mod tests {
         assert!(texts_for(200.0, 3).iter().any(|t| t == "line 0"), "outer sticky line should be painted when scrolled");
         assert!(texts_for(200.0, 3).iter().any(|t| t == "line 5"), "inner sticky line should be painted when scrolled");
         assert!(!texts_for(200.0, 0).iter().any(|t| t == "line 0"), "disabled sticky headers must not paint line 0");
+    }
+
+
+    #[test]
+    fn scrolled_pane_paints_no_scroll_edge_fade_gradient() {
+        fn has_mesh(shape: &Shape) -> bool {
+            match shape {
+                Shape::Mesh(_) => true,
+                Shape::Vec(shapes) => shapes.iter().any(has_mesh),
+                _ => false,
+            }
+        }
+        let text: String = (0..40).map(|line| format!("line {line}\n")).collect();
+        let ranges = editing::editor_lines(&text);
+        let mut scopes = StickyScopes::default();
+        scopes.set_ranges(vec![0..40, 5..35]);
+        for max_lines in [3, 0] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Frame::new().fill(LIGHT.pane_bg).show(ui, |ui| {
+                    let lines = Lines { text: &text, ranges: &ranges };
+                    let mut st = style(true, MarginKind::Nothing);
+                    st.sticky_headers_max_lines = max_lines;
+                    let marks = PaneMarks { marks: &[], highest: 0, insets: &[] };
+                    show(ui, "no_fade_check", lines, Rows::PerLine(lines.count()), None, None, false, Some(200.0), None, &st, marks, None, None, None, Some(&scopes));
+                });
+            });
+            output.textures_delta.clear();
+            assert!(
+                !output.shapes.iter().any(|clipped| has_mesh(&clipped.shape)),
+                "expected no scroll-edge fade mesh when max_lines={max_lines}"
+            );
+        }
     }
 }
