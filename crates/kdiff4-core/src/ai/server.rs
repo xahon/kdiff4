@@ -21,6 +21,8 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const LOG_CATCH_UP: Duration = Duration::from_millis(500);
 const LOG_LINE_LIMIT: usize = 40;
 const CTX_SIZE: &str = "8192";
+/// The lowest level at which llama-server logs how many layers went to the GPU. It doesn't log prompts at this level.
+const LOG_VERBOSITY: &str = "4";
 const CPU_ONLY_ARGS: [&str; 4] = ["--device", "none", "--n-gpu-layers", "0"];
 const SERVER_NAME: &str = "llama-server";
 
@@ -275,7 +277,7 @@ fn start_with(server_exe: &Path, model_file: &Path, records_dir: &Path, device_a
     command
         .arg("--model")
         .arg(model_file)
-        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--ctx-size", CTX_SIZE, "--parallel", "1", "--no-webui", "--offline"])
+        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--ctx-size", CTX_SIZE, "--parallel", "1", "--no-webui", "--offline", "--log-verbosity", LOG_VERBOSITY])
         .args(device_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
