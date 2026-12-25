@@ -1473,12 +1473,16 @@ Shortcut: {}", link.display()),
         };
         match action {
             SettingsAction::Ok => {
+                let ai_model_changed = dialog.original().ai_model != dialog.draft().ai_model;
                 self.config.view = dialog.draft().clone();
                 if !self.config.view.restore_tabs {
                     self.config.tabs = TabsConfig::default();
                 }
                 self.apply_view(ctx, dialog.draft());
                 self.save_config(true);
+                if ai_model_changed && matches!(self.ai_status.state, AiState::Loading { .. } | AiState::Loaded { .. }) {
+                    self.send(Command::LoadAi { model: self.config.view.ai_model, download: false }, Pending::AiControl);
+                }
                 if let Some(options) = dialog.changed_comparison() {
                     self.send(Command::SetComparisonOptions(options.clone()), Pending::ComparisonOptions);
                 }
@@ -1680,8 +1684,9 @@ Shortcut: {}", link.display()),
             }
             HostMessage::Event(Event::Delta(delta)) => {
                 let from_undo = delta.cause.as_ref().is_some_and(|cause| self.tab.pending.get(cause) == Some(&Pending::UndoRedo));
-                let chosen_region = match delta.cause.as_ref().and_then(|cause| self.tab.pending.get(cause)) {
-                    Some(Pending::Choose(region)) => region.clone(),
+                let chosen_region = match (delta.cause.as_ref().and_then(|cause| self.tab.pending.get(cause)), &delta.change) {
+                    (Some(Pending::Choose(region)), _) => region.clone(),
+                    (Some(Pending::AiResolve(Some(_))), Change::OutputEdited { merge, .. }) => Some(merge.at),
                     _ => None,
                 };
                 let changed_end = match &delta.change {
@@ -2032,15 +2037,10 @@ Shortcut: {}", link.display()),
                         kept = true;
                         self.tab.status.take()
                     }
-                    Pending::AiResolve(region) => {
-                        if let Some(region) = region {
-                            self.focus_output_region(region);
-                        }
-                        self.tab.mirror.as_ref().map(|mirror| Status {
-                            text: format!("AI resolved. {}", mirror.difference_summary()),
-                            is_error: false,
-                        })
-                    }
+                    Pending::AiResolve(_) => self.tab.mirror.as_ref().map(|mirror| Status {
+                        text: format!("AI resolved. {}", mirror.difference_summary()),
+                        is_error: false,
+                    }),
                     Pending::Navigate(to) => Some(Status {
                         text: format!("No {}", navigation_noun(to)),
                         is_error: false,
@@ -4670,7 +4670,11 @@ fn ai_status_tooltip(model: AiModel, status: &AiStatus) -> String {
 
 /// Draws the top-right menu-bar AI toggle button with its tri-state circular indicator (red/orange/green) and right-click 7B/14B switcher.
 fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -> (bool, Option<AiModel>) {
-    let label = format!("AI {}", model.short_label());
+    let displayed = match &status.state {
+        AiState::Loading { model, .. } | AiState::Loaded { model, .. } => *model,
+        AiState::Unloaded => model,
+    };
+    let label = format!("AI {}", displayed.short_label());
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(label, font_id, ui.visuals().text_color());
     let dot_diameter = 8.0;
@@ -4703,7 +4707,7 @@ fn show_ai_toggle_button(ui: &mut egui::Ui, model: AiModel, status: &AiStatus) -
         AiState::Loading { .. } => "loading",
         AiState::Loaded { .. } => "loaded",
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("AI {}: {state_name}", model.short_label())));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("AI {}: {state_name}", displayed.short_label())));
     let mut picked = None;
     response.context_menu(|ui| {
         ui.label(RichText::new("Local AI model").strong());
@@ -7538,6 +7542,89 @@ mod tests {
         assert!(tooltip(Some(AiDevice::Split { gpu_layers: 20, total_layers: 29 })).contains("only 20 of its 29 layers fit into VRAM"));
         assert!(tooltip(Some(AiDevice::Cpu)).contains("on the CPU, which is slow"));
         assert!(!tooltip(None).contains("VRAM"));
+    }
+
+    #[test]
+    fn changing_the_ai_model_in_settings_reloads_only_when_active() {
+        use egui_kittest::kittest::Queryable;
+
+        for loaded in [false, true] {
+            let (mut app, host, ctx) = app_with_session();
+            if loaded {
+                app.ai_status = ai_loaded(AiModel::Qwen7B);
+            }
+            app.open_settings(&ctx);
+            let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+                |ui, app: &mut KdiffApp| {
+                    if let Some(dialog) = app.settings.as_mut() {
+                        dialog.show(ui, None);
+                    }
+                },
+                app,
+            );
+            harness.run_steps(2);
+            harness.get_by_label("AI").click();
+            harness.run_steps(2);
+            harness.get_by_label("Qwen2.5-Coder 14B (~9.0 GB)").click();
+            harness.run_steps(2);
+            harness.state_mut().close_settings(&ctx, SettingsAction::Ok);
+            drop(harness);
+            let commands: Vec<Command> = std::iter::from_fn(|| host.recv()).map(|request| request.command).collect();
+            let expected = if loaded { vec![Command::LoadAi { model: AiModel::Qwen14B, download: false }] } else { vec![] };
+            assert_eq!(commands, expected);
+        }
+    }
+
+    #[test]
+    fn the_ai_button_shows_the_loaded_model_even_when_settings_select_another() {
+        use egui_kittest::kittest::Queryable;
+
+        let (mut app, _host, _ctx) = app_with_session();
+        app.config.view.ai_model = AiModel::Qwen14B;
+        app.ai_status = ai_loaded(AiModel::Qwen7B);
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(|ui, app: &mut KdiffApp| app.show_menu(ui), app);
+        harness.run_steps(3);
+        harness.get_by_label("AI 7B: loaded");
+    }
+
+    #[test]
+    fn single_region_ai_resolve_focuses_the_widened_region() {
+        use kdiff4_protocol::{Choice, RegionMerge};
+
+        let (mut app, _host, ctx) = app_with_session();
+        let mut snapshot = resolved_snapshot();
+        let joined = kdiff4_protocol::engine::Region {
+            hunks: vec![0..2, 0..2],
+            status: snapshot.comparison.regions[0].status.clone(),
+            rows: snapshot.comparison.regions.iter().flat_map(|region| region.rows.clone()).collect(),
+        };
+        snapshot.merge = vec![
+            RegionMerge { choice: Choice::Hunks(vec![Document::A]), edited: false, ai_resolved: false, output_lines: 1 },
+            RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: false, output_lines: 0 },
+        ];
+        snapshot.output.as_mut().unwrap().text = "a\n".to_string();
+        app.tab.mirror = Some(Mirror::from_snapshot(snapshot, false));
+        let id = RequestId(99);
+        app.tab.pending.insert(id.clone(), Pending::AiResolve(Some(1)));
+        let delta = kdiff4_protocol::Delta {
+            revision: kdiff4_protocol::Revision(2),
+            cause: Some(id.clone()),
+            change: Change::OutputEdited {
+                range: 0..2,
+                text: "ai\n".to_string(),
+                modified: true,
+                merge: kdiff4_protocol::MergeUpdate {
+                    at: 0,
+                    removed: 2,
+                    regions: vec![joined],
+                    merge: vec![RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: true, output_lines: 1 }],
+                },
+            },
+        };
+        app.handle_message(&ctx, HostMessage::Event(Event::Delta(delta)));
+        app.handle_response(&ctx, id, Ok(()));
+        assert_eq!(app.tab.panes.caret, Some((Document::D, Cursor::at(at(0, 0)))));
+        assert_eq!(app.caret_region(), Some(0));
     }
 
     #[test]

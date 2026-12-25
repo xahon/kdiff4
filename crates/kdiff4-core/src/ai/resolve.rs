@@ -194,18 +194,21 @@ fn with_drafts(work: &AiResolveWork) -> Vec<(AiConflictTarget, Option<String>)> 
     let draft = Draft::new(a, b, c);
     let sources: Vec<Vec<&str>> = work.sources.iter().map(|source| source.split_inclusive('\n').collect()).collect();
     let mut taken = 0;
+    let mut taken_region = 0;
     let mut prepared = Vec::with_capacity(work.targets.len());
     for target in &work.targets {
         let mut target = target.clone();
         target.settled_before = target.settled_before.min(target.span.start - taken);
+        target.neighbors[0].truncate(target.index.saturating_sub(taken_region));
         let found = widenings(&target, &work.output).into_iter().find_map(|(before, after)| {
             let widened = if (before, after) == (0, 0) { target.clone() } else { target.widened(before, after, &sources) };
             let text = region_draft(&draft, &widened, &work.output)?;
-            Some((widened, Some(text)))
+            Some((widened, Some(text), after))
         });
-        let entry = found.unwrap_or((target, None));
-        taken = entry.0.span.end;
-        prepared.push(entry);
+        let (widened, draft_text, after_taken) = found.unwrap_or((target, None, 0));
+        taken = widened.span.end;
+        taken_region = widened.index + 1 + after_taken;
+        prepared.push((widened, draft_text));
     }
     prepared
 }
@@ -1040,5 +1043,31 @@ mod tests {
         let prompt = build_prompt(&Question { draft: draft.as_deref(), ..question(&work) });
         assert!(prompt.contains("Lines before the conflict:\nfn run() {\n") && prompt.contains("Lines after the conflict:\n}\n"), "{prompt}");
         assert!(prompt.contains("Draft:\n    send(a, 1);\n    done();\n"), "{prompt}");
+    }
+
+    #[test]
+    fn two_conflicts_do_not_claim_the_same_zero_byte_neighbor() {
+        let output = "fn run() {\n}\n";
+        let a = "fn run() {\n    f(x, y);\n    keep();\n}\n";
+        let b = "fn run() {\n    f(\n      x2, y);\n    keep();\n}\n";
+        let c = "fn run() {\n    f(x, y2\n    );\n    keep();\n}\n";
+        let deleted = (
+            Region { hunks: vec![2..2, 2..3, 2..3], status: RegionStatus::Merge(MergeStatus::Unchanged), rows: Vec::new() },
+            RegionState { merge: RegionMerge { choice: Choice::Hunks(vec![kdiff4_protocol::Document::A]), edited: false, ai_resolved: false, output_lines: 0 }, text_len: 0 },
+        );
+        let mut first = target(output, 11..11, "    f(x, y);\n", "    f(\n", "    f(x, y2\n");
+        first.index = 1;
+        first.entries[0].0.hunks = vec![1..2, 1..2, 1..2];
+        first.neighbors = [Vec::new(), vec![deleted.clone()]];
+        first.settled_before = 11;
+        let mut second = target(output, 11..11, "    keep();\n", "    keep();\n", "    keep();\n");
+        second.index = 3;
+        second.entries[0].0.hunks = vec![2..3, 3..4, 3..4];
+        second.neighbors = [vec![deleted], Vec::new()];
+        second.settled_after = 2;
+        let work = AiResolveWork { sources: [a, b, c].map(str::to_string).to_vec(), ..work(output, vec![first, second]) };
+        let prepared = with_drafts(&work);
+        assert_eq!(prepared[0].0.entries.len(), 2);
+        assert_eq!(prepared[1].0.entries.len(), 1);
     }
 }
