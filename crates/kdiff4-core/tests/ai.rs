@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kdiff4_core::{AiService, EngineRegistry};
+use kdiff4_protocol::engine::{MergeStatus, RegionStatus};
 use kdiff4_protocol::{
     AiModel, AiState, Change, Choice, Client, Command, Document, ErrorKind, Event, HeuristicOptions, HeuristicProposal, HostMessage, MatchStage, OpenFiles, ProtocolError, RequestId, Snapshot, in_process,
 };
@@ -59,7 +60,7 @@ impl MockModel {
     }
 
     fn merging(codes: &[&str]) -> MockModel {
-        MockModel::new(codes.iter().map(|code| Some(json!({ "merged_code": code, "explanation": "" }))).collect())
+        MockModel::new(codes.iter().map(|code| Some(json!({ "changes_b": "", "changes_c": "", "merged_lines": [code] }))).collect())
     }
 
     /// Lets the server answer `count` requests, also ones it has not got yet.
@@ -247,6 +248,53 @@ fn all_conflicts_are_resolved_as_one_undo_step() {
     assert_eq!(tab.run(Command::Undo).1, Ok(()));
     let undone = tab.snapshot();
     assert_eq!((conflicts(&undone), output(&undone)), (conflicts(&opened), output(&opened)));
+    tab.close();
+}
+
+/// B removes the scope and C changes what is in it. The line-based merge settles a part of the block next to the conflict.
+const OFFSET_BLOCK: [&str; 3] = [
+    "fn update(dt: f32) {\n    if is_alive() {\n        step(dt);\n        animate(dt);\n    }\n}\n",
+    "fn update(dt: f32) {\n    if !is_alive() {\n        return;\n    }\n    step(dt);\n    animate(dt);\n}\n",
+    "fn update(dt: f32) {\n    if is_alive() {\n        step(dt * speed);\n        animate(dt);\n        regenerate(dt);\n    }\n}\n",
+];
+
+
+#[test]
+fn a_moved_block_is_merged_together_with_the_part_that_was_settled_automatically() {
+    let model = MockModel::merging(&["    if !is_alive() {\n        return;\n    }\n    step(dt * speed);\n    animate(dt);\n    regenerate(dt);\n"]);
+    let (mut tab, opened) = Tab::open("offset", &model, &OFFSET_BLOCK);
+    let found = conflicts(&opened);
+    assert_eq!(found.len(), 1);
+    model.answer(1);
+    let (events, result) = tab.run(resolve_all(&opened));
+    assert_eq!((output_edits(&events), result), (1, Ok(())));
+    let resolved = tab.snapshot();
+    assert_eq!(output(&resolved), "fn update(dt: f32) {\n    if !is_alive() {\n        return;\n    }\n    step(dt * speed);\n    animate(dt);\n    regenerate(dt);\n}\n");
+    assert!(resolved.merge.len() < opened.merge.len(), "the regions of the block are joined");
+    assert_eq!(resolved.merge.iter().filter(|state| state.ai_resolved).count(), 1);
+    assert_eq!(tab.run(Command::Undo).1, Ok(()));
+    let undone = tab.snapshot();
+    assert_eq!((undone.merge.clone(), output(&undone)), (opened.merge.clone(), output(&opened)));
+    assert_eq!(tab.run(Command::Redo).1, Ok(()));
+    let redone = tab.snapshot();
+    assert_eq!((redone.merge.clone(), output(&redone)), (resolved.merge.clone(), output(&resolved)));
+    tab.close();
+}
+
+#[test]
+fn a_neighbor_the_user_chose_is_not_merged_anew() {
+    let model = MockModel::merging(&["    if !is_alive() {\n        return;\n    }\n    {\n        step(dt * speed);\n        animate(dt);\n        regenerate(dt);\n"]);
+    let (mut tab, opened) = Tab::open("offset-chosen", &model, &OFFSET_BLOCK);
+    let conflict = conflicts(&opened)[0];
+    let settled = opened.comparison.regions.iter().position(|region| region.status == RegionStatus::Merge(MergeStatus::ChangedInB)).unwrap();
+    assert_eq!(tab.run(Command::SetChoice { base: opened.revision.clone(), region: settled, choice: Choice::Hunks(vec![Document::C]) }).1, Ok(()));
+    let chosen = tab.snapshot();
+    model.answer(1);
+    assert_eq!(tab.run(Command::ResolveConflictWithAi { base: chosen.revision.clone(), region: conflict, language: "Rust".to_string(), model: AiModel::default() }).1, Ok(()));
+    let after = tab.snapshot();
+    assert!(after.merge[conflict].ai_resolved);
+    assert_eq!(after.merge.len(), chosen.merge.len());
+    assert_eq!(after.merge[settled], chosen.merge[settled]);
     tab.close();
 }
 

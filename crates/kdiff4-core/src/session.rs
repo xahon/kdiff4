@@ -1371,12 +1371,7 @@ impl Session {
             b: self.sources.get(1).and_then(|source| source.label.clone()),
             c: self.sources.get(2).and_then(|source| source.label.clone()),
         };
-        let doc_a = self.sources.first();
-        let tree_a = if parsed::supports(language) {
-            doc_a.and_then(|source| self.parse_cache.get_or_parse(source.document.clone(), language, &source.text.text))
-        } else {
-            None
-        };
+        let is_unresolved = |index: &usize| self.merge.states()[*index].merge.is_unresolved();
         let mut targets = Vec::with_capacity(indices.len());
         for index in indices {
             let reg = &self.merge.regions()[index];
@@ -1394,25 +1389,19 @@ impl Session {
             let hunk_a = hunk_text(0);
             let hunk_b = hunk_text(1);
             let hunk_c = three_way.then(|| hunk_text(2));
-            let (context_before, context_after) = if let (Some(source), Some(a_lines), Some(hunk)) = (doc_a, lines.first(), reg.hunks.first()) {
-                let enclosing = tree_a.as_ref().and_then(|tree| {
-                    let dl = DocumentLines { text: &source.text.text, lines: &source.text.lines };
-                    heuristics::function_at_with_tree(tree, &dl, hunk.start.min(a_lines.len().saturating_sub(1))).map(|range| (range.start, range.end))
-                });
-                resolve::extract_context(a_lines, hunk.start, hunk.end, enclosing)
-            } else {
-                (String::new(), String::new())
-            };
+            let settled_from = (0..index).rev().find(is_unresolved).map_or(0, |previous| offsets[previous + 1]);
+            let settled_to = (index + 1..count).find(is_unresolved).map_or(output.text.len(), |next| offsets[next]);
             let structural_hint = resolve::analyze_structural_changes(&hunk_a, &hunk_b, hunk_c.as_deref());
             targets.push(AiConflictTarget {
                 index,
-                entry: (reg.clone(), self.merge.states()[index].clone()),
+                entries: self.merge.entries(index..index + 1),
+                neighbors: self.ai_neighbors(index),
                 hunk_a,
                 hunk_b,
                 hunk_c,
-                context_before,
-                context_after,
                 span: offsets[index]..offsets[index + 1],
+                settled_before: offsets[index] - settled_from,
+                settled_after: settled_to - offsets[index + 1],
                 structural_hint,
             });
         }
@@ -1420,59 +1409,69 @@ impl Session {
             language: language.to_string(),
             labels,
             three_way,
+            sources: lines.iter().map(|lines| lines.iter().map(|line| format!("{line}\n")).collect()).collect(),
             output: output.text.as_str().into(),
             targets,
         })
     }
 
 
-    /// Puts AI-generated texts, in the order of D, into the regions they were made for, as one undoable step. Returns the change and how many texts were left out because their region changed or was resolved in the meantime.
-    pub(crate) fn apply_ai_resolutions(&mut self, resolutions: &[AiResolution]) -> Result<(Option<Change>, usize), CoreError> {
+    /// The regions before and after region `index`, nearest first, that the AI may merge anew together with it: automatically merged ones without user work, as long as they follow each other in every document.
+    fn ai_neighbors(&self, index: usize) -> [Vec<(Region, RegionState)>; 2] {
+        let regions = self.merge.regions();
+        let is_untouched = |other: usize| {
+            let state = &self.merge.states()[other].merge;
+            !state.edited && !state.ai_resolved && state.choice != Choice::Unresolved && state.choice == merge::auto_choice(&regions[other].status)
+        };
+        let follows = |first: usize| regions[first].hunks.iter().zip(&regions[first + 1].hunks).all(|(first, second)| first.end == second.start);
+        let entries = |indices: Vec<usize>| indices.into_iter().map(|other| (regions[other].clone(), self.merge.states()[other].clone())).collect();
+        [
+            entries((0..index).rev().take_while(|&other| is_untouched(other) && follows(other)).take(resolve::MAX_WIDENING_REGIONS).collect()),
+            entries((index + 1..regions.len()).take_while(|&other| is_untouched(other) && follows(other - 1)).take(resolve::MAX_WIDENING_REGIONS).collect()),
+        ]
+    }
+
+
+    /// Puts AI-generated texts, in the order of D, into the regions they were made for, as one undoable step. A text made for several regions joins them. Returns the change and how many texts were left out because their region changed or was resolved in the meantime.
+    pub(crate) fn apply_ai_resolutions(&mut self, resolutions: &[AiResolution], engine: &dyn ComparisonEngine) -> Result<(Option<Change>, usize), CoreError> {
         let output = self.output.as_ref().ok_or(CoreError::NotAMerge)?;
         let offsets = self.merge.offsets();
         let count = self.merge.regions().len();
-        let mut found: Vec<(usize, &AiResolution)> = Vec::with_capacity(resolutions.len());
+        let mut found: Vec<(Range<usize>, &AiResolution)> = Vec::with_capacity(resolutions.len());
         for resolution in resolutions {
-            let (region, state) = &resolution.entry;
-            let from = found.last().map_or(0, |(index, _)| index + 1);
-            let unchanged = |index: &usize| {
-                self.merge.states()[*index] == *state && self.merge.regions()[*index] == *region && output.text[offsets[*index]..offsets[*index + 1]] == resolution.previous
+            let size = resolution.entries.len();
+            let from = found.last().map_or(0, |(run, _)| run.end);
+            let unchanged = |start: &usize| {
+                let is_same = |(offset, (region, state)): (usize, &(Region, RegionState))| self.merge.states()[*start + offset] == *state && self.merge.regions()[*start + offset] == *region;
+                resolution.entries.iter().enumerate().all(is_same) && output.text[offsets[*start]..offsets[*start + size]] == resolution.previous
             };
-            if let Some(index) = (from..count).find(unchanged) {
-                found.push((index, resolution));
+            if let Some(start) = (from..(count + 1).saturating_sub(size)).find(unchanged) {
+                found.push((start..start + size, resolution));
             }
         }
         let skipped = resolutions.len() - found.len();
         let (Some((first, _)), Some((last, _))) = (found.first(), found.last()) else {
             return Ok((None, skipped));
         };
-        let (first, last) = (*first, *last);
-        let before = self.merge.entries(first..last + 1);
-        let mut pending = found.into_iter().peekable();
+        let (first, end) = (first.start, last.end);
+        let before = self.merge.entries(first..end);
+        let lines = source_lines(&self.sources);
         let mut new_text = String::new();
         let mut after = Vec::with_capacity(before.len());
-        for (offset, (region, state)) in before.iter().enumerate() {
-            let index = first + offset;
-            if let Some((_, resolution)) = pending.next_if(|(target, _)| *target == index) {
-                after.push((
-                    region.clone(),
-                    RegionState {
-                        merge: RegionMerge {
-                            choice: Choice::Unresolved,
-                            edited: false,
-                            ai_resolved: true,
-                            output_lines: merge::line_count(&resolution.text),
-                        },
-                        text_len: resolution.text.len(),
-                    },
-                ));
-                new_text.push_str(&resolution.text);
-            } else {
-                after.push((region.clone(), state.clone()));
-                new_text.push_str(&output.text[offsets[index]..offsets[index + 1]]);
-            }
+        let mut next = first;
+        for (run, resolution) in found {
+            after.extend(self.merge.entries(next..run.start));
+            new_text.push_str(&output.text[offsets[next]..offsets[run.start]]);
+            let region = match resolution.entries.as_slice() {
+                [(region, _)] => region.clone(),
+                _ => merge::join(&self.merge.regions()[run.clone()], &lines, engine)?,
+            };
+            let merge = RegionMerge { choice: Choice::Unresolved, edited: false, ai_resolved: true, output_lines: merge::line_count(&resolution.text) };
+            after.push((region, RegionState { merge, text_len: resolution.text.len() }));
+            new_text.push_str(&resolution.text);
+            next = run.end;
         }
-        let change = self.apply_choice(offsets[first]..offsets[last + 1], new_text, MergeStep { at: first, before, after, explicit_final_eol: None });
+        let change = self.apply_choice(offsets[first]..offsets[end], new_text, MergeStep { at: first, before, after, explicit_final_eol: None });
         Ok((Some(change), skipped))
     }
 
@@ -3901,7 +3900,7 @@ cc
         work.targets
             .iter()
             .zip(texts)
-            .map(|(target, text)| AiResolution { entry: target.entry.clone(), previous: work.output[target.span.clone()].to_string(), text: text.to_string() })
+            .map(|(target, text)| AiResolution { entries: target.entries.clone(), previous: work.output[target.span.clone()].to_string(), text: text.to_string() })
             .collect()
     }
 
@@ -3911,7 +3910,7 @@ cc
         let mut session = two_conflicts(&dir);
         let before = session.snapshot();
         let answers = ai_answers(&session, &["h(b)\n", "k(b)\nmore\n"]);
-        let (change, skipped) = session.apply_ai_resolutions(&answers).unwrap();
+        let (change, skipped) = session.apply_ai_resolutions(&answers, &BuiltinEngine).unwrap();
         assert!(change.is_some());
         assert_eq!(skipped, 0);
         assert_consistent(&session);
@@ -3941,12 +3940,12 @@ cc
         let mut session = two_conflicts(&dir);
         let answers = ai_answers(&session, &["h(b)\n", "k(b)\n"]);
         session.set_choice(&session.revision(), 1, Choice::Hunks(vec![Document::B])).unwrap();
-        let (change, skipped) = session.apply_ai_resolutions(&answers).unwrap();
+        let (change, skipped) = session.apply_ai_resolutions(&answers, &BuiltinEngine).unwrap();
         assert!(change.is_some());
         assert_eq!(skipped, 1);
         assert_consistent(&session);
         assert_eq!(output_text(&session), "one\nf(b)\ntwo\nk(b)\nthree\n");
-        let (change, skipped) = session.apply_ai_resolutions(&answers).unwrap();
+        let (change, skipped) = session.apply_ai_resolutions(&answers, &BuiltinEngine).unwrap();
         assert!(change.is_none());
         assert_eq!(skipped, 2);
     }
@@ -3956,7 +3955,7 @@ cc
         let dir = temp_dir("ai-final-eol");
         let mut session = merge_of_texts(&dir, "one\nf(a)", "one\nf(b)", "one\nh(a)");
         let answers = ai_answers(&session, &["h(b)\n"]);
-        session.apply_ai_resolutions(&answers).unwrap();
+        session.apply_ai_resolutions(&answers, &BuiltinEngine).unwrap();
         session.save().unwrap();
         assert_eq!(fs::read_to_string(dir.join("out.txt")).unwrap(), "one\nh(b)");
     }

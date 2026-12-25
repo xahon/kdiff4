@@ -56,7 +56,7 @@ impl<'a> AiPairing<'a> {
         let user = build_prompt(self.language, left, &left_indices, right, &right_indices);
         let answer = self
             .ai
-            .chat_json(self.endpoint, SYSTEM_PROMPT, &user, "entity_alignment", pairs_schema(), self.cancel)
+            .chat_json(self.endpoint, SYSTEM_PROMPT, &[&user], "entity_alignment", pairs_schema(), self.cancel)
             .and_then(|raw| validate_pairs(&raw, left, free_left, right, free_right));
         answer.unwrap_or_else(|error| {
             log::warn!("ai align: {error}");

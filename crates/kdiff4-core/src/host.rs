@@ -337,7 +337,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             continue;
         }
         drain_char_diffs(&mut char_diff_job, &mut session);
-        if poll_ai_job(&mut ai_job, &mut session, &sender).is_err() {
+        if poll_ai_job(&registry, &mut ai_job, &mut session, &sender).is_err() {
             cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
             break;
         }
@@ -365,7 +365,7 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             },
         };
         drain_char_diffs(&mut char_diff_job, &mut session);
-        if poll_ai_job(&mut ai_job, &mut session, &sender).is_err() {
+        if poll_ai_job(&registry, &mut ai_job, &mut session, &sender).is_err() {
             cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
             break;
         }
@@ -594,7 +594,7 @@ fn spawn_ai_job(
 }
 
 
-fn poll_ai_job(ai_job: &mut Option<AiJob>, session: &mut Option<Session>, sender: &HostSender) -> Result<(), ()> {
+fn poll_ai_job(registry: &EngineRegistry, ai_job: &mut Option<AiJob>, session: &mut Option<Session>, sender: &HostSender) -> Result<(), ()> {
     let outcome = match ai_job.as_ref() {
         Some(job) => match job.done.try_recv() {
             Ok(result) => result,
@@ -611,7 +611,7 @@ fn poll_ai_job(ai_job: &mut Option<AiJob>, session: &mut Option<Session>, sender
         .and_then(|outcome| match outcome {
             AiOutcome::Resolved { requested, outcome } => {
                 let active_session = session.as_mut().ok_or(CoreError::NoSession)?;
-                let (change, skipped) = active_session.apply_ai_resolutions(&outcome.resolved)?;
+                let (change, skipped) = active_session.apply_ai_resolutions(&outcome.resolved, registry.default_engine())?;
                 if let Some(change) = change {
                     send_delta(sender, active_session.revision(), job.id.clone(), change);
                 }

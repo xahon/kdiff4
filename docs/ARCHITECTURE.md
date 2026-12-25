@@ -55,7 +55,9 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | core | `ai/sha256.rs` | the checksum of downloaded files |
 | core | `ai/server.rs` | the `llama-server` process: starting it on a free loopback port, where its model runs, stopping it, and stopping what a crashed Kdiff4 left behind |
 | core | `ai/chat.rs` | one question to the model: streaming its answer, canceling it, and turning a cut off or refused answer into an error |
-| core | `ai/resolve.rs` | resolving conflicts with AI: the prompt for a region, the summary of what each side changed, and checking and normalizing the answer |
+| core | `ai/resolve.rs` | resolving conflicts with AI: widening a conflict over the neighbors that belong to the same moved block, the prompt for a region, and checking and normalizing the answer |
+| core | `ai/draft.rs` | the draft for the AI: a word by word 3-way merge of whole documents that ignores indentation, cut to a region |
+| core | `ai/examples.rs` | the instructions and the worked examples the model gets with every conflict |
 | core | `ai/align.rs` | the AI stage of Heuristics Alignment: pairing the entities the other stages leave over |
 | core | `ai/error.rs` | the errors of local AI |
 | core | `merge.rs` | the merge state: regions with their choices, auto-resolve, building D from choices, which regions an edit touches, joining regions, which regions are differences and conflicts |
@@ -583,10 +585,18 @@ Simple and moderate conflicts often need lines that neither side has: one side r
 
 **Lifetime.** The state is unloaded, loading or loaded, and `Event::AiStatus` tells every tab about each change. Unloading stops the server and frees the memory; so does closing the window. A server that ends by itself is noticed and reported. Each running server is noted in a file its Kdiff4 keeps locked, so the next load can stop the servers that a crashed Kdiff4 left behind, and only those.
 
-**Resolving a conflict.** `ResolveConflictWithAi` and `ResolveAllConflictsWithAi` load the model if needed and ask it region by region, in the order of D. The prompt has the language, the hunks of A, B and C, the lines of A around the region (the enclosing function where it is known, at most 2500 characters on each side), and a summary of what each side changed with whitespace ignored. The summary says when a side only moved the block in or out, as happens when the scope around it was added or removed, so the logical change of the other side can be put into the block at its new indentation. The model has to answer with JSON of a fixed shape. Then the answer is checked:
+**Resolving a conflict.** `ResolveConflictWithAi` and `ResolveAllConflictsWithAi` load the model if needed and ask it region by region, in the order of D. Small models can't be relied on to find out by themselves what each side changed, so a mechanical merge prepares the answer as far as it can:
 
-- Markdown code fences around it are removed, and an answer that still holds conflict markers is refused;
-- for the languages tree-sitter parses, D with the answer may not have more syntax errors than with the hunks. If it has, the model gets one chance to repair its answer.
+- The draft (`ai/draft.rs`) is a 3-way merge of the whole documents that ignores indentation when it matches lines, merges lines both sides changed word by word, and gives the lines of one side the indentation the other side gave their surroundings. A name that one side replaced with the same new one everywhere, at least twice, is replaced in the lines the other side added as well. It finds the small edit inside a block that the other side moved into or out of a scope. The region's part of it is used only if the text of D around the region agrees with the draft; changes that contradict each other have no draft.
+- When a scope is added or removed, the line-based merge can settle a part of the moved block next to the conflict with the lines of one side. No text for the conflict alone is right then, so the conflict is widened by as few of its automatically merged neighbors as it takes for the draft to fit (at most 12 regions on each side and 80 lines of D). Regions the user chose or edited, and other conflicts, are never taken in. The result replaces all these regions with one joined region, in the same undo step.
+
+The model gets instructions, three worked examples (`ai/examples.rs`), and the question: the language, the lines of D around the region, the hunks of A, B and C, and the draft, or without one a summary of what each side changed with whitespace ignored. The model has to answer with JSON of a fixed shape. Then the answer is checked:
+
+- Markdown code fences and repeated lines from around the region are removed, the indentation is taken from the draft and the hunks, and an answer that still holds conflict markers is refused;
+- for the languages tree-sitter parses, D with the answer may not have more syntax errors than with the hunks;
+- the answer may not be one side only, miss a name or number that a side added, lose a line that both sides keep or that the draft took from one side, keep a line or a name of A that a side replaced and the draft doesn't have, or have two lines that give the same part of A different values.
+
+If one of the last two checks fails, the model is told what is wrong and gets one more chance. If that fails as well, the draft is the result when it adds no syntax errors. Contradicting changes, such as two different values for one number, usually have no result, and the user has to choose.
 
 A region without a usable answer stays unresolved and is reported, and the others keep their results.
 

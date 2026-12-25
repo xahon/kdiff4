@@ -18,12 +18,12 @@ const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const TOO_LARGE: &str = "this is too large for the local AI model";
 
 
-pub(super) fn request_body(system: &str, user: &str, schema_name: &str, schema: Value) -> Value {
+/// `turns` are questions and answers in turn, ending with the question to answer.
+pub(super) fn request_body(system: &str, turns: &[&str], schema_name: &str, schema: Value) -> Value {
+    let mut messages = vec![json!({ "role": "system", "content": system })];
+    messages.extend(turns.iter().enumerate().map(|(index, turn)| json!({ "role": if index % 2 == 0 { "user" } else { "assistant" }, "content": turn })));
     json!({
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
+        "messages": messages,
         "temperature": 0.0,
         "seed": 42,
         "max_tokens": MAX_ANSWER_TOKENS,

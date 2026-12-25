@@ -1,7 +1,9 @@
 pub mod align;
 mod chat;
 mod download;
+mod draft;
 mod error;
+mod examples;
 pub mod resolve;
 mod runtime;
 mod server;
@@ -241,7 +243,7 @@ impl AiService {
         &self,
         endpoint: &str,
         system: &str,
-        user: &str,
+        turns: &[&str],
         schema_name: &str,
         schema: Value,
         cancel: &AtomicBool,
@@ -250,7 +252,7 @@ impl AiService {
         if cancel.load(Ordering::Acquire) {
             return Err(AiError::Canceled);
         }
-        chat::ask(format!("{base}/v1/chat/completions"), chat::request_body(system, user, schema_name, schema), cancel)
+        chat::ask(format!("{base}/v1/chat/completions"), chat::request_body(system, turns, schema_name, schema), cancel)
     }
 }
 
