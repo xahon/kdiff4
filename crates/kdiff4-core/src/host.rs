@@ -293,7 +293,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 if let Some(job) = active.take() {
                     job.cancel_and_join();
                 }
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                 break;
             }
             match job.done.recv_timeout(WORKER_POLL_INTERVAL) {
@@ -305,7 +304,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                     session = output.session;
                     log_result(&job.id, &output.result);
                     if sender.send(HostMessage::Response(Response { id: job.id, result: output.result })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                         break;
                     }
                     if char_diff_job.is_none() {
@@ -329,7 +327,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                         message: "comparison worker stopped unexpectedly".to_string(),
                     });
                     if sender.send(HostMessage::Response(Response { id: job.id, result })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                         break;
                     }
                 }
@@ -338,7 +335,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
         }
         drain_char_diffs(&mut char_diff_job, &mut session);
         if poll_ai_job(&registry, &mut ai_job, &mut session, &sender).is_err() {
-            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
             break;
         }
         let request = match queued.pop_front() {
@@ -347,7 +343,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(TransportError::Disconnected) => {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                     break;
                 }
             },
@@ -355,7 +350,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 Ok(Some(request)) => request,
                 Ok(None) => continue,
                 Err(TransportError::Disconnected) => {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                     break;
                 }
             },
@@ -366,7 +360,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
         };
         drain_char_diffs(&mut char_diff_job, &mut session);
         if poll_ai_job(&registry, &mut ai_job, &mut session, &sender).is_err() {
-            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
             break;
         }
         log::debug!("host: request {:?}", request.id);
@@ -374,7 +367,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             if let Some(job) = ai_job.take() {
                 log::debug!("host: cancel AI worker");
                 if job.cancel_and_respond(&sender).is_err() {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                     break;
                 }
             }
@@ -383,7 +375,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 job.cancel_and_join();
             }
             if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                 break;
             }
             continue;
@@ -391,7 +382,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
         if let Some(result) = control_ai(&ai, &request.command, &sender) {
             log_result(&request.id, &result);
             if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                 break;
             }
             continue;
@@ -404,7 +394,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 });
                 log_result(&request.id, &result);
                 if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                     break;
                 }
                 continue;
@@ -420,7 +409,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             match prepared {
                 Ok(AiWork::Resolve(work)) if work.targets.is_empty() => {
                     if sender.send(HostMessage::Response(Response { id: request.id, result: Ok(()) })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                         break;
                     }
                 }
@@ -429,7 +417,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                     Err(error) => {
                         log_result(&request.id, &Err(error.clone()));
                         if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
-                            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                             break;
                         }
                     }
@@ -437,7 +424,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                 Err(error) => {
                     log_result(&request.id, &Err(error.clone()));
                     if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                         break;
                     }
                 }
@@ -459,7 +445,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
             log_result(&request.id, &result);
             if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                 break;
             }
             if restart_char_diffs
@@ -486,7 +471,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
             if let Err(error) = result {
                 log_result(&request.id, &Err(error.clone()));
                 if sender.send(HostMessage::Response(Response { id: request.id, result: Err(error) })).is_err() {
-                    cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                     break;
                 }
             }
@@ -534,7 +518,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
                         message: format!("cannot start worker thread: {error}"),
                     });
                     if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-                        cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
                         break;
                     }
                 }
@@ -544,7 +527,6 @@ fn run_host_loop(endpoint: HostEndpoint, registry: EngineRegistry, ai: AiService
         let result = handle_inline(&sender, &registry, &mut session, request.id.clone(), request.command);
         log_result(&request.id, &result);
         if sender.send(HostMessage::Response(Response { id: request.id, result })).is_err() {
-            cancel_background_jobs(&mut char_diff_job, &mut analysis_job, &mut ai_job, &sender);
             break;
         }
     }
