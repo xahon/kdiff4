@@ -3323,14 +3323,10 @@ Shortcut: {}", link.display()),
 
 
     fn select_ai_model(&mut self, model: AiModel) {
-        if self.config.view.ai_model == model {
+        if self.config.view.ai_model == model && self.view().ai_model == model {
             return;
         }
-        self.config.view.ai_model = model;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.ai_model = model;
-        }
-        self.save_config(false);
+        self.change_view(|view| view.ai_model = model);
         if matches!(self.ai_status.state, AiState::Loading { .. } | AiState::Loaded { .. }) {
             self.send(Command::LoadAi { model, download: false }, Pending::AiControl);
         }
@@ -7443,6 +7439,19 @@ mod tests {
 
     fn ai_loaded(model: AiModel) -> AiStatus {
         AiStatus { state: AiState::Loaded { model, device: Some(AiDevice::Gpu) }, error: None }
+    }
+
+    #[test]
+    fn a_model_picked_while_the_settings_dialog_is_open_stays_after_it_closes() {
+        for action in [SettingsAction::Ok, SettingsAction::Cancel] {
+            let (mut app, _host, ctx) = app_with_session();
+            app.open_settings(&ctx);
+            app.select_ai_model(AiModel::Qwen14B);
+            assert_eq!(app.settings.as_ref().unwrap().draft().ai_model, AiModel::Qwen14B);
+            app.close_settings(&ctx, action);
+            assert_eq!(app.config.view.ai_model, AiModel::Qwen14B);
+            assert_eq!(app.view().ai_model, AiModel::Qwen14B);
+        }
     }
 
     #[test]
