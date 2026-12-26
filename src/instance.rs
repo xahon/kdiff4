@@ -42,7 +42,7 @@ const CALLER_PREFIX: &str = "caller-";
 pub type Waker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Invocation {
     document: LaunchFiles,
     /// True when the launcher exits as soon as the window accepts the request, instead of waiting for a tab to close.
@@ -387,7 +387,7 @@ fn read_wire_response(stream: &mut IpcStream) -> io::Result<WireResponse> {
 
 
 /// Serde's OS strings preserve paths that contain invalid Unicode.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LaunchOpenFiles {
     a: OsString,
     b: OsString,
@@ -441,7 +441,7 @@ fn absolute(path: PathBuf) -> io::Result<OsString> {
 
 
 /// Serde's OS strings preserve paths that contain invalid Unicode.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum LaunchFiles {
     Open(LaunchOpenFiles),
     OpenMany(Vec<LaunchOpenFiles>),
@@ -610,7 +610,6 @@ where
     let document = LaunchFiles::new(launch).context("cannot resolve launch paths")?;
     let watch_caller = !dispatched;
     let request = Invocation { document, dispatched };
-    let mut json: Option<Vec<u8>> = None;
     let cache = dirs::cache_dir().context("no per-user cache directory for the running window")?;
     let root = cache.join("kdiff4").join("instance-v2");
     private_dir(&root).context("cannot create the window directory")?;
@@ -619,11 +618,7 @@ where
         gate.lock().context("cannot acquire the window election lock")?;
         let (window, pending, guard) = match current_window(&root).context("cannot find the running window")? {
             Some(window) => {
-                let bytes = match &json {
-                    Some(bytes) => bytes.as_slice(),
-                    None => json.insert(serde_json::to_vec(&request).context("cannot encode launch request")?).as_slice(),
-                };
-                match PendingRequest::submit_live(&window, bytes, watch_caller) {
+                match PendingRequest::submit_live(&window, &request, watch_caller) {
                     Ok(pending) => (window, pending, None),
                     Err(error) if is_window_gone(&error) && !live(&window)? => continue,
                     Err(error) => return Err(error).context("cannot send files to the window"),
@@ -680,11 +675,7 @@ where
                         }
                     }
                 }
-                let bytes = match &json {
-                    Some(bytes) => bytes.as_slice(),
-                    None => json.insert(serde_json::to_vec(&request).context("cannot encode launch request")?).as_slice(),
-                };
-                let (window, pending, guard) = start_window(&root, bytes, watch_caller).context("cannot start the Kdiff4 window")?;
+                let (window, pending, guard) = start_window(&root, &request, watch_caller).context("cannot start the Kdiff4 window")?;
                 (window, pending, Some(guard))
             }
         };
@@ -762,6 +753,14 @@ fn caller_lock_path(window: &Path, request_id: &str) -> PathBuf {
 }
 
 
+/// Locks the caller file of a request, for as long as the returned file is open.
+fn hold_caller_lock(window: &Path, request_id: &str) -> io::Result<File> {
+    let file = lock_file(&caller_lock_path(window, request_id))?;
+    file.lock()?;
+    Ok(file)
+}
+
+
 fn caller_alive(window: &Path, request_id: &str) -> io::Result<bool> {
     file_locked(&caller_lock_path(window, request_id))
 }
@@ -806,12 +805,12 @@ fn detach_child(command: &mut process::Command) {
 }
 
 
-fn start_window(root: &Path, json: &[u8], watch_caller: bool) -> anyhow::Result<(PathBuf, PendingRequest, interrupt::ChildGuard)> {
+fn start_window(root: &Path, invocation: &Invocation, watch_caller: bool) -> anyhow::Result<(PathBuf, PendingRequest, interrupt::ChildGuard)> {
     let name = unique_name("window");
     let window = root.join(&name);
     private_dir(&window)?;
     let started: anyhow::Result<_> = (|| {
-        let pending = PendingRequest::publish_startup(&window, json, watch_caller)?;
+        let pending = PendingRequest::publish_startup(&window, invocation, watch_caller)?;
         let mut command = process::Command::new(std::env::current_exe()?);
         command.env(SERVER_ENV, &window).env_remove(RESTORE_TABS_ENV).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         detach_child(&mut command);
@@ -883,16 +882,9 @@ struct PendingRequest {
 
 impl PendingRequest {
     /// Connects to an already-running window over IPC and sends the invocation immediately.
-    fn submit_live(window: &Path, json: &[u8], watch_caller: bool) -> io::Result<Self> {
-        let invocation: Invocation = serde_json::from_slice(json).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    fn submit_live(window: &Path, invocation: &Invocation, watch_caller: bool) -> io::Result<Self> {
         let request_id = unique_name("open");
-        let caller = if watch_caller {
-            let file = lock_file(&caller_lock_path(window, &request_id))?;
-            file.lock()?;
-            Some(file)
-        } else {
-            None
-        };
+        let caller = if watch_caller { Some(hold_caller_lock(window, &request_id)?) } else { None };
         let mut pending = Self {
             window: window.to_path_buf(),
             request_id: request_id.clone(),
@@ -903,25 +895,18 @@ impl PendingRequest {
         let Some((mut stream, generation)) = connect_live_endpoint(window, None)? else {
             return Err(io::Error::new(ErrorKind::NotFound, "window is no longer live"));
         };
-        write_json_line(&mut stream, &WireRequest::Submit { request_id, invocation })?;
+        write_json_line(&mut stream, &WireRequest::Submit { request_id, invocation: invocation.clone() })?;
         pending.connection = Some((stream, generation));
         Ok(pending)
     }
 
     /// Writes `startup.json` before spawning a brand-new window so `Server::start` queues the tab synchronously before the GUI draws its first frame.
-    fn publish_startup(window: &Path, json: &[u8], watch_caller: bool) -> io::Result<Self> {
-        let invocation: Invocation = serde_json::from_slice(json).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    fn publish_startup(window: &Path, invocation: &Invocation, watch_caller: bool) -> io::Result<Self> {
         let request_id = unique_name("open");
-        let caller = if watch_caller {
-            let file = lock_file(&caller_lock_path(window, &request_id))?;
-            file.lock()?;
-            Some(file)
-        } else {
-            None
-        };
+        let caller = if watch_caller { Some(hold_caller_lock(window, &request_id)?) } else { None };
         let payload = StartupInvocation {
             request_id: request_id.clone(),
-            invocation,
+            invocation: invocation.clone(),
         };
         let encoded = serde_json::to_vec(&payload).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
         let writing = window.join("startup.writing");
@@ -1133,13 +1118,7 @@ impl Server {
         }
         let lock = lock_file(&window.join(LIVE))?;
         lock.lock()?;
-        let caller = if watch_caller {
-            let file = lock_file(&caller_lock_path(&window, &request_id))?;
-            file.lock()?;
-            Some(file)
-        } else {
-            None
-        };
+        let caller = if watch_caller { Some(hold_caller_lock(&window, &request_id)?) } else { None };
         let (incoming, requests) = mpsc::channel();
         let waker: Waker = Arc::default();
         let (events_tx, events_rx) = mpsc::channel();
@@ -1815,8 +1794,8 @@ mod tests {
         fs::write(root.0.join("current"), name).unwrap();
         assert_eq!(current_window(&root.0).unwrap(), Some(window.clone()));
 
-        let first = PendingRequest::submit_live(&window, &serde_json::to_vec(&merge_request("first.txt")).unwrap(), true).unwrap();
-        let second = PendingRequest::submit_live(&window, &serde_json::to_vec(&merge_request("second.txt")).unwrap(), true).unwrap();
+        let first = PendingRequest::submit_live(&window, &merge_request("first.txt"), true).unwrap();
+        let second = PendingRequest::submit_live(&window, &merge_request("second.txt"), true).unwrap();
         for _ in 0..2 {
             let OpenRequest { document, completion } = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
             let OpenDocument::Open(files) = document else { panic!("expected merge request") };
@@ -1834,7 +1813,7 @@ mod tests {
     fn startup_request_is_ready_before_the_gui_draws() {
         let window = TestDirectory::new();
         let launch = merge_request("first.txt");
-        let pending = PendingRequest::publish_startup(&window.0, &serde_json::to_vec(&launch).unwrap(), true).unwrap();
+        let pending = PendingRequest::publish_startup(&window.0, &launch, true).unwrap();
         let (server, incoming, _) = start_server(&window.0);
         let request = expect_request(incoming.try_recv().unwrap());
         assert_eq!(request.document, launch.document.document());
@@ -1852,7 +1831,7 @@ mod tests {
             document: LaunchFiles::new(OpenDocument::OpenDialog).unwrap(),
             dispatched: true,
         };
-        let pending = PendingRequest::submit_live(&window.0, &serde_json::to_vec(&launch).unwrap(), false).unwrap();
+        let pending = PendingRequest::submit_live(&window.0, &launch, false).unwrap();
         let request = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
         assert_eq!(request.document, OpenDocument::OpenDialog);
         let OpenCompletion::Dispatched { result } = request.completion else { panic!("expected a dispatch result") };
@@ -1865,7 +1844,7 @@ mod tests {
     fn a_request_left_unclaimed_by_a_closed_window_can_be_retried() {
         let window = TestDirectory::new();
         let launch = merge_request("unclaimed.txt");
-        let pending = PendingRequest::publish_startup(&window.0, &serde_json::to_vec(&launch).unwrap(), true).unwrap();
+        let pending = PendingRequest::publish_startup(&window.0, &launch, true).unwrap();
         assert_eq!(pending.wait(&window.0).unwrap(), None);
     }
 
@@ -1876,7 +1855,7 @@ mod tests {
         let woke = Arc::new(AtomicBool::new(false));
         let woke_flag = woke.clone();
         let _ = waker.set(Box::new(move || woke_flag.store(true, Ordering::Release)));
-        let pending = PendingRequest::submit_live(&window.0, &serde_json::to_vec(&merge_request("canceled.txt")).unwrap(), true).unwrap();
+        let pending = PendingRequest::submit_live(&window.0, &merge_request("canceled.txt"), true).unwrap();
         let request_id = pending.request_id.clone();
         let OpenRequest { completion, .. } = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
         let OpenCompletion::TabClosed { result: _result, canceled, .. } = completion else { panic!("expected a tab result") };
@@ -1904,7 +1883,7 @@ mod tests {
     #[test]
     fn an_abandoned_unclaimed_request_is_discarded_without_opening_a_tab() {
         let window = TestDirectory::new();
-        let mut pending = PendingRequest::publish_startup(&window.0, &serde_json::to_vec(&merge_request("abandoned.txt")).unwrap(), true).unwrap();
+        let mut pending = PendingRequest::publish_startup(&window.0, &merge_request("abandoned.txt"), true).unwrap();
         let caller_path = caller_lock_path(&window.0, &pending.request_id);
         drop(pending.caller.take());
         let (_server, incoming, _) = start_server(&window.0);
@@ -1988,7 +1967,7 @@ mod tests {
         let window = TestDirectory::new();
         let (mut server1, incoming1, _) = start_server(&window.0);
 
-        let pending = PendingRequest::submit_live(&window.0, &serde_json::to_vec(&merge_request("handoff-out.txt")).unwrap(), true).unwrap();
+        let pending = PendingRequest::submit_live(&window.0, &merge_request("handoff-out.txt"), true).unwrap();
         let OpenRequest { document, completion } = expect_request(incoming1.recv_timeout(Duration::from_secs(5)).unwrap());
         let OpenDocument::Open(cli_files) = document else { panic!("expected merge request") };
         let OpenCompletion::TabClosed { request_id, result: cli_tx, .. } = completion else { panic!("expected TabClosed") };
@@ -2105,7 +2084,7 @@ mod tests {
         let caller = lock_file(&caller_path).unwrap();
         caller.lock().unwrap();
 
-        let unread = PendingRequest::publish_startup(&window.0, &serde_json::to_vec(&merge_request("unread.txt")).unwrap(), true).unwrap();
+        let unread = PendingRequest::publish_startup(&window.0, &merge_request("unread.txt"), true).unwrap();
         let stored = StoredHandoff {
             tabs: vec![StoredHandoffTab {
                 document: StoredHandoffDocument::Open(LaunchOpenFiles::from_open_files(OpenFiles {
@@ -2172,7 +2151,7 @@ mod tests {
         };
         assert_eq!(got_id, first_id);
 
-        let second = PendingRequest::submit_live(&window, &serde_json::to_vec(&merge_request("ipc-second.txt")).unwrap(), true).unwrap();
+        let second = PendingRequest::submit_live(&window, &merge_request("ipc-second.txt"), true).unwrap();
         let second_req = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
         let OpenCompletion::TabClosed { result: second_tx, .. } = second_req.completion else {
             panic!("expected TabClosed for IPC request");
@@ -2251,7 +2230,7 @@ mod tests {
         let endpoint = read_endpoint(&dir).unwrap().unwrap();
         assert!(matches!(endpoint.kind, EndpointKind::Unix(_)), "expected Unix domain socket in short dir");
 
-        let pending = PendingRequest::submit_live(&dir, &serde_json::to_vec(&merge_request("unix.txt")).unwrap(), true).unwrap();
+        let pending = PendingRequest::submit_live(&dir, &merge_request("unix.txt"), true).unwrap();
         let OpenRequest { completion, .. } = expect_request(incoming.recv_timeout(Duration::from_secs(5)).unwrap());
         let OpenCompletion::TabClosed { result, .. } = completion else { panic!("expected TabClosed") };
         result.send(true).unwrap();
