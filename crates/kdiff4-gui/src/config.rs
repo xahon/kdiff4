@@ -465,8 +465,7 @@ pub fn save(path: &Path, config: &GuiConfig) -> Result<(), ConfigError> {
     let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
     temp_name.push(".tmp");
     let temp_path = path.with_file_name(temp_name);
-    std::fs::write(&temp_path, text).map_err(write_error)?;
-    if let Err(source) = std::fs::rename(&temp_path, path) {
+    if let Err(source) = std::fs::write(&temp_path, text).and_then(|()| std::fs::rename(&temp_path, path)) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(write_error(source));
     }
@@ -720,6 +719,16 @@ last_dir = \"x\"
         config.recent.last_dir = Some(PathBuf::from("new"));
         save(&path, &config).unwrap();
         assert_eq!(load(&path).unwrap().recent.last_dir, Some(PathBuf::from("new")));
+    }
+
+    #[test]
+    fn failed_save_leaves_no_temp_file() {
+        let dir = temp_dir("failed-save");
+        let path = dir.join("gui.toml");
+        fs::create_dir_all(path.join("occupied")).unwrap();
+        assert!(matches!(save(&path, &GuiConfig::default()), Err(ConfigError::Write { .. })));
+        assert!(path.join("occupied").exists());
+        assert!(!dir.join("gui.toml.tmp").exists());
     }
 
     #[test]
