@@ -181,6 +181,44 @@ impl TabCompletion {
 }
 
 
+/// What the engine was asked for one kind of analysis of a tab's documents: fold ranges, syntax highlights or sticky header scopes.
+#[derive(Debug, Default)]
+struct DocumentAnalysis {
+    /// The request in flight; one at a time.
+    request: Option<RequestId>,
+    /// The language the session was last asked for; `None` asks again for every document.
+    language: Option<String>,
+    /// D changed since it was last asked for.
+    output_stale: bool,
+}
+
+
+impl DocumentAnalysis {
+    /// The documents to ask for now, noted as asked: every one when the session or its language is new, D after it changed. `None` while a request is in flight or nothing changed.
+    fn take_documents(&mut self, language: &str) -> Option<Vec<Document>> {
+        if self.request.is_some() {
+            return None;
+        }
+        let documents = if self.language.as_deref() != Some(language) {
+            Document::ALL.to_vec()
+        } else if self.output_stale {
+            vec![Document::D]
+        } else {
+            return None;
+        };
+        self.language = Some(language.to_string());
+        self.output_stale = false;
+        Some(documents)
+    }
+
+    fn answered(&mut self, cause: Option<&RequestId>) {
+        if cause.is_some() && cause == self.request.as_ref() {
+            self.request = None;
+        }
+    }
+}
+
+
 struct DocumentTab {
     id: usize,
     completion: Option<TabCompletion>,
@@ -206,24 +244,9 @@ struct DocumentTab {
     eol_prompt: Option<PendingSave>,
     /// The Heuristics Alignment window, while it is open.
     heuristics: Option<HeuristicsDialog>,
-    /// The request for fold ranges in flight; one at a time.
-    fold_request: Option<RequestId>,
-    /// The language the fold ranges of the session were asked for; `None` asks again for every document.
-    folds_language: Option<String>,
-    /// D changed since its fold ranges were asked for.
-    output_folds_stale: bool,
-    /// The request for syntax highlights in flight; one at a time.
-    syntax_request: Option<RequestId>,
-    /// The language the syntax highlights of the session were asked for; `None` asks again for every document.
-    syntax_language: Option<String>,
-    /// D changed since its syntax highlights were asked for.
-    output_syntax_stale: bool,
-    /// The request for sticky header scopes in flight; one at a time.
-    scope_request: Option<RequestId>,
-    /// The language the sticky header scopes of the session were asked for; `None` asks again for every document.
-    scopes_language: Option<String>,
-    /// D changed since its sticky header scopes were asked for.
-    output_scopes_stale: bool,
+    folds: DocumentAnalysis,
+    syntax: DocumentAnalysis,
+    scopes: DocumentAnalysis,
     /// Latest progress event for a running host job on this tab.
     active_job: Option<JobProgress>,
     /// Start times of in-flight long host jobs, so slow jobs without progress yet still show a cancelable indicator.
@@ -367,15 +390,9 @@ impl DocumentTab {
             inset_prompt: None,
             eol_prompt: None,
             heuristics: None,
-            fold_request: None,
-            folds_language: None,
-            output_folds_stale: false,
-            syntax_request: None,
-            syntax_language: None,
-            output_syntax_stale: false,
-            scope_request: None,
-            scopes_language: None,
-            output_scopes_stale: false,
+            folds: DocumentAnalysis::default(),
+            syntax: DocumentAnalysis::default(),
+            scopes: DocumentAnalysis::default(),
             active_job: None,
             job_started: HashMap::new(),
             canceling_job: false,
@@ -1665,9 +1682,9 @@ Shortcut: {}", link.display()),
                 self.tab.language.follow(&mirror);
                 self.tab.mirror = Some(mirror);
                 self.tab.detected_indentation.set(None);
-                self.tab.folds_language = None;
-                self.tab.syntax_language = None;
-                self.tab.scopes_language = None;
+                self.tab.folds.language = None;
+                self.tab.syntax.language = None;
+                self.tab.scopes.language = None;
                 self.tab.panes.void_row = None;
                 if opening && let Some(region) = initial_region {
                     self.jump_to(region);
@@ -1701,9 +1718,9 @@ Shortcut: {}", link.display()),
                         self.request_resync();
                     }
                     DeltaOutcome::Applied => {
-                        self.tab.output_folds_stale |= edits_output;
-                        self.tab.output_syntax_stale |= edits_output;
-                        self.tab.output_scopes_stale |= edits_output;
+                        self.tab.folds.output_stale |= edits_output;
+                        self.tab.syntax.output_stale |= edits_output;
+                        self.tab.scopes.output_stale |= edits_output;
                         if edits_output {
                             self.tab.detected_indentation.set(None);
                         }
@@ -1772,27 +1789,21 @@ Shortcut: {}", link.display()),
                 }
             }
             HostMessage::Event(Event::FoldRanges(found)) => {
-                if found.cause.is_some() && found.cause == self.tab.fold_request {
-                    self.tab.fold_request = None;
-                }
+                self.tab.folds.answered(found.cause.as_ref());
                 if let Some(mirror) = self.tab.mirror.as_mut() {
-                    self.tab.output_folds_stale |= mirror.set_fold_ranges(found);
+                    self.tab.folds.output_stale |= mirror.set_fold_ranges(found);
                 }
             }
             HostMessage::Event(Event::SyntaxHighlights(found)) => {
-                if found.cause.is_some() && found.cause == self.tab.syntax_request {
-                    self.tab.syntax_request = None;
-                }
+                self.tab.syntax.answered(found.cause.as_ref());
                 if let Some(mirror) = self.tab.mirror.as_mut() {
-                    self.tab.output_syntax_stale |= mirror.set_syntax_highlights(found);
+                    self.tab.syntax.output_stale |= mirror.set_syntax_highlights(found);
                 }
             }
             HostMessage::Event(Event::Scopes(found)) => {
-                if found.cause.is_some() && found.cause == self.tab.scope_request {
-                    self.tab.scope_request = None;
-                }
+                self.tab.scopes.answered(found.cause.as_ref());
                 if let Some(mirror) = self.tab.mirror.as_mut() {
-                    self.tab.output_scopes_stale |= mirror.set_scopes(found);
+                    self.tab.scopes.output_stale |= mirror.set_scopes(found);
                 }
             }
             HostMessage::Event(Event::Progress(progress)) => {
@@ -1817,60 +1828,34 @@ Shortcut: {}", link.display()),
     }
 
 
-    /// Asks for the fold ranges of every document when the session or its language is new, and for those of D after it changed. One request is in flight at a time.
     fn request_fold_ranges(&mut self) {
-        if self.tab.mirror.is_none() || self.tab.fold_request.is_some() || self.tab.engine_stopped {
-            return;
-        }
-        let language = self.tab.language.current().name().to_string();
-        let documents = if self.tab.folds_language.as_deref() != Some(language.as_str()) {
-            Document::ALL.to_vec()
-        } else if self.tab.output_folds_stale {
-            vec![Document::D]
-        } else {
-            return;
-        };
-        self.tab.folds_language = Some(language.clone());
-        self.tab.output_folds_stale = false;
-        self.tab.fold_request = self.send(Command::FindFoldRanges { language, documents }, Pending::FoldRanges);
+        self.request_analysis(|tab| &mut tab.folds, |language, documents| Command::FindFoldRanges { language, documents }, Pending::FoldRanges);
     }
 
 
-    /// Asks for the syntax highlights of every document when highlighting is on and the session or its language is new, and for those of D after it changed. One request is in flight at a time.
     fn request_syntax_highlights(&mut self) {
-        if !self.view().syntax_highlighting || self.tab.mirror.is_none() || self.tab.syntax_request.is_some() || self.tab.engine_stopped {
-            return;
+        if self.view().syntax_highlighting {
+            self.request_analysis(|tab| &mut tab.syntax, |language, documents| Command::FindSyntaxHighlights { language, documents }, Pending::SyntaxHighlights);
         }
-        let language = self.tab.language.current().name().to_string();
-        let documents = if self.tab.syntax_language.as_deref() != Some(language.as_str()) {
-            Document::ALL.to_vec()
-        } else if self.tab.output_syntax_stale {
-            vec![Document::D]
-        } else {
-            return;
-        };
-        self.tab.syntax_language = Some(language.clone());
-        self.tab.output_syntax_stale = false;
-        self.tab.syntax_request = self.send(Command::FindSyntaxHighlights { language, documents }, Pending::SyntaxHighlights);
     }
 
 
-    /// Asks for the sticky header scopes of every document when sticky headers are on and the session or its language is new, and for those of D after it changed. One request is in flight at a time.
     fn request_scopes(&mut self) {
-        if !self.view().show_sticky_headers || self.tab.mirror.is_none() || self.tab.scope_request.is_some() || self.tab.engine_stopped {
+        if self.view().show_sticky_headers {
+            self.request_analysis(|tab| &mut tab.scopes, |language, documents| Command::FindScopes { language, documents }, Pending::Scopes);
+        }
+    }
+
+
+    /// Asks for one kind of analysis of the documents that need it.
+    fn request_analysis(&mut self, analysis: fn(&mut DocumentTab) -> &mut DocumentAnalysis, command: fn(String, Vec<Document>) -> Command, kind: Pending) {
+        if self.tab.mirror.is_none() || self.tab.engine_stopped {
             return;
         }
         let language = self.tab.language.current().name().to_string();
-        let documents = if self.tab.scopes_language.as_deref() != Some(language.as_str()) {
-            Document::ALL.to_vec()
-        } else if self.tab.output_scopes_stale {
-            vec![Document::D]
-        } else {
-            return;
-        };
-        self.tab.scopes_language = Some(language.clone());
-        self.tab.output_scopes_stale = false;
-        self.tab.scope_request = self.send(Command::FindScopes { language, documents }, Pending::Scopes);
+        let Some(documents) = analysis(&mut self.tab).take_documents(&language) else { return };
+        let request = self.send(command(language, documents), kind);
+        analysis(&mut self.tab).request = request;
     }
 
 
@@ -2083,15 +2068,15 @@ Shortcut: {}", link.display()),
                     self.report_info("Canceled");
                 }
                 Pending::FoldRanges => {
-                    self.tab.fold_request = None;
+                    self.tab.folds.request = None;
                     log::debug!("fold ranges canceled");
                 }
                 Pending::SyntaxHighlights => {
-                    self.tab.syntax_request = None;
+                    self.tab.syntax.request = None;
                     log::debug!("syntax highlights canceled");
                 }
                 Pending::Scopes => {
-                    self.tab.scope_request = None;
+                    self.tab.scopes.request = None;
                     log::debug!("scopes canceled");
                 }
                 Pending::HeuristicPropose => match self.tab.heuristics.as_mut() {
@@ -2111,15 +2096,15 @@ Shortcut: {}", link.display()),
                 self.tab.error = Some(error.message);
             }
             Pending::FoldRanges => {
-                self.tab.fold_request = None;
+                self.tab.folds.request = None;
                 log::warn!("cannot find the fold ranges: {}", error.message);
             }
             Pending::SyntaxHighlights => {
-                self.tab.syntax_request = None;
+                self.tab.syntax.request = None;
                 log::warn!("cannot find syntax highlights: {}", error.message);
             }
             Pending::Scopes => {
-                self.tab.scope_request = None;
+                self.tab.scopes.request = None;
                 log::warn!("cannot find sticky header scopes: {}", error.message);
             }
             Pending::Edit => {
@@ -7892,14 +7877,14 @@ mod tests {
         app.request_fold_ranges();
         app.request_fold_ranges();
         let found = kdiff4_protocol::FoldRanges {
-            cause: app.tab.fold_request.clone(),
+            cause: app.tab.folds.request.clone(),
             revision: app.tab.mirror.as_ref().unwrap().revision(),
             documents: vec![(Document::A, vec![0..2])],
         };
         app.handle_message(&ctx, HostMessage::Event(Event::FoldRanges(found)));
         assert_eq!(app.tab.mirror.as_ref().unwrap().folds(Document::A).range_at(0), Some(0..2));
         app.request_fold_ranges();
-        app.tab.output_folds_stale = true;
+        app.tab.folds.output_stale = true;
         app.request_fold_ranges();
         let all = Command::FindFoldRanges {
             language: language.clone(),
@@ -7921,13 +7906,13 @@ mod tests {
             lines: vec![vec![kdiff4_protocol::SyntaxSpan { range: 0..2, kind: kdiff4_protocol::SyntaxKind::Keyword }]],
         };
         let found = kdiff4_protocol::SyntaxHighlights {
-            cause: app.tab.syntax_request.clone(),
+            cause: app.tab.syntax.request.clone(),
             revision: app.tab.mirror.as_ref().unwrap().revision(),
             documents: vec![(Document::A, spans.clone())],
         };
         app.handle_message(&ctx, HostMessage::Event(Event::SyntaxHighlights(found)));
         assert_eq!(app.tab.mirror.as_ref().unwrap().syntax_spans(Document::A), &spans);
-        app.tab.output_syntax_stale = true;
+        app.tab.syntax.output_stale = true;
         app.run_command(&ctx, UiCommand::ToggleSyntaxHighlighting);
         assert_eq!(app.command_state(UiCommand::ToggleSyntaxHighlighting).checked, Some(false));
         app.request_syntax_highlights();
@@ -7950,13 +7935,13 @@ mod tests {
         app.request_scopes();
         app.request_scopes();
         let found = kdiff4_protocol::Scopes {
-            cause: app.tab.scope_request.clone(),
+            cause: app.tab.scopes.request.clone(),
             revision: app.tab.mirror.as_ref().unwrap().revision(),
             documents: vec![(Document::A, vec![0..2])],
         };
         app.handle_message(&ctx, HostMessage::Event(Event::Scopes(found)));
         assert_eq!(app.tab.mirror.as_ref().unwrap().scopes(Document::A).ranges(), [0..2]);
-        app.tab.output_scopes_stale = true;
+        app.tab.scopes.output_stale = true;
         app.run_command(&ctx, UiCommand::ToggleStickyHeaders);
         assert_eq!(app.command_state(UiCommand::ToggleStickyHeaders).checked, Some(false));
         app.request_scopes();
