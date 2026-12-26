@@ -455,17 +455,19 @@ pub fn open_command(path: &Path) -> std::process::Command {
     command
 }
 
-/// Writes atomically: a temp file next to `path`, then a rename over it.
+/// Writes atomically: a temp file next to `path`, then a rename over it. A symbolic link to a file, as a dotfiles manager makes, stays one: the file it points to is replaced.
 pub fn save(path: &Path, config: &GuiConfig) -> Result<(), ConfigError> {
     let text = toml::to_string(config)?;
     let write_error = |source| ConfigError::Write { path: path.to_path_buf(), source };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(write_error)?;
     }
-    let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let target = if is_link { std::fs::canonicalize(path).ok() } else { None }.unwrap_or_else(|| path.to_path_buf());
+    let mut temp_name = target.file_name().unwrap_or_default().to_os_string();
     temp_name.push(".tmp");
-    let temp_path = path.with_file_name(temp_name);
-    if let Err(source) = std::fs::write(&temp_path, text).and_then(|()| std::fs::rename(&temp_path, path)) {
+    let temp_path = target.with_file_name(temp_name);
+    if let Err(source) = std::fs::write(&temp_path, text).and_then(|()| std::fs::rename(&temp_path, &target)) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(write_error(source));
     }
@@ -729,6 +731,21 @@ last_dir = \"x\"
         assert!(matches!(save(&path, &GuiConfig::default()), Err(ConfigError::Write { .. })));
         assert!(path.join("occupied").exists());
         assert!(!dir.join("gui.toml.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_a_symbolic_link() {
+        let dir = temp_dir("symlink");
+        let file = dir.join("dotfiles.toml");
+        let link = dir.join("gui.toml");
+        save(&file, &GuiConfig::default()).unwrap();
+        std::os::unix::fs::symlink("dotfiles.toml", &link).unwrap();
+        let mut config = GuiConfig::default();
+        config.recent.last_dir = Some(PathBuf::from("new"));
+        save(&link, &config).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(load(&file).unwrap().recent.last_dir, Some(PathBuf::from("new")));
     }
 
     #[test]
