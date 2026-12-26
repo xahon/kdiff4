@@ -1665,9 +1665,7 @@ Shortcut: {}", link.display()),
                 }
                 let mut mirror = Mirror::from_snapshot(snapshot, self.view().align_output);
                 if let Some(previous) = self.tab.mirror.as_ref() {
-                    mirror.keep_folds_from(previous);
-                    mirror.keep_syntax_from(previous);
-                    mirror.keep_scopes_from(previous);
+                    mirror.keep_analysis_from(previous);
                 }
                 self.tab.language.follow(&mirror);
                 self.tab.mirror = Some(mirror);

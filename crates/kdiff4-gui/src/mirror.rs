@@ -304,20 +304,6 @@ impl Mirror {
     }
 
 
-    /// Keeps the sticky header scopes of `previous` for every document whose text is the same.
-    pub fn keep_scopes_from(&mut self, previous: &Mirror) {
-        for document in Document::ALL {
-            let same = match document {
-                Document::D => self.output.as_ref().map(|output| &output.text) == previous.output.as_ref().map(|output| &output.text),
-                document => self.document(document.clone()).map(|text| &text.text) == previous.document(document.clone()).map(|text| &text.text),
-            };
-            if same {
-                self.scopes[fold_index(document.clone())] = previous.scopes[fold_index(document)].clone();
-            }
-        }
-    }
-
-
     /// Takes the syntax highlights the engine found. Those of D are dropped when D changed since, or has local edits the host has not confirmed; returns true then, so they can be asked for again.
     pub fn set_syntax_highlights(&mut self, found: SyntaxHighlights) -> bool {
         let mut stale = false;
@@ -329,20 +315,6 @@ impl Mirror {
             self.syntax[fold_index(document)] = spans;
         }
         stale
-    }
-
-
-    /// Keeps the syntax highlights of `previous` for every document whose text is the same.
-    pub fn keep_syntax_from(&mut self, previous: &Mirror) {
-        for document in Document::ALL {
-            let same = match document {
-                Document::D => self.output.as_ref().map(|output| &output.text) == previous.output.as_ref().map(|output| &output.text),
-                document => self.document(document.clone()).map(|text| &text.text) == previous.document(document.clone()).map(|text| &text.text),
-            };
-            if same {
-                self.syntax[fold_index(document.clone())] = previous.syntax[fold_index(document)].clone();
-            }
-        }
     }
 
 
@@ -371,15 +343,18 @@ impl Mirror {
     }
 
 
-    /// Keeps the folds of `previous` for every document whose text is the same, as after a comparison that changed only the rows.
-    pub fn keep_folds_from(&mut self, previous: &Mirror) {
+    /// Keeps the folds, the syntax highlights and the sticky header scopes of `previous` for every document whose text is the same, as after a comparison that changed only the rows.
+    pub fn keep_analysis_from(&mut self, previous: &Mirror) {
         for document in Document::ALL {
             let same = match document {
                 Document::D => self.output.as_ref().map(|output| &output.text) == previous.output.as_ref().map(|output| &output.text),
                 document => self.document(document.clone()).map(|text| &text.text) == previous.document(document.clone()).map(|text| &text.text),
             };
             if same {
-                self.folds[fold_index(document.clone())] = previous.folds[fold_index(document.clone())].clone();
+                let index = fold_index(document.clone());
+                self.folds[index] = previous.folds[index].clone();
+                self.syntax[index] = previous.syntax[index].clone();
+                self.scopes[index] = previous.scopes[index].clone();
                 self.refold(document);
             }
         }
@@ -567,13 +542,17 @@ impl Mirror {
             .zip(self.row_maps.iter())
             .map(|(text, map)| map.folded(self.folds[fold_index(text.document.clone())].folded()))
             .collect();
-        self.refresh_output_rows();
+        self.set_output_rows(heights.as_deref());
     }
 
     fn refresh_output_rows(&mut self) {
-        let line_count = self.output.as_ref().map_or(0, |output| output.lines.len());
         let heights = self.is_aligned().then(|| rows::aligned_heights(&self.comparison.regions, &self.merge));
-        self.output_rows = RowMap::for_output(&self.merge, &self.comparison.regions, line_count, heights.as_deref());
+        self.set_output_rows(heights.as_deref());
+    }
+
+    fn set_output_rows(&mut self, heights: Option<&[usize]>) {
+        let line_count = self.output.as_ref().map_or(0, |output| output.lines.len());
+        self.output_rows = RowMap::for_output(&self.merge, &self.comparison.regions, line_count, heights);
         self.folded_output_rows = self.output_rows.folded(self.folds[fold_index(Document::D)].folded());
     }
 
@@ -833,17 +812,24 @@ mod fold_tests {
 
 
     #[test]
-    fn folds_carry_over_to_a_snapshot_with_the_same_text() {
+    fn folds_syntax_and_scopes_carry_over_to_a_snapshot_with_the_same_text() {
         let mut previous = mirror_with_output("a\nb\nc\n");
         previous.set_fold_ranges(ranges_of_d(Revision(1), vec![0..3]));
         previous.change_folds(Document::D, |folds| folds.fold(0..3));
+        let syntax = LineSyntaxSpans { lines: vec![Vec::new(); 3] };
+        assert!(!previous.set_syntax_highlights(SyntaxHighlights { cause: None, revision: Revision(1), documents: vec![(Document::D, syntax.clone())] }));
+        assert!(!previous.set_scopes(Scopes { cause: None, revision: Revision(1), documents: vec![(Document::D, vec![0..3])] }));
         let mut same = mirror_with_output("a\nb\nc\n");
-        same.keep_folds_from(&previous);
+        same.keep_analysis_from(&previous);
         assert_eq!(same.folds(Document::D).folded(), [0..3]);
+        assert_eq!(same.syntax_spans(Document::D), &syntax);
+        assert_eq!(same.scopes(Document::D).ranges(), [0..3]);
         assert_eq!(Rows::Mapped(same.output_rows()).len(), 2);
         let mut changed = mirror_with_output("a\nb\nz\n");
-        changed.keep_folds_from(&previous);
+        changed.keep_analysis_from(&previous);
         assert!(changed.folds(Document::D).folded().is_empty());
+        assert!(changed.syntax_spans(Document::D).lines.is_empty());
+        assert!(changed.scopes(Document::D).is_empty());
     }
 }
 
@@ -1826,7 +1812,7 @@ mod tests {
         assert_eq!(mirror.scopes(Document::D).ranges(), [0..4]);
 
         let mut next = Mirror::from_snapshot(make_snapshot(6, text, "fn g() {\n}\n"), false);
-        next.keep_scopes_from(&mirror);
+        next.keep_analysis_from(&mirror);
         assert_eq!(next.scopes(Document::A).ranges(), [0..4]);
         assert!(next.scopes(Document::D).is_empty());
 
