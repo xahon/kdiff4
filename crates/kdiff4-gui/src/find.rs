@@ -67,12 +67,12 @@ pub fn find_all(lines: Lines<'_>, query: &str, options: FindOptions) -> Result<V
     let mut matches = Vec::new();
     for line in 0..lines.count() {
         let text = lines.line(line);
+        let (mut counted_bytes, mut column) = (0, 0);
         for found in regex.find_iter(text).filter(|found| !found.is_empty()) {
-            matches.push(Match {
-                line,
-                start: text[..found.start()].chars().count(),
-                end: text[..found.end()].chars().count(),
-            });
+            let start = column + text[counted_bytes..found.start()].chars().count();
+            let end = start + found.as_str().chars().count();
+            matches.push(Match { line, start, end });
+            (counted_bytes, column) = (found.end(), end);
         }
     }
     Ok(matches)
@@ -280,10 +280,9 @@ impl FindState {
     /// Follows the selection: the current match is the one the selection covers.
     pub fn follow(&mut self, cursor: Option<Cursor>) {
         self.current = cursor.and_then(|cursor| {
-            let (start, end) = (cursor.anchor.min(cursor.head), cursor.anchor.max(cursor.head));
-            self.matches
-                .iter()
-                .position(|found| start == (Position { line: found.line, column: found.start }) && end == (Position { line: found.line, column: found.end }))
+            let (start, end) = cursor.range();
+            let index = self.matches.partition_point(|found| (found.line, found.start) < (start.line, start.column));
+            self.matches.get(index).filter(|found| found.cursor() == Cursor { anchor: start, head: end }).map(|_| index)
         });
     }
 
@@ -525,6 +524,13 @@ mod tests {
     #[test]
     fn columns_count_characters_not_bytes() {
         assert_eq!(found("héllo wörld\n", "wör", FindOptions::default()), vec![(0, 6, 9)]);
+    }
+
+    #[test]
+    fn columns_of_later_matches_count_the_characters_before_them() {
+        assert_eq!(found("é wör é wör wör", "wör", FindOptions::default()), vec![(0, 2, 5), (0, 8, 11), (0, 12, 15)]);
+        let with_empty_matches = FindOptions { regex: true, ..Default::default() };
+        assert_eq!(found("é1é22é", "[0-9]*", with_empty_matches), vec![(0, 1, 2), (0, 3, 5)]);
     }
 
     #[test]
