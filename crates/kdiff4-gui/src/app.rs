@@ -696,11 +696,7 @@ impl KdiffApp {
     fn tab_activated(&mut self, ctx: &egui::Context) {
         self.dismiss_conflict_wrap();
         self.reveal_tab = true;
-        ctx.memory_mut(|memory| {
-            if let Some(id) = memory.focused() {
-                memory.surrender_focus(id);
-            }
-        });
+        surrender_focus(ctx);
         ctx.request_repaint();
     }
 
@@ -781,6 +777,17 @@ impl KdiffApp {
         }
     }
 
+    /// Activates the tab after the active one in the tab strip, or else the one before it, and returns the replaced tab. There must be another tab.
+    fn replace_active_tab(&mut self) -> DocumentTab {
+        let id = self.tab.id;
+        let next = self.tab_order.open_ids().skip_while(|&tab| tab != id).nth(1)
+            .or_else(|| self.tab_order.open_ids().rev().nth(1))
+            .expect("Tabs: no replacement tab");
+        let index = self.background.iter().position(|tab| tab.id == next).expect("Tabs: replacement tab is missing");
+        let replacement = self.background.swap_remove(index);
+        std::mem::replace(&mut self.tab, replacement)
+    }
+
     fn close_tab(&mut self, ctx: &egui::Context, id: usize, discard: bool) {
         if self.background.is_empty() {
             return;
@@ -801,12 +808,7 @@ impl KdiffApp {
         let mut closed = if let Some(index) = index {
             self.background.swap_remove(index)
         } else {
-            let next = self.tab_order.open_ids().skip_while(|&tab| tab != id).nth(1)
-                .or_else(|| self.tab_order.open_ids().rev().nth(1))
-                .expect("Tabs: no replacement tab");
-            let index = self.background.iter().position(|tab| tab.id == next).expect("Tabs: replacement tab is missing");
-            let replacement = self.background.swap_remove(index);
-            let closed = std::mem::replace(&mut self.tab, replacement);
+            let closed = self.replace_active_tab();
             self.tab_activated(ctx);
             closed
         };
@@ -1262,12 +1264,7 @@ impl KdiffApp {
             }
             self.tab.completion = None;
             self.tab.canceled = None;
-            let next = self.tab_order.open_ids().skip_while(|&tab| tab != id).nth(1)
-                .or_else(|| self.tab_order.open_ids().rev().nth(1))
-                .expect("Tabs: no replacement tab");
-            let index = self.background.iter().position(|tab| tab.id == next).expect("Tabs: replacement tab is missing");
-            let replacement = self.background.swap_remove(index);
-            let _closed = std::mem::replace(&mut self.tab, replacement);
+            let _closed = self.replace_active_tab();
             if self.close_confirmation == Some(CloseConfirmation::Tab(id)) {
                 self.close_confirmation = None;
             }
@@ -1282,8 +1279,7 @@ impl KdiffApp {
     fn remembered_tabs(&self) -> TabsConfig {
         let mut tabs = TabsConfig::default();
         for id in self.tab_order.open_ids() {
-            let tab = if id == self.tab.id { Some(&self.tab) } else { self.background.iter().find(|tab| tab.id == id) };
-            let files = tab.filter(|tab| tab.completion.is_none() && !tab.is_canceled()).and_then(DocumentTab::reopen_files);
+            let files = self.tab_by_id(id).filter(|tab| tab.completion.is_none() && !tab.is_canceled()).and_then(DocumentTab::reopen_files);
             let Some(files) = files else { continue };
             let saveable = [Some(&files.a), Some(&files.b), files.c.as_ref(), files.output.as_ref()]
                 .into_iter()
@@ -2548,9 +2544,7 @@ Shortcut: {}", link.display()),
                 };
                 self.tab.panes.set_caret(document, cursor, void_row);
                 self.tab.panes.reveal_caret = false;
-                if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(focused));
-                }
+                surrender_focus(ctx);
             }
             PaneAction::SelectWord(document, position) => {
                 self.tab.panes.strip_focused = false;
@@ -2590,9 +2584,7 @@ Shortcut: {}", link.display()),
                 self.tab.panes.strip_focused = false;
                 self.caret_to_region(document, region, false);
                 self.tab.panes.reveal_caret = false;
-                if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(focused));
-                }
+                surrender_focus(ctx);
                 if let Some(base) = self.tab.mirror.as_ref().and_then(Mirror::navigation_base) {
                     self.send(Command::SetCurrentRegion { base, region: Some(region) }, Pending::SelectRegion);
                 }
@@ -2613,9 +2605,7 @@ Shortcut: {}", link.display()),
                 self.tab.panes.set_caret(document.clone(), Cursor::at(Position { line: line.clone(), column: 0 }), None);
                 self.tab.panes.reveal_caret = false;
                 self.tab.panes.jump_line = Some((document, line, top_rows));
-                if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-                    ctx.memory_mut(|memory| memory.surrender_focus(focused));
-                }
+                surrender_focus(ctx);
             }
             PaneAction::MarkSelection(_) => self.mark_selected_lines(),
             PaneAction::MarkAnchor(document, position) => self.mark_anchor(document, position),
@@ -4476,6 +4466,15 @@ fn rows_of(mirror: &Mirror, document: Document) -> Option<Rows<'_>> {
         }
     }
 }
+
+fn surrender_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused() {
+            memory.surrender_focus(focused);
+        }
+    });
+}
+
 
 fn text_end(lines: Lines<'_>) -> Position {
     editing::move_caret(lines, Position::default(), Motion::DocumentEnd)
