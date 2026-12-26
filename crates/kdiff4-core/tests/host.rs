@@ -1021,6 +1021,59 @@ fn slow_open_reports_progress_and_can_be_canceled() {
 }
 
 
+/// Compares like the built-in engine the first time and panics after that.
+struct PanicOnRecompareEngine {
+    calls: AtomicUsize,
+}
+
+
+impl ComparisonEngine for PanicOnRecompareEngine {
+    fn capabilities(&self) -> EngineCapabilities {
+        kdiff4_core::BuiltinEngine.capabilities()
+    }
+
+    fn compare(&self, input: &CompareInput<'_>, job: &Job<'_>) -> Result<Comparison, EngineError> {
+        assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0, "broken on purpose");
+        kdiff4_core::BuiltinEngine.compare(input, job)
+    }
+
+    fn classify(&self, hunks: &[SourceLines<'_>]) -> Result<RegionStatus, EngineError> {
+        kdiff4_core::BuiltinEngine.classify(hunks)
+    }
+
+    fn char_diff(&self, row: &[Option<&str>], options: &ComparisonOptions) -> Result<CharDiff, EngineError> {
+        kdiff4_core::BuiltinEngine.char_diff(row, options)
+    }
+}
+
+
+#[test]
+fn panicking_reload_reports_an_error_and_keeps_the_session() {
+    let dir = temp_dir("reload-panics");
+    let a = write(&dir, "a.txt", "original-a\n");
+    let b = write(&dir, "b.txt", "original-b\n");
+    let registry = kdiff4_core::EngineRegistry::with_default(Box::new(PanicOnRecompareEngine { calls: AtomicUsize::new(0) }));
+    let (mut client, endpoint) = in_process();
+    let host = kdiff4_core::spawn_host_with_registry(endpoint, registry).unwrap();
+    let open_id = client.send(Command::Open(OpenFiles { a, b, output: Some(dir.join("out.txt")), ..OpenFiles::default() })).unwrap();
+    let initial = expect_snapshot(&client);
+    expect_ok(&client, open_id);
+
+    let reload_id = client.send(Command::Reload { confirmed: true }).unwrap();
+    let HostMessage::Response(Response { id, result }) = next_message(&client) else {
+        panic!("expected the response to the reload");
+    };
+    assert_eq!(id, reload_id);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Engine);
+
+    let resync_id = client.send(Command::Resync).unwrap();
+    assert_eq!(expect_snapshot(&client), initial);
+    expect_ok(&client, resync_id);
+    drop(client);
+    host.join().unwrap();
+}
+
+
 #[test]
 fn canceled_reload_leaves_session_unchanged_and_runs_queued_commands_in_order() {
     let dir = temp_dir("reload-cancel-queue");

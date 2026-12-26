@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -515,8 +516,7 @@ impl Session {
             });
         }
         let options = ComparisonOptions::default();
-        let comparison = compare(&sources, engine, &options, &[], job)?;
-        let (char_diffs, char_diffs_pending) = initial_char_diffs(&sources, &comparison, engine, &options, char_diff_mode, job)?;
+        let (comparison, char_diffs, char_diffs_pending) = compare_with_char_diffs(&sources, engine, &options, &[], char_diff_mode, job)?;
         let (merge, output) = if files.is_merge() {
             let (merge, text) = Merge::with_output(comparison.regions, &source_lines(&sources));
             (
@@ -649,8 +649,7 @@ impl Session {
             .ok_or(CoreError::NoSuchDocument { document: document.clone() })?;
         let text = SourceText::load(path)?;
         let old_text = std::mem::replace(&mut self.sources[index].text, text);
-        let result = compare(&self.sources, engine, &self.options, &[], job)
-            .and_then(|comparison| initial_char_diffs(&self.sources, &comparison, engine, &self.options, char_diff_mode, job).map(|(diffs, pending)| (comparison, diffs, pending)));
+        let result = compare_with_char_diffs(&self.sources, engine, &self.options, &[], char_diff_mode, job);
         let (comparison, diffs, pending) = match result {
             Ok(done) => done,
             Err(error) => {
@@ -692,8 +691,7 @@ impl Session {
             .zip(texts)
             .map(|(source, text)| std::mem::replace(&mut source.text, text))
             .collect();
-        let result = compare(&self.sources, engine, &self.options, &[], job)
-            .and_then(|comparison| initial_char_diffs(&self.sources, &comparison, engine, &self.options, char_diff_mode, job).map(|(diffs, pending)| (comparison, diffs, pending)));
+        let result = compare_with_char_diffs(&self.sources, engine, &self.options, &[], char_diff_mode, job);
         let (comparison, diffs, pending) = match result {
             Ok(done) => done,
             Err(error) => {
@@ -728,7 +726,7 @@ impl Session {
             let comparison = Comparison {
                 regions: self.merge.regions().to_vec(),
             };
-            let (diffs, pending) = initial_char_diffs(&self.sources, &comparison, engine, &options, char_diff_mode, job)?;
+            let (diffs, pending) = catch_panic("the comparison", || initial_char_diffs(&self.sources, &comparison, engine, &options, char_diff_mode, job))?;
             self.char_diffs = diffs;
             self.char_diffs_pending = pending;
             self.options = options;
@@ -736,8 +734,7 @@ impl Session {
             self.comparison_revision = self.revision.clone();
             return Ok(());
         }
-        let comparison = compare(&self.sources, engine, &options, self.alignments.applied(), job)?;
-        let (diffs, pending) = initial_char_diffs(&self.sources, &comparison, engine, &options, char_diff_mode, job)?;
+        let (comparison, diffs, pending) = compare_with_char_diffs(&self.sources, engine, &options, self.alignments.applied(), char_diff_mode, job)?;
         self.options = options;
         self.rebuild(comparison, diffs, pending, engine);
         Ok(())
@@ -870,8 +867,7 @@ impl Session {
         if !confirmed && self.output.is_some() && self.merge.has_user_work() {
             return Err(CoreError::NeedsConfirmation);
         }
-        let comparison = compare(&self.sources, engine, &self.options, &alignments, job)?;
-        let (diffs, pending) = initial_char_diffs(&self.sources, &comparison, engine, &self.options, char_diff_mode, job)?;
+        let (comparison, diffs, pending) = compare_with_char_diffs(&self.sources, engine, &self.options, &alignments, char_diff_mode, job)?;
         log::info!("alignment: applied {} alignments", alignments.len());
         self.alignments.set_applied(alignments);
         self.rebuild(comparison, diffs, pending, engine);
@@ -961,7 +957,8 @@ impl Session {
 
     /// Like `propose_heuristic_alignments`, checking `job` for cancellation and reporting progress. Doesn't use AI, whatever `options` says.
     pub fn propose_heuristic_alignments_with_job(&self, language: &str, options: &HeuristicOptions, within: Option<u32>, job: &Job<'_>) -> Result<HeuristicProposal, CoreError> {
-        self.heuristic_work(language, options, within)?.propose(None, job)
+        let work = self.heuristic_work(language, options, within)?;
+        catch_panic("the search for alignments", || work.propose(None, job))
     }
 
 
@@ -1701,6 +1698,29 @@ fn compare(sources: &[Source], engine: &dyn ComparisonEngine, options: &Comparis
 }
 
 
+/// Compares the source documents and computes the character-level diffs the session starts with. The flag tells whether they are still to be computed in the background.
+fn compare_with_char_diffs(
+    sources: &[Source],
+    engine: &dyn ComparisonEngine,
+    options: &ComparisonOptions,
+    alignments: &[ManualAlignment],
+    mode: CharDiffMode,
+    job: &Job<'_>,
+) -> Result<(Comparison, Vec<LineCharRuns>, bool), CoreError> {
+    catch_panic("the comparison", || {
+        let comparison = compare(sources, engine, options, alignments, job)?;
+        let (diffs, pending) = initial_char_diffs(sources, &comparison, engine, options, mode, job)?;
+        Ok((comparison, diffs, pending))
+    })
+}
+
+
+/// Turns a panic of `work` into an error that names it `what`, so that the caller can keep its session. `work` must not change anything that outlives it.
+fn catch_panic<T>(what: &str, work: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(CoreError::Engine(EngineError::Failed(format!("{what} stopped unexpectedly")))))
+}
+
+
 fn unmarked_char_diffs(sources: &[Source]) -> Vec<LineCharRuns> {
     sources
         .iter()
@@ -2114,6 +2134,58 @@ mod tests {
         let error = session.load_source(Document::B, &new_b, &FailingEngine).unwrap_err();
         assert!(matches!(error, CoreError::Engine(_)));
         assert_eq!(session.snapshot(), before);
+    }
+
+    /// Panics in every comparison and character-level diff.
+    struct PanickingEngine;
+
+    impl ComparisonEngine for PanickingEngine {
+        fn capabilities(&self) -> EngineCapabilities {
+            BuiltinEngine.capabilities()
+        }
+
+        fn compare(&self, _input: &CompareInput<'_>, _job: &Job<'_>) -> Result<Comparison, EngineError> {
+            panic!("compare broken on purpose")
+        }
+
+        fn classify(&self, hunks: &[SourceLines<'_>]) -> Result<RegionStatus, EngineError> {
+            BuiltinEngine.classify(hunks)
+        }
+
+        fn char_diff(&self, _row: &[Option<&str>], _options: &ComparisonOptions) -> Result<CharDiff, EngineError> {
+            panic!("char_diff broken on purpose")
+        }
+    }
+
+    #[test]
+    fn panicking_recompute_keeps_the_session() {
+        let dir = temp_dir("load-engine-panics");
+        let mut session = merge_of(&dir, &["abc"], &["abd"], &["abc"]);
+        session.edit_output(&edit(&session, 0..0, "typed\n"), &BuiltinEngine).unwrap();
+        let before = session.snapshot();
+        let new_b = write(&dir, "b2.txt", "other\n");
+        let options = ComparisonOptions { ignore_whitespace: !before.options.ignore_whitespace, ..before.options.clone() };
+        let errors = [
+            session.load_source(Document::B, &new_b, &PanickingEngine).unwrap_err(),
+            session.reload(true, &PanickingEngine).unwrap_err(),
+            session.apply_heuristic_alignments(&[vec![0..1, 0..1, 0..1]], None, true, &PanickingEngine).unwrap_err(),
+            session.set_comparison_options(options, &PanickingEngine).unwrap_err(),
+        ];
+        assert!(errors.iter().all(|error| matches!(error, CoreError::Engine(EngineError::Failed(_)))), "{errors:?}");
+        assert_eq!(session.snapshot(), before);
+        assert_consistent(&session);
+        session.undo().unwrap().unwrap();
+        assert_eq!(session.snapshot().output.unwrap().text, "abd\n");
+    }
+
+    #[test]
+    fn panicking_heuristic_search_is_an_error() {
+        let dir = temp_dir("heuristics-panic");
+        let session = merge_session(&dir, "a\n");
+        let cancel = AtomicBool::new(false);
+        let progress = |_: Progress| panic!("search broken on purpose");
+        let error = session.propose_heuristic_alignments_with_job("C++", &HeuristicOptions::default(), None, &Job::new(&cancel, &progress)).unwrap_err();
+        assert!(matches!(error, CoreError::Engine(EngineError::Failed(_))), "{error:?}");
     }
 
     #[test]
