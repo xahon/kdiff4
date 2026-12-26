@@ -107,7 +107,13 @@ impl AnalysisWork {
     }
 
 
+    /// Runs `work` on every document. A panic of it becomes an error, so the analysis worker still answers this request and those after it.
     fn run_per_document<T: Send>(&self, job: &Job<'_>, work: impl Fn(&AnalysisDocument, &str, &ParseCache) -> T + Sync) -> Result<Vec<T>, CoreError> {
+        catch_panic("the code analysis", || self.run_each_document(job, work))
+    }
+
+
+    fn run_each_document<T: Send>(&self, job: &Job<'_>, work: impl Fn(&AnalysisDocument, &str, &ParseCache) -> T + Sync) -> Result<Vec<T>, CoreError> {
         job.check_canceled()?;
         let total = self.documents.len() as u64;
         if self.documents.len() >= PARALLEL_ANALYSIS_MIN_DOCS && self.total_bytes() >= PARALLEL_ANALYSIS_MIN_BYTES {
@@ -2186,6 +2192,19 @@ mod tests {
         let progress = |_: Progress| panic!("search broken on purpose");
         let error = session.propose_heuristic_alignments_with_job("C++", &HeuristicOptions::default(), None, &Job::new(&cancel, &progress)).unwrap_err();
         assert!(matches!(error, CoreError::Engine(EngineError::Failed(_))), "{error:?}");
+    }
+
+    #[test]
+    fn panicking_analysis_is_an_error() {
+        let dir = temp_dir("analysis-panic");
+        let session = merge_session(&dir, "a\n");
+        let cancel = AtomicBool::new(false);
+        let progress = |_: Progress| {};
+        let job = Job::new(&cancel, &progress);
+        let work = session.analysis_work("C++", &[Document::A, Document::B]);
+        let error = work.run_per_document(&job, |_, _, _| -> () { panic!("analysis broken on purpose") }).unwrap_err();
+        assert!(matches!(error, CoreError::Engine(EngineError::Failed(_))), "{error:?}");
+        assert_eq!(work.fold_ranges(&job).unwrap().len(), 2);
     }
 
     #[test]
