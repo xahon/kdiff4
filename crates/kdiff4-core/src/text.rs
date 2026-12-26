@@ -125,18 +125,24 @@ pub fn encode_output(text: &str, eol: EolStyle, bom: bool, final_eol: bool) -> V
     bytes
 }
 
-/// Writes a temp file next to `path`, then renames it over `path`, so a failed write never leaves a half-written file.
+/// Writes a temp file next to `path`, then renames it over `path`, so a failed write never leaves a half-written file. A symbolic link to a file stays one: the file it points to is replaced. On Unix the file keeps its permissions.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let target = if is_link { std::fs::canonicalize(path).ok() } else { None }.unwrap_or_else(|| path.to_path_buf());
     let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(path.file_name().unwrap_or_default());
+    temp_name.push(target.file_name().unwrap_or_default());
     temp_name.push(".kdiff4-tmp");
-    let temp_path = path.with_file_name(temp_name);
-    std::fs::write(&temp_path, bytes)?;
-    if let Err(error) = std::fs::rename(&temp_path, path) {
+    let temp_path = target.with_file_name(temp_name);
+    let written = std::fs::write(&temp_path, bytes).and_then(|()| {
+        if cfg!(unix) && let Ok(metadata) = std::fs::metadata(&target) {
+            let _ = std::fs::set_permissions(&temp_path, metadata.permissions());
+        }
+        std::fs::rename(&temp_path, &target)
+    });
+    if written.is_err() {
         let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
     }
-    Ok(())
+    written
 }
 
 #[cfg(test)]
@@ -269,6 +275,40 @@ mod tests {
         let present = dir.join("present.txt");
         fs::write(&present, "hello\n").unwrap();
         assert_eq!(SourceText::load_optional(&present).unwrap().text, "hello\n");
+    }
+
+    #[test]
+    fn failed_write_atomic_keeps_the_target_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("kdiff4-core-text-atomic-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("out.txt");
+        fs::create_dir_all(path.join("inner")).unwrap();
+        assert!(write_atomic(&path, b"new").is_err());
+        assert!(path.join("inner").is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_permissions_and_symbolic_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("kdiff4-core-text-atomic-unix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.sh");
+        let link = dir.join("link.sh");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+        symlink("script.sh", &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o750);
+        let dangling = dir.join("dangling.sh");
+        symlink("missing.sh", &dangling).unwrap();
+        write_atomic(&dangling, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&dangling).unwrap(), "new");
     }
 
     #[test]
