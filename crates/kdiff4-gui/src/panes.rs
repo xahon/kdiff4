@@ -455,12 +455,6 @@ fn apply_pending_wheel(ui: &Ui, mirror: &Mirror, state: &mut PaneState, options:
         .iter()
         .map(|text| text.document.clone())
         .chain(mirror.output().map(|_| Document::D));
-    let rows_for = |document: Document| -> Option<Rows<'_>> {
-        match document {
-            Document::D => mirror.output().map(|_| Rows::Mapped(mirror.output_rows())),
-            document => mirror.rows(document).map(Rows::Mapped),
-        }
-    };
     for document in active_documents {
         let index = document_index(document.clone());
         let (Some((rect, layer_id)), Some(viewport)) = (state.pane_hit_rects[index].clone(), state.viewports[index].clone()) else {
@@ -473,7 +467,7 @@ fn apply_pending_wheel(ui: &Ui, mirror: &Mirror, state: &mut PaneState, options:
         if wheel.stepped == 0.0 && wheel.direct == 0.0 {
             return false;
         }
-        let Some(rows) = rows_for(document.clone()) else {
+        let Some(rows) = rows_of(mirror, document.clone()) else {
             return false;
         };
         let group = scroll_group(document.clone(), aligned, independent);
@@ -482,19 +476,7 @@ fn apply_pending_wheel(ui: &Ui, mirror: &Mirror, state: &mut PaneState, options:
         let unfold = |offset: f32| unfolded_offset(rows, offset, viewport.row_height.clone());
         let stepped = unfold(given + wheel.stepped) - unfold(given.clone());
         let direct = unfold(given + wheel.direct) - unfold(given.clone());
-        let max = mirror
-            .documents()
-            .iter()
-            .map(|text| text.document.clone())
-            .chain(mirror.output().map(|_| Document::D))
-            .filter(|other| scroll_group(other.clone(), aligned, independent) == group)
-            .filter_map(|other| {
-                let other_rows = rows_for(other.clone())?;
-                let other_viewport = state.viewports[document_index(other)]?;
-                Some(unfolded_offset(other_rows, other_viewport.max_offset(), other_viewport.row_height))
-            })
-            .fold(f32::INFINITY, f32::min);
-        let max = if max.is_finite() { max } else { unfold(viewport.max_offset()) };
+        let max = group_max_offset(mirror, state, &group);
         let scroll = state.scroll_of(group);
         if stepped != 0.0 {
             scroll.scroll_by(stepped, max.clone(), options.scroll_motion);
@@ -511,6 +493,31 @@ fn apply_pending_wheel(ui: &Ui, mirror: &Mirror, state: &mut PaneState, options:
         return true;
     }
     false
+}
+
+/// The rows of the pane of `document`, or `None` when the session has no such pane or no row map for it.
+fn rows_of(mirror: &Mirror, document: Document) -> Option<Rows<'_>> {
+    match document {
+        Document::D => mirror.output().map(|_| Rows::Mapped(mirror.output_rows())),
+        document => mirror.rows(document).map(Rows::Mapped),
+    }
+}
+
+/// How far the panes that follow the offset of `group` can scroll together: as far as the one that ends first. Infinite while none of them has been laid out.
+fn group_max_offset(mirror: &Mirror, state: &PaneState, group: &ScrollGroup) -> f32 {
+    let aligned = mirror.is_aligned();
+    mirror
+        .documents()
+        .iter()
+        .map(|text| text.document.clone())
+        .chain(mirror.output().map(|_| Document::D))
+        .filter(|document| scroll_group(document.clone(), aligned, state.independent_scroll) == *group)
+        .filter_map(|document| {
+            let rows = rows_of(mirror, document.clone())?;
+            let viewport = state.viewports[document_index(document)]?;
+            Some(unfolded_offset(rows, viewport.max_offset(), viewport.row_height))
+        })
+        .fold(f32::INFINITY, f32::min)
 }
 
 /// Whether every pane of the session showed all rows of `region` in the last frame. A pane with no viewport yet does not.
@@ -623,31 +630,13 @@ fn start_jump(mirror: &Mirror, state: &mut PaneState, region: usize, options: &P
 fn start_jump_line(mirror: &Mirror, state: &mut PaneState, document: Document, line: usize, top_rows: usize, options: &PaneOptions) -> bool {
     let aligned = mirror.is_aligned();
     let independent = state.independent_scroll.clone();
-    let rows_for = |doc: Document| -> Option<Rows<'_>> {
-        match doc {
-            Document::D => mirror.output().map(|_| Rows::Mapped(mirror.output_rows())),
-            doc => mirror.rows(doc).map(Rows::Mapped),
-        }
-    };
-    let (Some(rows), Some(viewport)) = (rows_for(document.clone()), state.viewports[document_index(document.clone())]) else {
+    let (Some(rows), Some(viewport)) = (rows_of(mirror, document.clone()), state.viewports[document_index(document.clone())]) else {
         return false;
     };
     let target_row = rows.row_of_line(line).saturating_sub(top_rows);
     let target_offset = unfolded_offset(rows, target_row as f32 * viewport.row_height, viewport.row_height);
     let group = scroll_group(document.clone(), aligned, independent);
-    let max = mirror
-        .documents()
-        .iter()
-        .map(|text| text.document.clone())
-        .chain(mirror.output().map(|_| Document::D))
-        .filter(|other| scroll_group(other.clone(), aligned, independent) == group)
-        .filter_map(|other| {
-            let other_rows = rows_for(other.clone())?;
-            let other_viewport = state.viewports[document_index(other)]?;
-            Some(unfolded_offset(other_rows, other_viewport.max_offset(), other_viewport.row_height))
-        })
-        .fold(f32::INFINITY, f32::min);
-    let max = if max.is_finite() { max } else { unfolded_offset(rows, viewport.max_offset(), viewport.row_height) };
+    let max = group_max_offset(mirror, state, &group);
     state.scroll_of(group).scroll_to(target_offset, max, options.scroll_motion);
     if document != Document::D || aligned {
         state.scroll_leader = Some(document);
