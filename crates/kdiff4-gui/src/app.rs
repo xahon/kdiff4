@@ -1517,17 +1517,12 @@ Shortcut: {}", link.display()),
             Some(path) => path,
             None => return,
         };
-        if !self.config_writable {
-            if !from_settings {
-                return;
-            }
-            if let Err(error) = config::back_up_broken(path) {
-                log::error!("{error}");
-                return;
-            }
-            self.config_writable = true;
+        if !self.config_writable && !from_settings {
+            return;
         }
-        match config::save(path, &self.config) {
+        let backed_up = if self.config_writable { Ok(()) } else { config::back_up_broken(path) };
+        self.config_writable = backed_up.is_ok();
+        match backed_up.and_then(|()| config::save(path, &self.config)) {
             Ok(()) => self.config_migrated = false,
             Err(error) => {
                 log::error!("{error}");
@@ -8188,6 +8183,33 @@ mod tests {
         assert_eq!(listed, expected.map(|(text, is_error)| ("A.txt".to_string(), text.to_string(), is_error)), "the answer to undo keeps the message and adds none");
         assert_eq!(app.messages.unseen_errors(), 2);
         drop(host);
+    }
+
+    #[test]
+    fn settings_that_cannot_replace_a_broken_config_file_are_an_error_message() {
+        let dir = std::env::temp_dir().join(format!("kdiff4-app-broken-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("gui.toml");
+        let backup = dir.join("gui.toml.bak");
+        std::fs::create_dir_all(backup.join("taken")).unwrap();
+        std::fs::write(&path, "[recent\n").unwrap();
+        let (mut app, _host, _ctx) = app_with_session();
+        app.config_path = Some(path.clone());
+        app.config_writable = false;
+
+        app.save_config(false);
+        assert_eq!(app.messages.entries().count(), 0);
+        app.save_config(true);
+        assert_eq!(app.messages.entries().filter(|message| message.is_error).count(), 1);
+        assert!(!app.config_writable);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[recent\n");
+
+        std::fs::remove_dir_all(&backup).unwrap();
+        app.save_config(true);
+        assert!(app.config_writable);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "[recent\n");
+        assert!(config::load(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
