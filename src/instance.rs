@@ -27,6 +27,9 @@ const STARTUP_WAIT_INTERVAL: Duration = Duration::from_millis(10);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const DROP_FLUSH_TIMEOUT: Duration = Duration::from_millis(25);
+const ACCEPT_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+/// Accept failures in a row after which the window stops listening for launches.
+const MAX_ACCEPT_FAILURES: usize = 50;
 const LIVE: &str = "live";
 const LIVE_HANDOFF: &str = "live-handoff";
 const HANDOFF: &str = "handoff.json";
@@ -1053,25 +1056,7 @@ impl Server {
         let accept_stopping = stopping.clone();
         let accept_events = events_tx.clone();
         let acceptor = thread::Builder::new().name("kdiff4-ipc-accept".to_string()).spawn(move || {
-            loop {
-                match listener.accept() {
-                    Ok(stream) => {
-                        if accept_stopping.load(Ordering::Acquire) {
-                            stream.shutdown();
-                            break;
-                        }
-                        if accept_events.send(ServerEvent::Connection(stream)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        if !accept_stopping.load(Ordering::Acquire) {
-                            log::error!("IPC accept failed: {error}");
-                        }
-                        break;
-                    }
-                }
-            }
+            accept_connections(|| listener.accept(), &accept_stopping, &accept_events);
         })?;
 
         let worker_window = window.clone();
@@ -1354,6 +1339,40 @@ impl Drop for Server {
         let _ = self.events.send(ServerEvent::Stop { handoff: false });
         if let Some(worker) = self.worker.take() && worker.join().is_err() {
             log::error!("launch worker panicked");
+        }
+    }
+}
+
+
+/// Passes connections on until the server stops. A failed accept, such as a client that disconnected before it was accepted, is retried, so it doesn't end the window's listening.
+fn accept_connections(mut accept: impl FnMut() -> io::Result<IpcStream>, stopping: &AtomicBool, events: &mpsc::Sender<ServerEvent>) {
+    let mut failures = 0;
+    loop {
+        let accepted = accept();
+        if stopping.load(Ordering::Acquire) {
+            if let Ok(stream) = accepted {
+                stream.shutdown();
+            }
+            return;
+        }
+        match accepted {
+            Ok(stream) => {
+                failures = 0;
+                if events.send(ServerEvent::Connection(stream)).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                failures += 1;
+                if failures == MAX_ACCEPT_FAILURES {
+                    log::error!("IPC accept keeps failing, no longer listening for launches: {error}");
+                    return;
+                }
+                if failures == 1 {
+                    log::warn!("IPC accept failed, retrying: {error}");
+                }
+                thread::sleep(ACCEPT_RETRY_INTERVAL);
+            }
         }
     }
 }
@@ -1892,6 +1911,48 @@ mod tests {
         assert!(incoming.try_recv().is_err());
         assert!(!window.0.join(STARTUP).exists());
         assert!(!caller_path.exists());
+    }
+
+    #[test]
+    fn a_failed_accept_does_not_end_listening() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stopping = AtomicBool::new(false);
+        let (events, received) = mpsc::channel();
+        let mut calls = 0;
+        accept_connections(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(io::Error::from(ErrorKind::ConnectionReset)),
+                    2 => listener.accept().map(|(stream, _)| IpcStream::Tcp(stream)),
+                    _ => {
+                        stopping.store(true, Ordering::Release);
+                        Err(io::Error::from(ErrorKind::ConnectionAborted))
+                    }
+                }
+            },
+            &stopping,
+            &events,
+        );
+        assert_eq!(calls, 3);
+        assert!(matches!(received.try_recv(), Ok(ServerEvent::Connection(_))));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn listening_ends_when_accept_keeps_failing() {
+        let (events, _received) = mpsc::channel();
+        let mut calls = 0;
+        accept_connections(
+            || {
+                calls += 1;
+                Err(io::Error::from(ErrorKind::ConnectionReset))
+            },
+            &AtomicBool::new(false),
+            &events,
+        );
+        assert_eq!(calls, MAX_ACCEPT_FAILURES);
     }
 
     #[test]
