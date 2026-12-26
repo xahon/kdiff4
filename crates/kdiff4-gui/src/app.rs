@@ -3961,82 +3961,52 @@ Shortcut: {}", link.display()),
         }
     }
 
+    /// Changes a view setting from outside the settings dialog: in the saved settings, in those in effect and in an open settings dialog, so its OK doesn't undo it. Saved at once.
+    fn change_view(&mut self, change: impl Fn(&mut ViewConfig)) {
+        change(&mut self.config.view);
+        if let Some(applied) = self.applied_view.as_mut() {
+            change(applied);
+        }
+        if let Some(dialog) = self.settings.as_mut() {
+            dialog.change_view(change);
+        }
+        self.save_config(false);
+    }
+
     /// Shows or hides void space in D, from the toolbar or the Merge menu. Saved at once, and followed by an open settings dialog.
     fn toggle_void_space(&mut self) {
         let on = !self.view().align_output;
-        self.config.view.align_output = on;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.align_output = on;
-        }
-        if let Some(dialog) = self.settings.as_mut() {
-            dialog.set_align_output(on);
-        }
-        self.save_config(false);
+        self.change_view(|view| view.align_output = on);
     }
 
     /// Shows or hides the overview strip, from the toolbar. Saved at once, and followed by an open settings dialog.
     fn toggle_overview_strip(&mut self) {
         let on = !self.view().show_overview_strip;
-        self.config.view.show_overview_strip = on;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.show_overview_strip = on;
-        }
-        if let Some(dialog) = self.settings.as_mut() {
-            dialog.set_show_overview_strip(on);
-        }
-        self.save_config(false);
+        self.change_view(|view| view.show_overview_strip = on);
     }
 
     /// Shows or hides the minimap, from the toolbar, the View menu or Ctrl+M. Saved at once, and followed by an open settings dialog.
     fn toggle_minimap(&mut self) {
         let on = !self.view().show_minimap;
-        self.config.view.show_minimap = on;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.show_minimap = on;
-        }
-        if let Some(dialog) = self.settings.as_mut() {
-            dialog.set_show_minimap(on);
-        }
-        self.save_config(false);
+        self.change_view(|view| view.show_minimap = on);
     }
 
     /// Switches between independent and synced scrolling of the panes, from the toolbar, the View menu or Ctrl+Shift+U. Saved at once, and followed by an open settings dialog.
     fn toggle_independent_scroll(&mut self) {
         let on = !self.view().independent_scroll;
-        self.config.view.independent_scroll = on;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.independent_scroll = on;
-        }
-        if let Some(dialog) = self.settings.as_mut() {
-            dialog.set_independent_scroll(on);
-        }
-        self.save_config(false);
+        self.change_view(|view| view.independent_scroll = on);
     }
 
     /// Turns syntax highlighting on or off from the View menu or command palette. Saved at once, and followed by an open settings dialog.
     fn toggle_syntax_highlighting(&mut self) {
         let on = !self.view().syntax_highlighting;
-        self.config.view.syntax_highlighting = on;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.syntax_highlighting = on;
-        }
-        if let Some(dialog) = self.settings.as_mut() {
-            dialog.set_syntax_highlighting(on);
-        }
-        self.save_config(false);
+        self.change_view(|view| view.syntax_highlighting = on);
     }
 
     /// Turns sticky headers on or off from the View menu or command palette. Saved at once, and followed by an open settings dialog.
     fn toggle_sticky_headers(&mut self) {
         let on = !self.view().show_sticky_headers;
-        self.config.view.show_sticky_headers = on;
-        if let Some(applied) = self.applied_view.as_mut() {
-            applied.show_sticky_headers = on;
-        }
-        if let Some(dialog) = self.settings.as_mut() {
-            dialog.set_show_sticky_headers(on);
-        }
-        self.save_config(false);
+        self.change_view(|view| view.show_sticky_headers = on);
     }
 
     fn ignores_whitespace(&self) -> bool {

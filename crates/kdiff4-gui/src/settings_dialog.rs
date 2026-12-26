@@ -126,16 +126,10 @@ impl SettingsDialog {
         self.comparison.as_ref().filter(|(original, draft)| original != draft).map(|(_, draft)| draft)
     }
 
-    /// Follows the toolbar's void space toggle, which also works while the dialog is open.
-    pub fn set_align_output(&mut self, align: bool) {
-        self.original.align_output = align;
-        self.draft.align_output = align;
-    }
-
-    /// Follows the toolbar's overview strip toggle, which also works while the dialog is open.
-    pub fn set_show_overview_strip(&mut self, show: bool) {
-        self.original.show_overview_strip = show;
-        self.draft.show_overview_strip = show;
+    /// Follows a view setting changed from outside the dialog, as by a toolbar toggle, which also works while the dialog is open.
+    pub fn change_view(&mut self, change: impl Fn(&mut ViewConfig)) {
+        change(&mut self.original);
+        change(&mut self.draft);
     }
 
     /// Follows the toolbar's ignore whitespace toggle, which also works while the dialog is open, so its OK doesn't undo it.
@@ -144,30 +138,6 @@ impl SettingsDialog {
             original.ignore_whitespace = ignore.clone();
             draft.ignore_whitespace = ignore;
         }
-    }
-
-    /// Follows the toolbar's and the shortcut's minimap toggle, which also works while the dialog is open.
-    pub fn set_show_minimap(&mut self, show: bool) {
-        self.original.show_minimap = show;
-        self.draft.show_minimap = show;
-    }
-
-    /// Follows the toolbar's and the shortcut's independent scrolling toggle, which also works while the dialog is open.
-    pub fn set_independent_scroll(&mut self, independent: bool) {
-        self.original.independent_scroll = independent;
-        self.draft.independent_scroll = independent;
-    }
-
-    /// Follows the View menu's syntax highlighting toggle, which also works while the dialog is open.
-    pub fn set_syntax_highlighting(&mut self, enabled: bool) {
-        self.original.syntax_highlighting = enabled;
-        self.draft.syntax_highlighting = enabled;
-    }
-
-    /// Follows the View menu's sticky headers toggle, which also works while the dialog is open.
-    pub fn set_show_sticky_headers(&mut self, show: bool) {
-        self.original.show_sticky_headers = show;
-        self.draft.show_sticky_headers = show;
     }
 
     pub fn original(&self) -> &ViewConfig {
@@ -989,7 +959,7 @@ mod tests {
     #[test]
     fn toolbar_toggle_reaches_the_open_dialog() {
         let mut dialog = SettingsDialog::new(&ViewConfig::default(), None);
-        dialog.set_align_output(true);
+        dialog.change_view(|view| view.align_output = true);
         assert!(dialog.original().align_output && dialog.draft().align_output);
     }
 
@@ -997,7 +967,7 @@ mod tests {
     fn minimap_toggle_reaches_the_open_dialog() {
         let mut dialog = SettingsDialog::new(&ViewConfig::default(), None);
         assert!(dialog.draft().show_minimap);
-        dialog.set_show_minimap(false);
+        dialog.change_view(|view| view.show_minimap = false);
         assert!(!dialog.original().show_minimap && !dialog.draft().show_minimap);
     }
 
@@ -1005,7 +975,7 @@ mod tests {
     fn independent_scroll_toggle_reaches_the_open_dialog() {
         let mut dialog = SettingsDialog::new(&ViewConfig::default(), None);
         assert!(!dialog.draft().independent_scroll);
-        dialog.set_independent_scroll(true);
+        dialog.change_view(|view| view.independent_scroll = true);
         assert!(dialog.original().independent_scroll && dialog.draft().independent_scroll);
     }
 
@@ -1013,7 +983,7 @@ mod tests {
     fn overview_strip_toggle_reaches_the_open_dialog() {
         let mut dialog = SettingsDialog::new(&ViewConfig::default(), None);
         assert!(dialog.draft().show_overview_strip);
-        dialog.set_show_overview_strip(false);
+        dialog.change_view(|view| view.show_overview_strip = false);
         assert!(!dialog.original().show_overview_strip && !dialog.draft().show_overview_strip);
     }
 
@@ -1030,7 +1000,7 @@ mod tests {
         harness.run();
         assert!(!harness.state().draft().show_sticky_headers);
         assert_eq!(harness.state().draft().sticky_header_lines, 5);
-        harness.state_mut().set_show_sticky_headers(true);
+        harness.state_mut().change_view(|view| view.show_sticky_headers = true);
         assert!(harness.state().original().show_sticky_headers && harness.state().draft().show_sticky_headers);
         harness.state_mut().reset_to_defaults();
         assert!(harness.state().draft().show_sticky_headers);
