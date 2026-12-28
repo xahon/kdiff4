@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 
 use imara_diff::{Algorithm, Diff, IndentHeuristic, IndentLevel, InternedInput, Interner};
@@ -145,7 +146,7 @@ impl BuiltinEngine {
         let hunks_ac = diff_hunks(algorithm, a, c);
         job.report(2, steps);
         job.check_canceled()?;
-        let segments = three_way_segments(a.len(), &hunks_ab, &hunks_ac);
+        let segments = three_way_segments(a, b, c, &hunks_ab, &hunks_ac, similar);
         let mut regions = Vec::with_capacity(segments.len());
         for segment in segments {
             match segment {
@@ -261,19 +262,49 @@ enum ThreeWaySegment {
 }
 
 
-fn hunks_overlap(first: &(Range<usize>, Range<usize>), second: &(Range<usize>, Range<usize>)) -> bool {
-    let (a1, o1) = first;
-    let (a2, o2) = second;
+fn hunks_overlap(a: &SourceLines<'_>, b: &SourceLines<'_>, c: &SourceLines<'_>, hunk_ab: &(Range<usize>, Range<usize>), hunk_ac: &(Range<usize>, Range<usize>), similar: bool) -> bool {
+    let (a1, _) = hunk_ab;
+    let (a2, _) = hunk_ac;
     match (a1.is_empty(), a2.is_empty()) {
         (true, true) => a1.start == a2.start,
         (false, false) => a1.start < a2.end && a2.start < a1.end,
-        (true, false) => (a2.start < a1.start && a1.start < a2.end) || ((a1.start == a2.start || a1.start == a2.end) && !o2.is_empty()),
-        (false, true) => (a1.start < a2.start && a2.start < a1.end) || ((a2.start == a1.start || a2.start == a1.end) && !o1.is_empty()),
+        (true, false) => insertion_meets_change(a, c, hunk_ac, b, hunk_ab, similar),
+        (false, true) => insertion_meets_change(a, b, hunk_ab, c, hunk_ac, similar),
     }
 }
 
 
-fn three_way_segments(a_len: usize, hunks_ab: &[(Range<usize>, Range<usize>)], hunks_ac: &[(Range<usize>, Range<usize>)]) -> Vec<ThreeWaySegment> {
+fn insertion_meets_change(
+    a: &SourceLines<'_>,
+    changed: &SourceLines<'_>,
+    change: &(Range<usize>, Range<usize>),
+    inserted: &SourceLines<'_>,
+    insertion: &(Range<usize>, Range<usize>),
+    similar: bool,
+) -> bool {
+    let (before, after) = change;
+    let at = insertion.0.start;
+    if at < before.start || at > before.end {
+        return false;
+    }
+    if at < before.end {
+        return at > before.start || !after.is_empty();
+    }
+    if after.is_empty() {
+        return false;
+    }
+    let rows = two_way_chunk_rows(a, changed, before, after, similar);
+    if rows.last().is_some_and(|(line_a, _)| line_a.is_none()) {
+        return true;
+    }
+    let new_tokens: HashSet<_> = changed.slice(after.clone()).tokens.iter().collect();
+    let added = inserted.slice(insertion.1.clone());
+    added.lines.iter().zip(added.tokens).any(|(line, token)| !line.trim().is_empty() && new_tokens.contains(token))
+}
+
+
+fn three_way_segments(a: &SourceLines<'_>, b: &SourceLines<'_>, c: &SourceLines<'_>, hunks_ab: &[(Range<usize>, Range<usize>)], hunks_ac: &[(Range<usize>, Range<usize>)], similar: bool) -> Vec<ThreeWaySegment> {
+    let overlap = |ib: usize, ic: usize| hunks_overlap(a, b, c, &hunks_ab[ib], &hunks_ac[ic], similar);
     let mut segments = Vec::new();
     let (mut cur_a, mut cur_b, mut cur_c) = (0, 0, 0);
     let (mut ib, mut ic) = (0, 0);
@@ -291,12 +322,12 @@ fn three_way_segments(a_len: usize, hunks_ab: &[(Range<usize>, Range<usize>)], h
         }
     };
     while ib < hunks_ab.len() || ic < hunks_ac.len() {
-        if ib < hunks_ab.len() && ic < hunks_ac.len() && hunks_overlap(&hunks_ab[ib], &hunks_ac[ic]) {
+        if ib < hunks_ab.len() && ic < hunks_ac.len() && overlap(ib, ic) {
             let (mut end_ib, mut end_ic) = (ib + 1, ic + 1);
             loop {
-                if end_ib < hunks_ab.len() && hunks_overlap(&hunks_ab[end_ib], &hunks_ac[end_ic - 1]) {
+                if end_ib < hunks_ab.len() && overlap(end_ib, end_ic - 1) {
                     end_ib += 1;
-                } else if end_ic < hunks_ac.len() && hunks_overlap(&hunks_ab[end_ib - 1], &hunks_ac[end_ic]) {
+                } else if end_ic < hunks_ac.len() && overlap(end_ib - 1, end_ic) {
                     end_ic += 1;
                 } else {
                     break;
@@ -354,7 +385,7 @@ fn three_way_segments(a_len: usize, hunks_ab: &[(Range<usize>, Range<usize>)], h
             ic += 1;
         }
     }
-    push_unchanged(&mut segments, &mut cur_a, &mut cur_b, &mut cur_c, a_len);
+    push_unchanged(&mut segments, &mut cur_a, &mut cur_b, &mut cur_c, a.len());
     segments
 }
 
@@ -1086,6 +1117,51 @@ mod tests {
         assert_eq!(
             rows(&comparison),
             [vec![Some(0), Some(0), Some(0)], vec![None, Some(1), Some(1)]]
+        );
+    }
+
+
+    #[test]
+    fn lines_added_after_a_line_the_other_side_changed_stay_separate() {
+        let base: &[&'static str] = &["{", "    draw(scene, options, cache);", "}"];
+        let changed: &[&'static str] = &["{", "    draw(scene, options);", "}"];
+        let added: &[&'static str] = &["{", "    draw(scene, options, cache);", "", "    notify(scene);", "}"];
+        assert_eq!(
+            summary(&Documents::new(&[base, changed, added]).compare(&[])),
+            [
+                (vec![0..1, 0..1, 0..1], UNCHANGED_3),
+                (vec![1..2, 1..2, 1..2], RegionStatus::Merge(MergeStatus::ChangedInB)),
+                (vec![2..2, 2..2, 2..4], RegionStatus::Merge(MergeStatus::ChangedInC)),
+                (vec![2..3, 2..3, 4..5], UNCHANGED_3),
+            ]
+        );
+        assert_eq!(
+            summary(&Documents::new(&[base, added, changed]).compare(&[])),
+            [
+                (vec![0..1, 0..1, 0..1], UNCHANGED_3),
+                (vec![1..2, 1..2, 1..2], RegionStatus::Merge(MergeStatus::ChangedInC)),
+                (vec![2..2, 2..4, 2..2], RegionStatus::Merge(MergeStatus::ChangedInB)),
+                (vec![2..3, 4..5, 2..3], UNCHANGED_3),
+            ]
+        );
+    }
+
+
+    #[test]
+    fn different_lines_added_by_both_sides_after_a_changed_line_stay_one_conflict() {
+        let documents = Documents::new(&[
+            &["{", "    draw(scene, options, cache);", "}"],
+            &["{", "    draw(scene, options);", "    log(options);", "}"],
+            &["{", "    draw(scene, options, cache);", "    notify(scene);", "}"],
+        ]);
+        let comparison = documents.compare(&[]);
+        assert_eq!(
+            summary(&comparison),
+            [
+                (vec![0..1, 0..1, 0..1], UNCHANGED_3),
+                (vec![1..2, 1..3, 1..3], RegionStatus::Merge(MergeStatus::Conflict)),
+                (vec![2..3, 3..4, 3..4], UNCHANGED_3),
+            ]
         );
     }
 

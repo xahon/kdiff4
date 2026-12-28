@@ -194,6 +194,18 @@ fn basic_txt() {
 }
 
 #[test]
+fn added_after_change_cpp() {
+    check_case(
+        "added_after_change_cpp",
+        Counts {
+            differences: 2,
+            conflicts: 0,
+            unresolved: 0,
+        },
+    );
+}
+
+#[test]
 fn conflict_txt() {
     check_case(
         "conflict_txt",
@@ -701,6 +713,7 @@ fn every_case_has_a_test() {
     assert_eq!(
         cases,
         [
+            "added_after_change_cpp",
             "basic_txt",
             "blocks_in_function_cpp",
             "conflict_txt",
