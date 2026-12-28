@@ -12,6 +12,7 @@ use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 use kdiff4_protocol::{AiDevice, AiModel, AiState, AiStatus, Alignments, Change, Client, Command, Document, EolChoice, EolStyle, ErrorKind, Event, HeuristicOptions, HostMessage, InsetChoice, JobKind, JobProgress, Labels, MarkStatus, Navigation, OpenFiles, RequestId, Response};
 
 use crate::{HandoffDocument, HandoffState, HandoffTab, LaunchEvent, OpenCompletion, OpenDocument, OpenRequest, RestartRequest};
+use crate::animation;
 use crate::bottom_controls::{bottom_switch, conflict_label, difference_label, SwitchPopup};
 use crate::command_palette::{self, PaletteEntry, PaletteEvent, PaletteState};
 use crate::config::{self, GuiConfig, TabIndentation, TabsConfig, ViewConfig};
@@ -4090,7 +4091,7 @@ Shortcut: {}", link.display()),
         let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("success_blink")));
         painter.set_clip_rect(bounds);
         painter.rect_filled(bounds, 0, egui::Color32::from_rgba_unmultiplied(r, g, b, alpha));
-        ctx.request_repaint();
+        animation::request_frame(ctx);
     }
 
 
@@ -4115,7 +4116,7 @@ Shortcut: {}", link.display()),
     fn show_tabs(&mut self, ui: &mut egui::Ui) {
         let sliding = self.tab_order.is_sliding(ui.ctx());
         if sliding {
-            ui.ctx().request_repaint();
+            animation::request_frame(ui.ctx());
         }
         if !sliding && self.tab.is_blank() && self.background.is_empty() {
             return;
@@ -4306,8 +4307,23 @@ Shortcut: {}", link.display()),
     }
 }
 
+
+/// How far egui scrolls for a line of the mouse wheel, in the frames that start from now on.
+fn set_line_scroll_speed(ctx: &egui::Context, speed: f32) {
+    ctx.options_mut(|options| options.input_options.line_scroll_speed = speed);
+}
+
+
 impl eframe::App for KdiffApp {
+    /// egui spreads a wheel notch over a tenth of a second of frames drawn one right after another. The panes scroll by the notch themselves, so for them egui gets nothing to spread.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let taken = raw_input.viewport_id == egui::ViewportId::ROOT && self.tab.mirror.is_some() && panes::takes_wheel_notches(ctx, &self.tab.panes, raw_input);
+        set_line_scroll_speed(ctx, if taken { 0.0 } else { egui::InputOptions::default().line_scroll_speed });
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Dialog windows read their input during this frame, without the hook above.
+        set_line_scroll_speed(ctx, egui::InputOptions::default().line_scroll_speed);
         self.drain_messages(ctx, true);
         let mut background = std::mem::take(&mut self.background);
         for tab in &mut background {
@@ -9187,6 +9203,39 @@ mod tests {
 
         app.move_caret(Motion::Down, false);
         assert!(app.conflict_popup.is_none());
+    }
+
+
+    #[test]
+    fn a_wheel_notch_over_a_pane_leaves_egui_nothing_to_spread() {
+        use eframe::App;
+
+        let (mut app, _host, ctx) = app_with_session();
+        // egui finds the layer under the pointer once a frame has laid it out.
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0)));
+        ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |_| {}).drop_without_applying_deltas();
+        app.tab.panes.pane_hit_rects[0] = Some((egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 300.0)), egui::LayerId::background()));
+        let over_pane = egui::pos2(100.0, 100.0);
+        let elsewhere = egui::pos2(500.0, 100.0);
+        let line = egui::MouseWheelUnit::Line;
+        let down = egui::vec2(0.0, -1.0);
+        let default = egui::InputOptions::default().line_scroll_speed;
+        let mut speed_for = |pointer: egui::Pos2, unit: egui::MouseWheelUnit, delta: egui::Vec2, modifiers: Modifiers| {
+            let wheel = egui::Event::MouseWheel { unit, delta, modifiers, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel };
+            let mut input = egui::RawInput { events: vec![egui::Event::PointerMoved(pointer), wheel.clone()], ..Default::default() };
+            app.raw_input_hook(&ctx, &mut input);
+            assert_eq!(input.events, [egui::Event::PointerMoved(pointer), wheel], "the panes still get the notch");
+            ctx.options(|options| options.input_options.line_scroll_speed)
+        };
+        assert_eq!(speed_for(over_pane, line, down, Modifiers::NONE), 0.0);
+        assert_eq!(speed_for(elsewhere, line, down, Modifiers::NONE), default, "a list or dialog scrolls with egui");
+        assert_eq!(speed_for(over_pane, line, down, Modifiers::COMMAND), default, "zoom");
+        assert_eq!(speed_for(over_pane, line, down, Modifiers::SHIFT), default, "sideways with Shift");
+        assert_eq!(speed_for(over_pane, line, egui::vec2(-1.0, 0.0), Modifiers::NONE), default, "sideways with a tilted wheel");
+        assert_eq!(speed_for(over_pane, egui::MouseWheelUnit::Point, down, Modifiers::NONE), default, "a trackpad");
+
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        assert_eq!(ctx.options(|options| options.input_options.line_scroll_speed), default, "a frame without the wheel");
     }
 
 

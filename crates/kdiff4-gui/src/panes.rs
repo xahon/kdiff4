@@ -5,6 +5,7 @@ use egui::{Align, Align2, Button, Color32, CursorIcon, FontId, Key, Layout, Resp
 use kdiff4_protocol::{AlignmentMark, Document, EolStyle, LineSyntaxSpans};
 
 use crate::alignment_gutter::PaneMarks;
+use crate::animation;
 use crate::config::WhitespaceConfig;
 use crate::editing::{Cursor, Lines, Position};
 use crate::eol;
@@ -371,7 +372,7 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         state.jump_line = None;
     }
     let vertical_wheel_taken = apply_pending_wheel(ui, mirror, state, options);
-    let dt = ui.input(|input| input.stable_dt).min(MAX_SCROLL_STEP);
+    let dt = animation::frame_time(ui.ctx()).min(MAX_SCROLL_STEP);
     state.source_scroll.step(dt.clone(), options.scroll_motion);
     state.output_scroll.step(dt.clone(), options.scroll_motion);
     for scroll in state.pane_scrolls.iter_mut() {
@@ -439,12 +440,39 @@ pub fn show_session(ui: &mut Ui, mirror: &Mirror, state: &mut PaneState, options
         || state.output_scroll.offset != before_output
         || state.pane_scrolls.iter().zip(before_panes).any(|(scroll, before)| scroll.offset != before);
     let moving = |scroll: &SmoothScroll| scroll.offset != scroll.target;
-    if moved || moving(&state.source_scroll) || moving(&state.output_scroll) || state.pane_scrolls.iter().any(moving) || state.jump.is_some() || state.jump_line.is_some() {
+    if moving(&state.source_scroll) || moving(&state.output_scroll) || state.pane_scrolls.iter().any(moving) || state.jump.is_some() || state.jump_line.is_some() {
+        animation::request_frame(ui.ctx());
+    } else if moved && !animation::frame_requested(ui.ctx()) {
         ui.ctx().request_repaint();
     }
     actions
 }
 
+
+/// Whether the wheel events of `raw_input`, which egui hasn't seen yet, are all notches of a mouse wheel that `apply_pending_wheel` takes for a pane.
+pub fn takes_wheel_notches(ctx: &egui::Context, state: &PaneState, raw_input: &egui::RawInput) -> bool {
+    let mut any = false;
+    for event in &raw_input.events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event {
+            if *unit != egui::MouseWheelUnit::Line || delta.x != 0.0 || modifiers.command || modifiers.shift {
+                return false;
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    let moved_to = raw_input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerMoved(position) => Some(position.clone()),
+        _ => None,
+    });
+    let Some(pointer) = moved_to.or_else(|| ctx.input(|input| input.pointer.interact_pos())) else {
+        return false;
+    };
+    let layer = ctx.layer_id_at(pointer);
+    state.pane_hit_rects.iter().flatten().any(|(rect, layer_id)| rect.contains(pointer) && layer == Some(*layer_id))
+}
 
 /// Applies vertical wheel events targeting any pane using last frame's pane bounds, so scrolling moves immediately on the same frame instead of lagging by one frame.
 fn apply_pending_wheel(ui: &Ui, mirror: &Mirror, state: &mut PaneState, options: &PaneOptions) -> bool {
@@ -1819,6 +1847,55 @@ mod tests {
                 assert!(harness.state().repaint_requested, "smooth scroll must request repaint while moving");
             }
         }
+    }
+
+
+    #[test]
+    fn a_smooth_wheel_notch_is_drawn_in_paced_frames() {
+        let mirror = scrollable_two_way_mirror();
+        let options = test_pane_options(ScrollMotion { smooth: true, duration: 0.2 });
+        let ctx = egui::Context::default();
+        // Runs the frame at `time` as the app does and returns when egui wants the next one, if it does within a tenth of a second.
+        let frame = |state: &mut PaneState, time: f64, events: Vec<egui::Event>| {
+            let raw_input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 300.0))), time: Some(time), events, ..Default::default() };
+            let line_scroll_speed = if takes_wheel_notches(&ctx, state, &raw_input) { 0.0 } else { egui::InputOptions::default().line_scroll_speed };
+            ctx.options_mut(|options| options.input_options.line_scroll_speed = line_scroll_speed);
+            let output = ctx.run_ui(raw_input, |ui| {
+                show_session(ui, &mirror, state, &options);
+            });
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay.as_secs_f64();
+            output.drop_without_applying_deltas();
+            (delay < 0.1).then_some(delay)
+        };
+        // Runs frames that take a millisecond each until egui wants no more. Returns how many there were and the time after them.
+        let settle = |state: &mut PaneState, mut time: f64, mut events: Vec<egui::Event>| {
+            for count in 1..1000 {
+                let Some(delay) = frame(state, time, std::mem::take(&mut events)) else {
+                    return (count, time);
+                };
+                time += delay + 0.001;
+            }
+            panic!("the frames never stop");
+        };
+
+        let mut state = PaneState::default();
+        let (_, time) = settle(&mut state, 0.0, Vec::new());
+        let pane_center = state.pane_hit_rects[0].expect("pane A hit rect").0.center();
+        let (_, time) = settle(&mut state, time + 1.0, vec![egui::Event::PointerMoved(pane_center)]);
+        assert_eq!(state.source_scroll.offset, 0.0);
+        let start = time + 1.0;
+        let notch = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        };
+        let (count, end) = settle(&mut state, start, vec![notch]);
+        let row_height = state.viewports[0].as_ref().expect("pane A viewport").row_height;
+        assert_eq!(state.source_scroll.offset, 3.0 * row_height, "a notch scrolls `scroll_step_rows` rows");
+        assert!(end - start > 0.1 && end - start < 0.3, "the notch took {} s", end - start);
+        assert!(count < 40, "the notch took {count} frames");
     }
 
 

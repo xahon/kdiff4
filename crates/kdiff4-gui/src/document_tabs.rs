@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use egui::{Color32, CursorIcon, Id, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo};
 use egui::text::{LayoutJob, TextWrapping};
 
-use crate::{icons, theme};
+use crate::{animation, icons, theme};
 
 
 const PANEL_WIDTH: f32 = 151.0;
@@ -139,7 +139,7 @@ impl TabOrder {
         }
         let offset = position.offset_at(now);
         if offset.abs() >= 0.01 {
-            ui.ctx().request_repaint();
+            animation::request_frame(ui.ctx());
             return target.translate(egui::vec2(offset, 0.0));
         }
         target
@@ -186,9 +186,9 @@ impl TabDrag {
         let right_pressure = if right { (x - clip.right() + edge).max(0.0) } else { 0.0 };
         let fraction = (left_pressure - right_pressure) / edge.max(1.0);
         if fraction != 0.0 {
-            let dt = ui.input(|input| input.stable_dt);
+            let dt = animation::frame_time(ui.ctx());
             ui.scroll_with_delta_animation(egui::vec2(fraction.clamp(-1.0, 1.0) * DRAG_SCROLL_SPEED * dt, 0.0), egui::style::ScrollAnimation::none());
-            ui.ctx().request_repaint();
+            animation::request_frame(ui.ctx());
         }
     }
 }
@@ -317,7 +317,7 @@ fn paint_title(ui: &Ui, rect: Rect, label: &str, color: Color32, marquee_id: Id,
             let pos = Pos2::new(rect.left() - offset, rect.center().y - galley.size().y / 2.0);
             painter.galley(pos, galley, color);
             if elapsed < travel_time {
-                ui.ctx().request_repaint();
+                animation::request_frame(ui.ctx());
             } else {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(cycle_time - elapsed));
             }

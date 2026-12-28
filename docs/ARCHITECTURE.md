@@ -95,6 +95,7 @@ kdiff4-gui  ──►  kdiff4-protocol  ◄──  kdiff4-core
 | gui | `messages.rs` | the messages of all tabs since the app started, the count of errors not yet seen, and the content of the Messages window |
 | gui | `minimap.rs` | the minimap: the column of cached, vertically coalesced difference blocks and the view rectangle right of the panes, and turning a press or drag in it into scrolling |
 | gui | `overview.rs` | the overview strip: which row of each document lines up with the caret, drawing those lines with their character diff, and turning the mouse over them into caret moves |
+| gui | `animation.rs` | pacing of animation frames: when the next one is drawn, and how far it moves an animation on |
 | gui | `scroll.rs` | smooth scrolling: a scroll offset that moves toward its target over a set duration, or at once |
 | gui | `autoscroll.rs` | the speeds of scrolling while a selection is dragged past a pane's edge and of middle-button scrolling, and when middle-button scrolling starts and ends |
 | gui | `find.rs` | the find bar: searching the lines of the panes (plain text or regular expression, case, whole word), stepping to the next and previous match within a pane and on into the next, the replacement of one match or of all in D, and the bar widget with its replace row |
@@ -664,6 +665,7 @@ All communication between the engine and anything else goes through this crate: 
 
 - The host's request loop never blocks on long work: load, diff and align run on host worker threads with a cancel flag and report progress. A cancel command stops the running job. Requests that depend on its result wait in order until it finishes or is canceled.
 - The in-process transport takes a wake-up callback from the front end; the GUI passes one that requests a repaint, so it sleeps while idle and wakes when a message arrives. The callback keeps the protocol crate free of GUI types.
+- The window doesn't wait for vsync. With vsync, showing a frame blocks the GUI thread until the monitor's next refresh, so a wheel notch or key press waits for the frame in flight and then for its own. Without it nothing else limits the frame rate, so an animation (smooth scrolling, drag and middle-button scrolling, sliding tabs, fades) asks for its next frame through `animation.rs`, 8 ms later, and measures its steps with the frame time from there; input still repaints at once. egui smooths a mouse wheel notch over about 0.15 s of frames drawn back to back. The panes scroll by the notch themselves, so for a notch over a pane the app's `raw_input_hook` sets egui's line scroll speed to 0 for that frame.
 
 ### Message rules
 

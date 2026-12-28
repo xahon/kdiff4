@@ -1,5 +1,6 @@
 mod about_dialog;
 mod alignment_gutter;
+mod animation;
 mod app;
 mod autoscroll;
 mod bottom_controls;
@@ -226,14 +227,12 @@ pub fn run(
             .ok()
             .map(|id| app::PreopenedRequest { id, files, started_at })
     });
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(app::WINDOW_TITLE)
-            .with_inner_size(plan.inner_size)
-            .with_maximized(plan.maximized)
-            .with_icon(icons::application()),
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(app::WINDOW_TITLE)
+        .with_inner_size(plan.inner_size)
+        .with_maximized(plan.maximized)
+        .with_icon(icons::application());
+    let options = native_options(viewport);
     let (restart, restarted) = std::sync::mpsc::channel();
     eframe::run_native(app::WINDOW_TITLE, options, Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
@@ -255,6 +254,14 @@ pub fn run(
 }
 
 
+/// With vsync, showing a frame blocks the thread that reads the input until the monitor's next refresh, so input waits for up to two of them. Without it, `animation` paces the frames.
+fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    options.glow_options.vsync = false;
+    options
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +277,13 @@ mod tests {
             document,
             completion: OpenCompletion::TabClosed { request_id: "req".to_string(), result, canceled: flag },
         })
+    }
+
+    #[test]
+    fn frames_do_not_wait_for_vsync() {
+        let options = native_options(egui::ViewportBuilder::default().with_title("title"));
+        assert!(!options.glow_options.vsync);
+        assert_eq!(options.viewport.title.as_deref(), Some("title"));
     }
 
     #[test]

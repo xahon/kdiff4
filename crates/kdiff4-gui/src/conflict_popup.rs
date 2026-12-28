@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use egui::{Color32, Context, CornerRadius, Id, LayerId, Order, Rect, Shape, Stroke, StrokeKind, TextStyle, Vec2, pos2, vec2};
 
+use crate::animation;
+
 
 pub const DISPLAY_SECONDS: f64 = 2.0;
 pub const FADE_IN_SECONDS: f64 = 0.14;
@@ -90,7 +92,7 @@ impl ConflictPopup {
 
         let fade_out_start = DISPLAY_SECONDS - FADE_OUT_SECONDS;
         if elapsed < FADE_IN_SECONDS || elapsed >= fade_out_start {
-            ctx.request_repaint();
+            animation::request_frame(ctx);
         } else {
             ctx.request_repaint_after(Duration::from_secs_f64((fade_out_start - elapsed).max(0.01)));
         }

@@ -11,6 +11,7 @@ use egui::{Align2, Color32, CursorIcon, FontId, Galley, Id, Key, LayerId, Modifi
 use kdiff4_protocol::{AlignmentMark, Document, LineCharRuns, LineSyntaxSpans, RegionMerge, SyntaxSpan};
 
 use crate::alignment_gutter::{self, PaneMarks, Place};
+use crate::animation;
 use crate::autoscroll::{self, MiddleInput, MiddleScroll};
 use crate::char_diff::{self, CharStyle};
 use crate::config::WhitespaceConfig;
@@ -1205,7 +1206,7 @@ pub fn show_pane(
                 let color = style.alignment_color.unwrap_or(palette.text);
                 alignment_gutter::paint_drag(&ui.painter_at(output.inner_rect), &place, depths[index], top, row_height, left, bar_width, color);
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-                ui.ctx().request_repaint();
+                animation::request_frame(ui.ctx());
             }
             _ => {}
         }
@@ -1286,7 +1287,7 @@ pub fn show_pane(
             let velocity = middle.velocity(pointer, row_height, style.middle_scroll_lines_per_second);
             paint_middle_scroll(ui, middle.origin, pointer, velocity, palette);
             ui.ctx().set_cursor_icon(CursorIcon::None);
-            ui.ctx().request_repaint();
+            animation::request_frame(ui.ctx());
             velocity
         }
         _ => match pointer_position {
@@ -1295,13 +1296,13 @@ pub fn show_pane(
         },
     };
     if autoscroll != Vec2::ZERO {
-        let dt = ui.input(|input| input.stable_dt).min(MAX_AUTOSCROLL_STEP);
+        let dt = animation::frame_time(ui.ctx()).min(MAX_AUTOSCROLL_STEP);
         wheel.direct += autoscroll.y * dt;
         if autoscroll.x != 0.0 {
             let max_x = (output.content_size.x - output.inner_rect.width()).max(0.0);
             ui.data_mut(|data| data.insert_temp(horizontal_id, autoscroll::advance(scroll.x.clone(), autoscroll.x.clone(), dt, max_x)));
         }
-        ui.ctx().request_repaint();
+        animation::request_frame(ui.ctx());
     }
     let pointer = match pointer_position {
         _ if mark_drag.is_some() => resized.map(|(number, start, end)| PointerAction::SetMarkLines(number, start, end)),
